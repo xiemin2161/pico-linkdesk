@@ -6,7 +6,7 @@
 
 | 系统 | 直接下载 | 安装方法 |
 | --- | --- | --- |
-| macOS 14 或更高版本，Apple 芯片 | [下载 Mac 版 ZIP](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.4/PICO-LinkDesk-macOS-arm64-0.7.4.zip) | 解压后将「PICO无线调试.app」拖入「应用程序」 |
+| macOS 14 或更高版本，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.4/PICO-LinkDesk-macOS-arm64-0.7.4.dmg) · [备用 ZIP](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.4/PICO-LinkDesk-macOS-arm64-0.7.4.zip) | 双击 DMG，把左侧应用图标拖到右侧「应用程序」快捷方式，完成后推出磁盘映像 |
 | Windows 10/11 x64 | [下载 Windows 版 ZIP](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.4/PICO-LinkDesk-Windows-x64-0.7.4.zip) | 完整解压，保留 runtime 文件夹，双击「PICO无线调试.exe」 |
 
 [发行说明与 SHA-256 校验值](https://github.com/xiemin2161/pico-linkdesk/releases/tag/v0.7.4) · 两个版本均已内置 Python 和 ADB，无需下载源码。Mac 版使用临时签名，未经 Apple 公证。Windows 版未做代码签名，系统可能提示无法验证开发者。
