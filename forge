@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export FORGE_ROOT="$PWD"
+export PATH="$PWD/environment/android/platform-tools:$HOME/Library/Android/sdk/platform-tools:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [[ "$1" == wireless ]]; then
+  shift
+  exec python3 -B tools/deploy/wireless.py "$@"
+fi
+echo '请使用 ./forge wireless status 查询连接状态。' >&2
+exit 2

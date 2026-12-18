@@ -1,0 +1,13 @@
+.DS_Store
+.codex/
+environment/
+dist/
+__pycache__/
+*.pyc
+*.local
+*.log
+*.pem
+*.key
+*.jks
+*.keystore
+.env*
