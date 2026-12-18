@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 version=$(cat VERSION)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-package="$PWD/dist/PICO无线调试-$version.zip"
+package="$PWD/dist/PICO-LinkDesk-macOS-arm64-$version.zip"
 [[ -f "$package" ]] || { echo "未找到当前版本的安装包";exit 1; }
 work="$PWD/.codex/work/wifi-install"
 mkdir -p "$work"

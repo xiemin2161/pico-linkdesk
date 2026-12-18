@@ -7,3 +7,5 @@
 - Windows 构建使用 Python 3.12.10 嵌入包、wxPython 4.2.3、Zig 0.13.0 和 Android SDK Platform Tools。构建脚本保留 Python、wxPython 许可文本及 ADB 的 NOTICE.txt。Zig 仅用于编译。
 
 本仓库未授予第三方素材的再分发权。公开发布或商业分发前，需核实图片、商标、SDK 和各依赖的许可，必要时替换素材。
+
+Mac 版包含 Python 3.12.15 和 Android Platform Tools 中的 ADB，许可文本随包存放在 Contents/Resources 中。

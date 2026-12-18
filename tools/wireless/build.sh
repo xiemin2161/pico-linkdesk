@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 version=$(cat VERSION)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-name="PICO无线调试-$version"
+name="PICO-LinkDesk-macOS-arm64-$version"
 work="$PWD/.codex/work/wifi-install"
 mkdir -p "$work" dist/history
 [[ ! -e "dist/$name.app" && ! -e "dist/$name.zip" ]] || { echo "该版本已存在，请先更新 VERSION";exit 1; }
@@ -13,8 +13,18 @@ app="$stage/PICO无线调试.app"
 trap 'if [[ -d "$app" ]]; then mv "$app" "$stage/verified-payload"; fi' EXIT
 mkdir -p "$app/Contents/"{MacOS,Resources} "$stage/AppIcon.iconset"
 cp -R tools/wireless/images "$app/Contents/Resources/"
+resources="$app/Contents/Resources"
+sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}/platform-tools"
+python_root="$(python3.12 -I -S -c 'import sys;print(sys.prefix)')"
+mkdir -p "$resources/bin" "$resources/lib/python3.12/lib-dynload"
+cp "$python_root/lib/python3.12/LICENSE.txt" "$resources/lib/python3.12/lib-dynload/"
+cp "$sdk/adb" "$python_root/bin/python3.12" "$resources/bin/"
+cp "$sdk/NOTICE.txt" "$python_root/lib/python3.12/LICENSE.txt" tools/deploy/wireless.py "$resources/"
+(cd "$python_root/lib/python3.12" && /usr/bin/zip -q -r "$resources/lib/python312.zip" . -i '*.py' -x 'site-packages/*' 'test/*' 'ensurepip/*' 'idlelib/*' 'tkinter/*')
+FORGE_ROOT="$stage" "$resources/bin/python3.12" -I -S "$resources/wireless.py" --help >/dev/null
+"$resources/bin/adb" version >/dev/null
 build=$(date -u +%Y%m%d%H%M%S)
-compiler=(xcrun swiftc -parse-as-library -module-cache-path "$work/modules")
+compiler=(xcrun swiftc -target arm64-apple-macosx14.0 -parse-as-library -module-cache-path "$work/modules")
 "${compiler[@]}" tools/wireless/Icon.swift -o "$stage/makeicon"
 "$stage/makeicon" "$stage/AppIcon.iconset"
 iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
@@ -38,7 +48,7 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ditto -c -k --keepParent "$app" "$stage/$name.zip"
-for old in dist/PICO无线调试-[0-9]*.zip; do
+for old in dist/PICO-LinkDesk-macOS-arm64-[0-9]*.zip; do
   [[ -e "$old" ]] || continue
   mv "$old" "dist/history/$(basename "${old%.*}")-$build.${old##*.}"
 done

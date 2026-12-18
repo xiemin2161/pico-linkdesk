@@ -37,14 +37,17 @@ final class Model: ObservableObject {
     }
 
     static func run(_ args: [String]) throws -> Data {
-        let launcher = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("forge").path
-        guard FileManager.default.isExecutableFile(atPath:launcher) else {
-            throw NSError(domain:"PICO",code:2,userInfo:[NSLocalizedDescriptionKey:"未找到 LinkDesk，请确认源码目录仍在构建时的位置。"])
+        guard let resources = Bundle.main.resourceURL else {
+            throw NSError(domain:"PICO",code:2,userInfo:[NSLocalizedDescriptionKey:"找不到应用资源，请重新解压。"])
         }
         let p = Process(), pipe = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = [launcher, "wireless"] + args
+        p.executableURL = resources.appendingPathComponent("bin/python3.12")
+        p.arguments = ["-I", "-S", resources.appendingPathComponent("wireless.py").path] + args
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = resources.appendingPathComponent("bin").path + ":/usr/bin:/bin"
+        environment["FORGE_ROOT"] = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PICO LinkDesk").path
+        p.environment = environment
         p.standardOutput = pipe
         p.standardError = pipe
         do { try p.run() } catch { throw NSError(domain:"PICO",code:3,userInfo:[NSLocalizedDescriptionKey:"无法运行连接工具，请检查本机执行权限。"]) }

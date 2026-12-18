@@ -12,7 +12,7 @@ root = src.parents[2]
 work = root / ".codex/work/win-pico"
 dist = root / "dist"
 version = (root / "VERSION").read_text().strip()
-name = f"PICO无线调试-Windows-x64-{version}.zip"
+name = f"PICO-LinkDesk-Windows-x64-{version}.zip"
 work.mkdir(parents=True, exist_ok=True)
 (dist / "history").mkdir(parents=True, exist_ok=True)
 if (dist / name).exists():
@@ -32,11 +32,11 @@ def fetch(file, url, digest):
 
 python = fetch("python.zip", "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
                "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3")
-wx = fetch("wx.zip", "$(cat .codex/work/win-pico/url)",
+wx = fetch("wx.zip", "https://files.pythonhosted.org/packages/1a/25/ca90e9dc793c328fb97cc011ae92d48337c1a8ef8c54576979840d74226f/wxpython-4.2.3-cp312-cp312-win_amd64.whl",
            "9231853d8a15b0610a6153cbef65f392164c17f234c65916df499619f7e75bd9")
 adb = fetch("adb.zip", "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
             "89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d")
-zig = fetch("zig.zip", "$(cat .codex/work/win-pico/zigurl)",
+zig = fetch("zig.zip", "https://files.pythonhosted.org/packages/e6/14/3587387c715175ed5bb103c94c0df554fabac5bc97de153e9eec2fa905aa/ziglang-0.13.0-py3-none-macosx_12_0_arm64.whl",
             "5408ad3a6cb342fb4e4e2351a3725adfcae82eaadebe85fdbbdad9c0ac8b1e24")
 compiler = work / "ziglang/zig"
 with zipfile.ZipFile(zig) as z:
@@ -74,7 +74,7 @@ with zipfile.ZipFile(stage) as z:
         pe = int.from_bytes(data[60:64], "little")
         if data[pe+4:pe+6] != b'\x64\x86' or data[pe+92:pe+94] != b'\x02\x00':
             raise SystemExit("启动程序不是 x64 图形应用。")
-for old in dist.glob("PICO无线调试-Windows-x64-*.zip"):
+for old in dist.glob("PICO-LinkDesk-Windows-x64-*.zip"):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     old.rename(dist / "history" / f"{old.stem}-{stamp}.zip")
 stage.rename(dist / name)
