@@ -13,7 +13,7 @@ int WINAPI WinMain(HINSTANCE h, HINSTANCE prev, LPSTR args, int show) {
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {0};
     if (!CreateProcessW(exe,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,path,&si,&pi)) {
-        MessageBoxW(NULL,L"请完整解压压缩包，保留 runtime 文件夹后再打开。",L"PICO 无线调试",MB_ICONERROR);
+        MessageBoxW(NULL,L"请重新安装 PICO LinkDesk。",L"PICO 无线调试",MB_ICONERROR);
         return 1;
     }
     CloseHandle(pi.hThread);

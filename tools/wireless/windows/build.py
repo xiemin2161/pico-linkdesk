@@ -12,7 +12,7 @@ root = src.parents[2]
 work = root / ".codex/work/win-pico"
 dist = root / "dist"
 version = (root / "VERSION").read_text().strip()
-name = f"PICO-LinkDesk-Windows-x64-{version}.zip"
+name = f"PICO-LinkDesk-Windows-x64-{version}-Setup.exe"
 work.mkdir(parents=True, exist_ok=True)
 (dist / "history").mkdir(parents=True, exist_ok=True)
 if (dist / name).exists():
@@ -47,7 +47,7 @@ env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(work/"global"),
 subprocess.run([compiler, "cc", "-target", "x86_64-windows-gnu", "-Os",
                 "-Wl,--subsystem,windows", src/"launcher.c", "-luser32", "-o", "launcher.exe"],
                cwd=work, env=env, check=True)
-stage = work / name
+stage = work / "payload.zip"
 with zipfile.ZipFile(stage, "w", zipfile.ZIP_DEFLATED) as out:
     out.write(work/"launcher.exe", "PICO无线调试.exe")
     out.write(src/"使用说明.txt", "使用说明.txt")
@@ -74,9 +74,22 @@ with zipfile.ZipFile(stage) as z:
         pe = int.from_bytes(data[60:64], "little")
         if data[pe+4:pe+6] != b'\x64\x86' or data[pe+92:pe+94] != b'\x02\x00':
             raise SystemExit("启动程序不是 x64 图形应用。")
-for old in dist.glob("PICO-LinkDesk-Windows-x64-*.zip"):
+payload = work / ("payload-" + version)
+with zipfile.ZipFile(stage) as z:
+    z.extractall(payload)
+manifest = work / "uninstall.nsh"
+with manifest.open("w", encoding="utf-8-sig") as f:
+    for item in sorted(payload.rglob("*"), reverse=True):
+        command = "RMDir" if item.is_dir() else "Delete"
+        path = str(item.relative_to(payload)).replace("/", chr(92)).replace("$", "$$")
+        print(f'{command} "$INSTDIR{chr(92)}{path}"', file=f)
+stage = work / name
+subprocess.run(["makensis", "-V2", "-INPUTCHARSET", "UTF8", f"-DVERSION={version}",
+                f"-DOUTPUT={stage}", f"-DPAYLOAD={payload}", f"-DMANIFEST={manifest}",
+                src / "setup.nsi"], check=True)
+for old in dist.glob("PICO-LinkDesk-Windows-x64-*"):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    old.rename(dist / "history" / f"{old.stem}-{stamp}.zip")
+    old.rename(dist / "history" / f"{old.stem}-{stamp}{old.suffix}")
 stage.rename(dist / name)
 print(sha256((dist/name).read_bytes()).hexdigest(), name)
 state.update(status="succeeded", completedAtUtc=datetime.now(timezone.utc).isoformat())

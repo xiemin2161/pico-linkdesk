@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 version=$(cat VERSION)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-package="$PWD/dist/PICO-LinkDesk-macOS-arm64-$version.zip"
+package="$PWD/dist/PICO-LinkDesk-macOS-arm64-$version.dmg"
 [[ -f "$package" ]] || { echo "未找到当前版本的安装包";exit 1; }
 work="$PWD/.codex/work/wifi-install"
 mkdir -p "$work"
@@ -11,7 +11,11 @@ export TMPDIR="$work"
 stage=$(mktemp -d "$work/install.XXXXXX")
 sourceApp="$stage/PICO无线调试.app"
 trap 'if [[ -d "$sourceApp" ]]; then mv "$sourceApp" "$stage/verified-payload"; fi' EXIT
-ditto -xk "$package" "$stage"
+mkdir "$stage/mount"
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$stage/mount" "$package" ||
+  diskutil image attach --readOnly --mountOptions nobrowse --mountPoint "$stage/mount" "$package"
+ditto "$stage/mount/PICO无线调试.app" "$sourceApp"
+hdiutil detach "$stage/mount"
 check_app(){
   [[ -d "$1" && ! -L "$1" && "$(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist")" == com.picoforge.wireless ]] || {
     echo "应用标识不匹配，已停止安装"; exit 1;

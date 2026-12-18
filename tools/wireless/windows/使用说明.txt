@@ -1,6 +1,6 @@
 PICO 无线调试 · Windows 10/11 x64
 
-完整解压到本地，双击「PICO无线调试.exe」。请保留 runtime 文件夹。无需另外安装 Python 或配置 ADB。
+双击 Setup.exe，按安装向导操作，从开始菜单打开「PICO 无线调试」。无需另外安装 Python 或配置 ADB。
 缺少运行库时请安装微软 x64 运行库 https://aka.ms/vs/17/release/vc_redist.x64.exe
 
 1. 电脑与头显接入同一可信局域网。打开开发者模式及 USB 调试，使用数据线连接一台 PICO 头显，戴上头显同意这台电脑调试。未识别时检查设备管理器中的 Android ADB 驱动。

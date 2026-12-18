@@ -2,14 +2,14 @@
 
 **让电脑通过 Wi-Fi 调试，让头显的 USB-C 接口留给充电器。**
 
-## 下载 0.7.4
+## 下载 0.7.5
 
 | 系统 | 直接下载 | 安装方法 |
 | --- | --- | --- |
-| macOS 14 或更高版本，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.4/PICO-LinkDesk-macOS-arm64-0.7.4.dmg) · [备用 ZIP](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.4/PICO-LinkDesk-macOS-arm64-0.7.4.zip) | 双击 DMG，把左侧应用图标拖到右侧「应用程序」快捷方式，完成后推出磁盘映像 |
-| Windows 10/11 x64 | [下载 Windows 版 ZIP](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.4/PICO-LinkDesk-Windows-x64-0.7.4.zip) | 完整解压，保留 runtime 文件夹，双击「PICO无线调试.exe」 |
+| macOS 14 或更高版本，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.5/PICO-LinkDesk-macOS-arm64-0.7.5.dmg) | 双击 DMG，把左侧应用图标拖到右侧「应用程序」快捷方式，完成后推出磁盘映像 |
+| Windows 10/11 x64 | [下载 Windows 安装程序](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.5/PICO-LinkDesk-Windows-x64-0.7.5-Setup.exe) | 双击 Setup.exe，按向导选择快捷方式和安装位置，点击「安装」 |
 
-[发行说明与 SHA-256 校验值](https://github.com/xiemin2161/pico-linkdesk/releases/tag/v0.7.4) · 两个版本均已内置 Python 和 ADB，无需下载源码。Mac 版使用临时签名，未经 Apple 公证。Windows 版未做代码签名，系统可能提示无法验证开发者。
+[发行说明与 SHA-256 校验值](https://github.com/xiemin2161/pico-linkdesk/releases/tag/v0.7.5) · 两个版本均已内置 Python 和 ADB，无需下载源码。Mac 版使用临时签名，未经 Apple 公证。Windows 版未做代码签名，系统可能提示无法验证开发者。
 
 ## 为什么做这个工具
 
@@ -26,7 +26,7 @@ PICO LinkDesk 支持 macOS 和 Windows。实际充电速度取决于充电器、
 ## 快速开始
 
 1. 让电脑和头显接入同一可信局域网。启用头显开发者模式和 USB 调试，用数据线连接一台头显，在头显内允许调试。
-2. Windows 用户完整解压便携包，双击「PICO无线调试.exe」。Mac 用户从「应用程序」打开「PICO无线调试.app」。源码仓库不包含预编译包。
+2. Windows 用户安装后从开始菜单打开「PICO 无线调试」。Mac 用户从「应用程序」打开「PICO无线调试.app」。源码仓库不包含预编译包。
 3. 核对型号和地址，点击「开启并连接」或「无线连接」。看到「无线已连接」后拔线。
 4. 临时退出用「断开连接」。结束调试用「关闭无线调试」，此操作会影响头显上的其他无线调试会话。
 
@@ -35,10 +35,10 @@ PICO LinkDesk 支持 macOS 和 Windows。实际充电速度取决于充电器、
 | 项目 | 支持条件 |
 | --- | --- |
 | macOS | Apple 芯片，macOS 14 及以上，内置 Python 和 Android 调试桥 |
-| Windows | Windows 10/11 x64 便携包，内含 Python、wxPython 和 ADB，可能需要 VC++ x64 运行库及 USB 驱动 |
+| Windows | Windows 10/11 x64 安装包，内含 Python、wxPython 和 ADB，可能需要 VC++ x64 运行库及 USB 驱动 |
 | 头显 | 可识别的 PICO 厂商或品牌，支持 USB 授权、序列号读取、wlan0 私网 IPv4、启用身份验证的 ADB TCP 5555 |
 | 产品图 | Space Pro、PICO 4、PICO 4 Ultra 有匹配素材。未知型号显示设备上报的名称和占位图 |
 
-本工具不提供画面串流、投屏或自动安装游戏。没有逐台验证所有 PICO 设备。Windows 便携包已经过结构检查，尚未在 Windows 真机验证。请以 [VERSION](VERSION) 和 [更新日志](CHANGELOG.md) 区分源码及历史安装包。
+本工具不提供画面串流、投屏或自动安装游戏。没有逐台验证所有 PICO 设备。Windows 安装包已经过结构检查，尚未在 Windows 真机验证。请以 [VERSION](VERSION) 和 [更新日志](CHANGELOG.md) 区分源码及历史安装包。
 
 **仅在可信网络使用。** ADB TCP 调试流量未加密。不要把端口映射到公网。

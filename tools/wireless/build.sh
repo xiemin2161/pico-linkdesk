@@ -6,7 +6,7 @@ version=$(cat VERSION)
 name="PICO-LinkDesk-macOS-arm64-$version"
 work="$PWD/.codex/work/wifi-install"
 mkdir -p "$work" dist/history
-[[ ! -e "dist/$name.app" && ! -e "dist/$name.zip" ]] || { echo "该版本已存在，请先更新 VERSION";exit 1; }
+[[ ! -e "dist/$name.app" && ! -e "dist/$name.dmg" ]] || { echo "该版本已存在，请先更新 VERSION";exit 1; }
 export TMPDIR="$work"
 stage=$(mktemp -d "$work/package.XXXXXX")
 app="$stage/PICO无线调试.app"
@@ -47,10 +47,15 @@ PLIST
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-ditto -c -k --keepParent "$app" "$stage/$name.zip"
-for old in dist/PICO-LinkDesk-macOS-arm64-[0-9]*.zip; do
+mkdir "$stage/source"
+ditto "$app" "$stage/source/PICO无线调试.app"
+ln -s /Applications "$stage/source/Applications"
+python3.12 -B tools/wireless/layout.py "$stage/source"
+hdiutil create -quiet -volname "PICO LinkDesk" -fs HFS+ -format UDZO -srcfolder "$stage/source" "$stage/$name.dmg"
+hdiutil verify "$stage/$name.dmg"
+for old in dist/PICO-LinkDesk-macOS-arm64-[0-9]*; do
   [[ -e "$old" ]] || continue
   mv "$old" "dist/history/$(basename "${old%.*}")-$build.${old##*.}"
 done
-mv "$stage/$name.zip" dist/
-shasum -a 256 "dist/$name.zip"
+mv "$stage/$name.dmg" dist/
+shasum -a 256 "dist/$name.dmg"
