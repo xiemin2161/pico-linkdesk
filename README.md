@@ -2,14 +2,14 @@
 
 **让电脑通过 Wi-Fi 调试，让头显的 USB-C 接口留给充电器。**
 
-## 下载 0.7.5
+## 下载 0.7.9
 
 | 系统 | 直接下载 | 安装方法 |
 | --- | --- | --- |
-| macOS 14 或更高版本，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.5/PICO-LinkDesk-macOS-arm64-0.7.5.dmg) | 双击 DMG，把左侧应用图标拖到右侧「应用程序」快捷方式，完成后推出磁盘映像 |
-| Windows 10/11 x64 | [下载 Windows 安装程序](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.5/PICO-LinkDesk-Windows-x64-0.7.5-Setup.exe) | 双击 Setup.exe，按向导选择快捷方式和安装位置，点击「安装」 |
+| macOS 14 或更高版本，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.9/PICO-LinkDesk-macOS-arm64-0.7.9.dmg) | 双击 DMG，把左侧应用图标拖到右侧「应用程序」快捷方式，完成后推出磁盘映像 |
+| Windows 10/11 x64 | [下载 Windows 安装程序](https://github.com/xiemin2161/pico-linkdesk/releases/download/v0.7.9/PICO-LinkDesk-Windows-x64-0.7.9-Setup.exe) | 双击 Setup.exe，按向导选择快捷方式和安装位置，点击「安装」 |
 
-[发行说明与 SHA-256 校验值](https://github.com/xiemin2161/pico-linkdesk/releases/tag/v0.7.5) · 两个版本均已内置 Python 和 ADB，无需下载源码。Mac 版使用临时签名，未经 Apple 公证。Windows 版未做代码签名，系统可能提示无法验证开发者。
+[发行说明与 SHA-256 校验值](https://github.com/xiemin2161/pico-linkdesk/releases/tag/v0.7.9) · 两个版本均已内置 Python 和 ADB，无需下载源码。Mac 版使用临时签名，未经 Apple 公证。Windows 版未做代码签名，系统可能提示无法验证开发者。
 
 ## 为什么做这个工具
 
@@ -29,6 +29,10 @@ PICO LinkDesk 支持 macOS 和 Windows。实际充电速度取决于充电器、
 2. Windows 用户安装后从开始菜单打开「PICO 无线调试」。Mac 用户从「应用程序」打开「PICO无线调试.app」。源码仓库不包含预编译包。
 3. 核对型号和地址，点击「开启并连接」或「无线连接」。看到「无线已连接」后拔线。
 4. 临时退出用「断开连接」。结束调试用「关闭无线调试」，此操作会影响头显上的其他无线调试会话。
+
+## 多个调试工具同时运行
+
+电脑上可能同时运行多个 ADB 服务。LinkDesk 每次刷新都会重新查找当前用户的本机服务，分别核对 USB 和无线连接，不需要手填电脑端口。Windows 通过系统自带的 PowerShell 在后台查询。若系统策略禁止查询，会回退到默认 ADB 服务。
 
 ## 兼容范围
 

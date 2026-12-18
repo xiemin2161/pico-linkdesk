@@ -1,5 +1,6 @@
 """Offline tests of PICO wireless enrollment and connection workflows."""
 import hashlib
+import io
 import importlib.util
 import os
 from pathlib import Path
@@ -32,8 +33,14 @@ class WirelessTests(unittest.TestCase):
         self.manufacturer = "Pico"
         self.tcp_port = "-1"
         self.commands = []
+        self.alternate_devices = []
+        self.usb_port = 17483
+        self.routed = []
 
     def adb(self, *args):
+        if args[0] == "-P":
+            self.routed.append(args)
+            args = args[2:]
         self.commands.append(args)
         if args == ("devices", "-l"):
             devices = ["List of devices attached"]
@@ -78,10 +85,16 @@ class WirelessTests(unittest.TestCase):
         self.records = records.copy()
 
     def run_mode(self, mode, ip=None, windows=False):
+        routes = {}
+        if self.alternate_devices:
+            routes[16227] = [[ENDPOINT, "device"]] if self.online else []
+            routes[self.usb_port] = [[serial, "device"] + (["usb:1"] if self.usb_marker else [])
+                                     for serial in self.alternate_devices]
         with patch.object(wireless, "windows", windows), \
              patch.object(wireless, "read_records", side_effect=lambda: self.records.copy()), \
              patch.object(wireless, "save", side_effect=self.save), \
              patch.object(wireless, "adb", side_effect=self.adb), \
+             patch.object(wireless, "local_servers", return_value=list(routes)), patch.object(wireless, "server_devices", side_effect=routes.get), \
              patch.object(wireless.time, "sleep"), \
              patch.object(wireless.cache.__class__, "exists", return_value=False):
             return wireless.run(mode, ip)
@@ -147,6 +160,51 @@ class WirelessTests(unittest.TestCase):
         self.assertIn(("-d", "get-serialno"), self.commands)
         self.assertIn(TOKEN, self.records)
 
+    def test_windows_server_discovery_hides_powershell_window(self):
+        with patch.object(subprocess, "run", return_value=Mock(stdout="32991\n18603\n")) as run:
+            self.assertEqual(set(wireless.windows_servers()), {32991, 18603})
+        kwargs = run.call_args.kwargs
+        self.assertTrue(kwargs.get("capture_output"))
+        self.assertTrue(kwargs.get("text"))
+        self.assertTrue(kwargs.get("check"))
+        self.assertEqual(kwargs.get("creationflags"), 0x08000000)
+
+    def test_windows_server_discovery_failure_degrades_to_default(self):
+        for error in (OSError("unavailable"), subprocess.CalledProcessError(1, "powershell"),
+                      subprocess.TimeoutExpired("powershell", 3)):
+            with self.subTest(error=type(error).__name__), \
+                 patch.object(subprocess, "run", side_effect=error):
+                self.assertEqual(wireless.windows_servers(), [])
+
+    def test_windows_local_server_discovery_uses_windows_provider(self):
+        with patch.object(wireless, "windows", True), \
+             patch.object(wireless, "windows_servers", return_value=[24680]) as provider:
+            self.assertEqual(wireless.local_servers(), [24680])
+            provider.assert_called_once_with()
+
+    def test_windows_dynamic_unmarked_usb_and_wifi_route_separately(self):
+        self.enrolled()
+        self.online = True
+        self.usb_marker = False
+        self.alternate_devices = ["usb-device0"]
+        for self.usb_port in (18713, 34001, 59001):
+            self.routed.clear()
+            result = self.run_mode("status", windows=True)
+            self.assertTrue(result["usb"] and result["online"])
+            self.assertIn(("-P", str(self.usb_port), "-d", "get-serialno"), self.routed)
+            self.assertIn(("-P", str(self.usb_port), "-s", "usb-device0", "shell", "getprop", "ro.serialno"), self.routed)
+            self.assertIn(("-P", "16227", "-s", ENDPOINT, "shell", "getprop", "ro.serialno"), self.routed)
+
+    def test_windows_dynamic_wrong_wireless_device_is_rejected(self):
+        self.enrolled()
+        self.online = True
+        self.usb_marker = False
+        self.alternate_devices = ["usb-device0"]
+        self.remote_serial = "other-serial"
+        with self.assertRaisesRegex(RuntimeError, "其他设备|不符"):
+            self.run_mode("on", windows=True)
+        self.assertFalse(any(c[0] in ("connect", "disconnect") or "tcpip" in c for c in self.commands))
+
     def test_windows_multiple_unmarked_usb_are_rejected(self):
         self.usb = True
         self.usb_count = 2
@@ -176,6 +234,80 @@ class WirelessTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "PICO"):
             self.run_mode("on")
         self.assertEqual(self.records, {})
+
+    def test_mac_alternate_usb_and_wireless_are_same_device(self):
+        self.enrolled()
+        self.online = True
+        self.alternate_devices = ["usb-device0"]
+        result = self.run_mode("status")
+        self.assertTrue(result["usb"])
+        self.assertTrue(result["online"])
+        self.assertIn(("-s", "usb-device0", "shell", "getprop", "ro.serialno"), self.commands)
+        self.assertIn(("-s", ENDPOINT, "shell", "getprop", "ro.serialno"), self.commands)
+
+    def test_mac_alternate_usb_and_wireless_mismatch_is_rejected(self):
+        self.enrolled()
+        self.online = True
+        self.alternate_devices = ["usb-device0"]
+        self.remote_serial = "other-serial"
+        with self.assertRaisesRegex(RuntimeError, "其他设备|不符"):
+            self.run_mode("on")
+        self.assertFalse(any(c[0] in ("connect", "disconnect") or "tcpip" in c for c in self.commands))
+
+    def test_mac_unmarked_usb_uses_direct_usb_selector(self):
+        self.usb = True
+        self.usb_marker = False
+        self.assertTrue(self.run_mode("status")["usb"])
+        self.assertIn(("-d", "get-serialno"), self.commands)
+
+    def test_usb_server_can_move_while_wifi_stays_on_another_port(self):
+        self.enrolled()
+        self.online = True
+        self.alternate_devices = ["usb-device0"]
+        for self.usb_port in (18603, 32991, 58712):
+            self.routed.clear()
+            self.assertTrue(self.run_mode("status")["online"])
+            self.assertEqual({cmd[1] for cmd in self.routed if cmd[3] == "usb-device0"}, {str(self.usb_port)})
+            self.assertEqual({cmd[1] for cmd in self.routed if cmd[3] == ENDPOINT}, {"16227"})
+
+    def test_only_local_adb_listeners_are_considered(self):
+        output = "p231\ncadb\nn127.0.0.1:39000\nn127.0.0.1:39876\nn*:32100\nn127.0.0.1:39000\n"
+        with patch.object(wireless.sys, "platform", "darwin"), patch.object(subprocess, "run", side_effect=[Mock(stdout=output), Mock(stdout="231 adb -L tcp:39000 fork-server server")]), patch.object(wireless.os, "getuid", return_value=42, create=True):
+            self.assertEqual(wireless.local_servers(), [39000])
+
+    def test_mac_alternate_usb_can_enable_wireless(self):
+        self.alternate_devices = ["usb-device0"]
+        self.run_mode("on")
+        self.assertIn(TOKEN, self.records)
+        self.assertIn(("-s", "usb-device0", "tcpip", "5555"), self.commands)
+
+    def test_mac_rejects_mixed_usb_markers(self):
+        self.usb = True
+        self.usb_count = 2
+        self.mixed_markers = True
+        with self.assertRaisesRegex(RuntimeError, "一台"):
+            self.run_mode("on")
+
+    def test_adb_discovery_rejects_bad_or_truncated_responses(self):
+        row = b"test-device device usb:1\n"
+        header = b"OKAY%04x" % len(row)
+        for reply, expected in [(header + row, [["test-device", "device", "usb:1"]]),
+                                (header + row[:-1], None), (b"FAIL", None), (b"OKAY0000", [])]:
+            with patch.object(wireless.socket, "create_connection") as connect:
+                sock = connect.return_value.__enter__.return_value
+                sock.makefile.return_value = io.BytesIO(reply)
+                self.assertEqual(wireless.server_devices(28761), expected)
+                sock.sendall.assert_called_once_with(b"000ehost:devices-l")
+        with patch.object(wireless.socket, "create_connection", side_effect=TimeoutError):
+            self.assertIsNone(wireless.server_devices(28761))
+
+    def test_dynamic_connect_and_disconnect(self):
+        self.enrolled()
+        self.alternate_devices = ["usb-device0"]
+        self.run_mode("connect")
+        self.assertIn(("-P", str(self.usb_port), "connect", ENDPOINT), self.routed)
+        self.run_mode("disconnect")
+        self.assertIn(("-P", "16227", "disconnect", ENDPOINT), self.routed)
 
     def test_windows_rejects_mixed_marked_and_unmarked_usb(self):
         self.usb = True

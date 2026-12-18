@@ -4,7 +4,9 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -16,6 +18,102 @@ cache = folder / "pico-wireless.local"
 port = "5555"
 
 
+def windows_servers():
+    """Match the logged-in user's adb.exe -L arguments to actual loopback listeners."""
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$servers = @{}
+foreach ($process in (Get-CimInstance Win32_Process -Filter "Name='adb.exe'")) {
+    $match = [regex]::Match([string]$process.CommandLine, '(?:^|\s)"?-L"?\s+"?tcp:(?:127\.0\.0\.1:|localhost:)?([0-9]{1,5})"?(?:\s|$)')
+    if (-not $match.Success) { continue }
+    $portNumber = [int]$match.Groups[1].Value
+    try {
+        $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
+        if ($owner.Sid -eq $sid) { $servers[[int]$process.ProcessId] = $portNumber }
+    } catch { continue }
+}
+if ($servers.Count) {
+    foreach ($tcp in (Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -ErrorAction SilentlyContinue)) {
+        if ($servers[[int]$tcp.OwningProcess] -eq $tcp.LocalPort) { $tcp.LocalPort }
+    }
+}
+"""
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+             "-Command", script], capture_output=True, text=True, errors="replace", timeout=6,
+            check=True, creationflags=0x08000000)  # CREATE_NO_WINDOW
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({int(value) for value in result.stdout.splitlines()
+                   if re.fullmatch(r"[0-9]{1,5}", value) and 0 < int(value) <= 65535})
+
+
+def local_servers():
+    """Inspect only local TCP listeners belonging to this user's adb processes."""
+    if windows:
+        return windows_servers()
+    if sys.platform != "darwin":
+        return []
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-w", "-nP", "-a", "-u", str(os.getuid()),
+             "-c", "/^adb$/", "-iTCP", "-sTCP:LISTEN", "-Fpcn"],
+            capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    listeners = {}
+    pid = None
+    for line in result.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = line[1:]
+        if pid and line.startswith("n127.0.0.1:"):
+            value = line.rsplit(":", 1)[1]
+            if value.isdecimal() and 0 < int(value) <= 65535:
+                listeners.setdefault(pid, set()).add(int(value))
+    if not listeners:
+        return []
+    # adb forward also creates listeners. Only use the daemon's own -L socket.
+    try:
+        processes = subprocess.run(
+            ["/bin/ps", "-ww", "-p", ",".join(listeners), "-o", "pid=,args="],
+            capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    servers = set()
+    for line in processes.stdout.splitlines():
+        match = re.search(r"^\s*(\d+)\s+.*? -L tcp:(?:127\.0\.0\.1:|localhost:)?(\d+)(?:\s|$)", line)
+        if match and int(match[2]) in listeners.get(match[1], set()):
+            servers.add(int(match[2]))
+    return sorted(servers)
+
+
+def server_devices(server):
+    # Read the smart socket without starting an ADB daemon on a stale port.
+    try:
+        with socket.create_connection(("127.0.0.1", server), timeout=0.6) as sock:
+            sock.sendall(b"000ehost:devices-l")
+            with sock.makefile("rb") as stream:
+                if stream.read(4) != b"OKAY":
+                    return None
+                size = int(stream.read(4), 16)
+                if not 0 <= size <= 65535:
+                    return None
+                raw = stream.read(size)
+                if len(raw) != size:
+                    return None
+    except (OSError, ValueError):
+        return None
+    return [line.split() for line in raw.decode(errors="replace").splitlines()
+            if len(line.split()) >= 2 and line.split()[1] == "device"]
+
+
+def via(server, *args):
+    return adb(*args) if server is None else adb("-P", str(server), *args)
+
+
 def adb(*args):
     exe = Path(__file__).with_name("adb.exe") if windows else "adb"
     return subprocess.run([str(exe), *args], text=True, timeout=12, check=True,
@@ -23,23 +121,23 @@ def adb(*args):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
 
 
-def shell(target, *args):
-    return adb("-s", target, "shell", *args)
+def shell(target, *args, server=None):
+    return via(server, "-s", target, "shell", *args)
 
 
-def product(target):
-    model = shell(target, "getprop", "ro.product.model")
+def product(target, server):
+    model = shell(target, "getprop", "ro.product.model", server=server)
     if not model or not any(
-            shell(target, "getprop", "ro.product." + key).casefold()
+            shell(target, "getprop", "ro.product." + key, server=server).casefold()
             in ("pico", "pico interactive", "pico technology", "picoxr", "pico vr")
             for key in ("manufacturer", "brand")):
         raise RuntimeError("未识别到 PICO 头显，请检查设备型号和授权。")
     return model
 
 
-def identity(target):
-    model = product(target)
-    serial = shell(target, "getprop", "ro.serialno")
+def identity(target, server=None):
+    model = product(target, server)
+    serial = shell(target, "getprop", "ro.serialno", server=server)
     if serial.casefold() in ("", "unknown", "null", "0123456789abcdef"):
         raise RuntimeError("无法核验头显序列号。")
     return hashlib.sha256(serial.encode()).hexdigest(), model
@@ -62,8 +160,8 @@ def address(ip):
     return f"{host}:{port}"
 
 
-def peers():
-    return [line.split() for line in adb("devices", "-l").splitlines()[1:]
+def peers(server=None):
+    return [line.split() for line in via(server, "devices", "-l").splitlines()[1:]
             if len(line.split()) >= 2 and line.split()[1] == "device"]
 
 
@@ -89,24 +187,38 @@ def save(records, token, ip, model):
 def run(mode, ip=None):
     records = read_records()
     known = next(reversed(records), "")
-    connected = peers()
-    usb = [p[0] for p in connected if any(s.startswith("usb:") for s in p)]
-    # Windows ADB often omits usb: from the long listing. Ask ADB for USB only.
-    if windows and any(":" not in p[0] for p in connected):
-        try:
-            serial = adb("-d", "get-serialno")
-        except subprocess.CalledProcessError:
-            raise RuntimeError("请只连接一台已授权的 USB 头显。") from None
-        if any(p[0] == serial for p in connected):
-            usb = [serial]
+    # Refresh routes on every invocation. A USB transport and its Wi-Fi
+    # counterpart can belong to different servers, even within one session.
+    routes = {}
+    for server in local_servers():
+        rows = server_devices(server)
+        if rows is not None:
+            routes[server] = rows
+    if not routes:
+        routes[None] = peers()
+    usb = []
+    for server, rows in routes.items():
+        marked = [p[0] for p in rows if any(s.startswith("usb:") for s in p)]
+        if any((windows or p[0] not in marked) and ":" not in p[0]
+               and not p[0].startswith("emulator-")
+               and not p[0].endswith("._adb-tls-connect._tcp") for p in rows):
+            try:
+                serial = via(server, "-d", "get-serialno")
+            except subprocess.CalledProcessError:
+                raise RuntimeError("请只连接一台已授权的 USB 头显。") from None
+            if marked and serial not in marked:
+                raise RuntimeError("请只保留目标 USB 头显。")
+            if any(p[0] == serial for p in rows):
+                marked = [serial]
+        usb.extend((server, serial) for serial in marked)
     if len(usb) > 1:
         raise RuntimeError("请只保留目标 USB 头显。")
-    device = usb[0] if usb else None
+    usb_server, device = usb[0] if usb else (None, None)
     live_ip = ""
     if device:
-        known, model = identity(device)
+        known, model = identity(device, usb_server)
         if mode in ("on", "status", "connect"):
-            fields = shell(device, "ip", "-4", "-o", "addr", "show", "wlan0").split()
+            fields = shell(device, "ip", "-4", "-o", "addr", "show", "wlan0", server=usb_server).split()
             if "inet" in fields:
                 live_ip = fields[fields.index("inet")+1].split("/")[0]
                 address(live_ip)
@@ -115,21 +227,23 @@ def run(mode, ip=None):
     enrolled = known in records
     host = ip or live_ip or records.get(known, [""])[0]
     endpoint = address(host) if host else ""
-    online = any(p[0] == endpoint for p in connected)
+    matches = [server for server, rows in routes.items() if any(p[0] == endpoint for p in rows)]
+    online = bool(matches)
+    wifi_server = matches[0] if online else (usb_server if device else next(iter(routes)))
     if mode == "on":
         if not device or not live_ip:
             raise RuntimeError("请连接 USB、允许调试并接入可信 Wi-Fi。")
-        if shell(device, "getprop", "ro.adb.secure") != "1":
+        if shell(device, "getprop", "ro.adb.secure", server=usb_server) != "1":
             raise RuntimeError("头显未启用 ADB 身份验证。")
     elif not enrolled and mode != "status":
         raise RuntimeError("请先用 USB 登记这台 PICO 头显。")
     if online and (enrolled or mode == "on"):
-        token, remote = identity(endpoint)
+        token, remote = identity(endpoint, wifi_server)
         if token != known:
             raise RuntimeError("无线地址指向其他设备，已停止。")
         model = remote
     if mode == "status":
-        listening = bool(device and shell(device, "getprop", "service.adb.tcp.port") == port)
+        listening = bool(device and shell(device, "getprop", "service.adb.tcp.port", server=usb_server) == port)
         if enrolled and live_ip and (records[known][0] != live_ip or known != next(reversed(records))):
             save(records, known, live_ip, model)
         name, image = display(model)
@@ -138,35 +252,35 @@ def run(mode, ip=None):
                     model=name, image=image, updated=cache.stat().st_mtime if cache.exists() else 0)
     if mode == "disconnect":
         if online:
-            adb("disconnect", endpoint)
-            if any(p[0] == endpoint for p in peers()):
+            via(wifi_server, "disconnect", endpoint)
+            if any(p[0] == endpoint for p in peers(wifi_server)):
                 raise RuntimeError("无线连接尚未断开。")
         return "本机已断开，头显仍允许无线调试。"
     if mode == "off" and device:
         target = device
     else:
-        if mode == "on" and shell(device, "getprop", "service.adb.tcp.port") != port:
+        if mode == "on" and shell(device, "getprop", "service.adb.tcp.port", server=usb_server) != port:
             save(records, known, host, model)
-            adb("-s", device, "tcpip", port)
+            via(usb_server, "-s", device, "tcpip", port)
             time.sleep(2)
             online = False
         if not online:
-            adb("connect", endpoint)
-            if not any(p[0] == endpoint for p in peers()):
+            via(wifi_server, "connect", endpoint)
+            if not any(p[0] == endpoint for p in peers(wifi_server)):
                 raise RuntimeError("无线未连通，请检查同一 Wi-Fi、授权及 USB 连接。")
             try:
-                token, model = identity(endpoint)
+                token, model = identity(endpoint, wifi_server)
                 if token != known:
                     raise RuntimeError("无线设备与登记头显不符，已停止。")
             except (RuntimeError, subprocess.SubprocessError):
-                adb("disconnect", endpoint)
+                via(wifi_server, "disconnect", endpoint)
                 raise
         target = endpoint
     if mode == "off":
-        adb("-s", target, "usb")
+        via(usb_server if device else wifi_server, "-s", target, "usb")
         time.sleep(2)
         if device:
-            if shell(device, "getprop", "service.adb.tcp.port") not in ("-1", "0"):
+            if shell(device, "getprop", "service.adb.tcp.port", server=usb_server) not in ("-1", "0"):
                 raise RuntimeError("尚未确认端口关闭。")
             return "无线调试已关闭，USB 调试可用。"
         return "已请求切换到 USB，插线后可核验端口。"
