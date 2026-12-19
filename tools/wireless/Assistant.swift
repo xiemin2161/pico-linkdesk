@@ -1525,10 +1525,11 @@ private struct UpdateRing: View {
     var body: some View {
         Path { path in
             path.addArc(center:CGPoint(x:15,y:15), radius:7.5,
-                        startAngle:.degrees(60), endAngle:.degrees(360), clockwise:false)
-            path.move(to:CGPoint(x:19,y:11.5))
-            path.addLine(to:CGPoint(x:22.5,y:15))
-            path.addLine(to:CGPoint(x:26,y:11.5))
+                        startAngle:.degrees(45), endAngle:.degrees(315), clockwise:false)
+            path.addLine(to:CGPoint(x:21.7,y:11.1))
+            path.move(to:CGPoint(x:17.1,y:11.1))
+            path.addLine(to:CGPoint(x:21.7,y:11.1))
+            path.addLine(to:CGPoint(x:21.7,y:6.5))
         }
         .stroke(style:StrokeStyle(lineWidth:2.2,lineCap:.round,lineJoin:.round))
         .frame(width:30,height:30)

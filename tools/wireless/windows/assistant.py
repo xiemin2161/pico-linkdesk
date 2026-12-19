@@ -63,7 +63,7 @@ def connection_label(s):
     return transport + (" 已连接" if s.get("token") else " 未连接")
 
 
-CHECK_PATH = "M15 17.196152423A6 6 0 1 1 18 12 M15.2 9.2L18 12L20.8 9.2"
+CHECK_PATH = "M16.242641 16.242641A6 6 0 1 1 16.242641 7.757359L17.36 8.88 M13.68 8.88H17.36V5.2"
 
 
 def rolling_arrow(shift):
