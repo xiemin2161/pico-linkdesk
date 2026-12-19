@@ -2,6 +2,11 @@
 
 日期按本地开发记录和归档包整理。早期版本没有对应的 Git 提交，以下只记录可以核实的变化。
 
+## [0.28.1](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.28.1) · 安装说明与侧栏布局
+
+- Mac 左侧「设置」按钮不再显示新版版本号，避免长版本号换行导致布局错位。
+- 在 Mac 和 Windows 设置中新增默认收起的「安装说明」，展开可查看 overport 手动转换、导出命名、自动续装和超时重试步骤。
+
 ## [0.27.1](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.27.1) · 在线升级验证
 
 - 本次仅更新版本号和文档，沿用 0.27.0 的自动重启逻辑。

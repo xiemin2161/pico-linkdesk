@@ -4,14 +4,14 @@
 
 我用 PICO Space Pro 开发时，头显只有一个 USB-C 接口。插线调试占用了充电口，电脑供电又跟不上头显的耗电，开发到一半就得停下来充电。VR LinkDesk 可以先通过 USB 授权，再切换到 Wi-Fi 调试。看到「无线已连接」后，就能拔掉数据线，接上充电器继续开发。实际充电速度取决于电源、线材和头显负载。
 
-## 下载 VR LinkDesk 0.27.1
+## 下载 VR LinkDesk 0.28.1
 
 | 适用系统 | 官方安装包 | 安装方法 |
 | --- | --- | --- |
-| macOS 14 及以上，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.27.1/VR-LinkDesk-macOS-arm64-0.27.1.dmg) | 双击打开，拖入「应用程序」 |
-| Windows 10 / 11，x64 | [下载 Windows 安装向导](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.27.1/VR-LinkDesk-Windows-x64-0.27.1-Setup.exe) | 双击 Setup.exe，按向导安装 |
+| macOS 14 及以上，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.28.1/VR-LinkDesk-macOS-arm64-0.28.1.dmg) | 双击打开，拖入「应用程序」 |
+| Windows 10 / 11，x64 | [下载 Windows 安装向导](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.28.1/VR-LinkDesk-Windows-x64-0.28.1-Setup.exe) | 双击 Setup.exe，按向导安装 |
 
-[最新正式版](https://github.com/xiemin2161/vr-linkdesk/releases/latest) · [本版说明和 SHA-256](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.27.1) · [更新日志](CHANGELOG.md) · [项目主页](https://github.com/xiemin2161/vr-linkdesk)
+[最新正式版](https://github.com/xiemin2161/vr-linkdesk/releases/latest) · [本版说明和 SHA-256](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.28.1) · [更新日志](CHANGELOG.md) · [项目主页](https://github.com/xiemin2161/vr-linkdesk)
 
 两个安装包均内置 Python 和 ADB。Mac 版使用临时签名，未经 Apple 公证。Windows 版未做代码签名，可能需要安装 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe) 和头显 USB 驱动。请从本项目的 GitHub Releases 下载。
 
@@ -43,7 +43,7 @@
 
 从 0.26.0 起，检测与更新共用一个圆形按钮。检测时，环形箭头围绕圆心旋转。更新时，向上箭头在固定圆底内从下往上循环滚动。操作结束后动画停止。右上角提示会根据文字长度调整宽度，长消息自动换行。绿色对勾表示操作成功或当前已是最新版，红色叉号表示操作失败，蓝色信息图标表示正在处理或需要你操作。
 
-从 0.27.0 在线升级到 0.27.1 后，可在「设置」中确认版本号。使用 0.26.0 或更早版本时，安装成功后请手动重新打开应用。
+左侧「设置」按钮始终只显示齿轮图标和文字。升级后，打开「设置 → 关于 VR LinkDesk」确认版本号为 0.28.1。使用 0.26.0 或更早版本时，安装成功后请手动重新打开应用。
 
 下载后，工具会核对安装包名称、大小和 SHA-256，校验失败会停止更新。从 0.27.0 或更高版本发起在线更新时，Mac 自动替换成功后会退出并重新打开新版。如果无法自动替换，请按提示拖动安装。Windows 会在安装向导成功完成后自动打开新版。
 
@@ -51,7 +51,13 @@
 
 部分标准 OpenXR 应用可调整启动入口和声明。不同平台的专用运行库、授权和服务可能不兼容，安装成功不代表可以运行。仅处理你有权安装或修改的应用。
 
-安装普通 APK 无需 overport。将 Quest 应用转换为 PICO 版本时，须先在本机安装 overport。overport 由 ovrport 团队独立开发。VR LinkDesk 没有内置其引擎或运行库。需要外部转换时，由用户手动完成，工具可识别输出 APK 并匹配原有数据包。[overport 官方下载](https://github.com/ovrport/app/releases/latest) · [项目与许可](https://github.com/ovrport/app) · [操作步骤](docs/使用与排障.md#转换结果自动安装)
+安装普通 APK 无需 overport。需要外部转换的 Quest 应用，请先安装由 ovrport 团队独立开发的 overport。VR LinkDesk 没有内置其引擎或运行库。打开「设置」并展开「安装说明」即可查看完整步骤。
+
+1. 连接 PICO，关闭「原包安装」，把原 APK 或单个应用的文件夹拖入「应用管理 → 安装」。ZIP 请先解压。
+2. 若任务提示手动转换，VR LinkDesk 会尝试打开 overport。请把原 APK 再拖入 overport，手动点击转换并导出。
+3. 将 `游戏.output.apk` 保存到 `游戏.apk` 所在目录，保留原文件和数据包。保持头显连接，VR LinkDesk 校验通过后会自动匹配数据包并续装。若等待超过 30 分钟，请在导出后重新拖入原文件夹。
+
+[overport 官方下载](https://github.com/ovrport/app/releases/latest) · [项目与许可](https://github.com/ovrport/app) · [操作步骤](docs/使用与排障.md#转换结果自动安装)
 
 ## 更多资料
 
