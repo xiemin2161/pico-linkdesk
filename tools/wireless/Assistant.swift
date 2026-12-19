@@ -1570,12 +1570,57 @@ private struct UpdateButtonStyle: ButtonStyle {
     }
 }
 
+private struct InstallGuide: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private func steps(_ title: String, _ lines: [String]) -> some View {
+        VStack(alignment:.leading,spacing:9) {
+            Text(title).font(.headline)
+            ForEach(lines.indices,id:\.self) { i in
+                HStack(alignment:.top,spacing:9) {
+                    Text(String(i+1)).font(.caption.bold()).foregroundStyle(.blue)
+                        .frame(width:18,height:18).background(.blue.opacity(0.1),in:Circle())
+                    Text(lines[i]).fixedSize(horizontal:false,vertical:true)
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("安装说明").font(.title2.bold())
+            ScrollView {
+                VStack(alignment:.leading,spacing:16) {
+                    steps("安装 APK、ZIP 或文件夹", [
+                        "连接头显，确认目标设备。将可信的 APK、ZIP 或文件夹拖入安装区，也可以点击「选择文件」或「选择文件夹」。拖入后即开始安装。",
+                        "每个文件夹只放一个应用，保留 APK 和配套的 OBB 数据包。安装进度见队列，完成后可在「任务记录」查看结果。",
+                    ])
+                    steps("Quest 转 PICO（需要手动转换时）", [
+                        "在电脑上安装 overport，连接 PICO 并关闭「原包安装」。ZIP 请先解压。",
+                        "把原 APK 或应用文件夹拖入 VR LinkDesk。若提示手动转换，软件会尝试打开 overport。没有弹出窗口时，请自行打开。",
+                        "把同一个原 APK 再拖入 overport，点击转换。即使上一步拖入的是文件夹，这一步也只拖 APK。VR LinkDesk 不会代你执行转换。",
+                        "将结果导出到原 APK 所在文件夹，不要覆盖原文件。\n例如，保留「游戏.apk」，将结果保存为「游戏.output.apk」。",
+                        "保持头显连接和 VR LinkDesk 运行。校验通过后会自动匹配数据包并继续安装。若等待超过 30 分钟，请在导出后重新拖入原文件夹。",
+                    ])
+                }.frame(maxWidth:.infinity,alignment:.leading).padding(.trailing,8)
+            }
+            Divider()
+            HStack {
+                SwiftUI.Link("overport 官方下载",destination:LinkDeskUpdate.converterDownload)
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(22).frame(width:580,height:464)
+    }
+}
+
 private struct Dashboard: View {
     private enum StorageSection {
         case cleanup, deep
     }
 
     @ObservedObject var model: Model
+    @State private var showInstallGuide = false
     @State private var page = Page.applications
     @State private var uninstalling = false
     @State private var storageSection = StorageSection.cleanup
@@ -1697,10 +1742,16 @@ private struct Dashboard: View {
                     } else {
                         summary
                         Divider()
-                        Toggle("原包安装（仅下一批）",isOn:$model.original)
-                            .toggleStyle(.checkbox)
-                            .help("仅安装可信文件。保留 APK 和签名，自动匹配数据包，不做平台转换，可能无法运行。")
-                            .padding(.top,12)
+                        HStack {
+                            Toggle("原包安装（仅下一批）",isOn:$model.original)
+                                .toggleStyle(.checkbox)
+                                .help("仅安装可信文件。保留 APK 和签名，自动匹配数据包，不做平台转换，可能无法运行。")
+                            Spacer()
+                            Button("安装说明",systemImage:"questionmark.circle") { showInstallGuide = true }
+                                .buttonStyle(.link)
+                                .sheet(isPresented:$showInstallGuide) { InstallGuide() }
+                        }
+                        .padding(.top,12)
                         dropArea.padding(.top,8)
                         if !model.jobs.isEmpty { queue }
                     }
@@ -1729,21 +1780,9 @@ private struct Dashboard: View {
                             versionRow
                             SwiftUI.Link("VR LinkDesk 官方主页",destination:LinkDeskUpdate.homepage)
                         }
-                        Section("使用 overport 将 Quest 应用转换并安装到 PICO") {
+                        Section("关于 overport") {
                             LabeledContent("本机 overport", value: Model.converter.flatMap { Bundle(url:$0) }?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "应用程序目录未检测到")
                             Text("安装普通 APK 无需 overport。若 Quest 应用需要外部转换，请先在电脑上安装 overport，并手动完成转换。VR LinkDesk 不会代你操作 overport。").fixedSize(horizontal:false,vertical:true)
-                            DisclosureGroup("安装说明") {
-                                VStack(alignment:.leading,spacing:10) {
-                                    Text("1. 连接 PICO，打开「应用管理 → 安装」，关闭「原包安装」。如果是 ZIP，请先解压，保留原 APK 和数据包文件夹。").fixedSize(horizontal:false,vertical:true)
-                                    Text("2. 把原 APK 或只含一个应用的文件夹拖入 VR LinkDesk。需要手动转换时，VR LinkDesk 会尝试打开 overport。若窗口未弹出，请自行打开。").fixedSize(horizontal:false,vertical:true)
-                                    Text("3. 将同一个原 APK 再拖入 overport 窗口，点击转换按钮。即使上一步拖入的是文件夹，这一步也只拖 APK。").fixedSize(horizontal:false,vertical:true)
-                                    Text("4. 转换完成后，将结果导出到原 APK 所在文件夹。\n原文件若为「游戏.apk」，导出文件须命名为「游戏.output.apk」。不要覆盖原文件。").fixedSize(horizontal:false,vertical:true)
-                                    Text("5. 请勿关闭 VR LinkDesk 或断开头显。检测到导出文件并校验通过后，VR LinkDesk 会自动匹配数据包并继续安装，无需再次拖入。").fixedSize(horizontal:false,vertical:true)
-                                    Text("等待上限为 30 分钟。若已超时，请在导出完成后将原文件夹重新拖入 VR LinkDesk。").fixedSize(horizontal:false,vertical:true)
-                                }
-                                .frame(maxWidth:.infinity,alignment:.leading)
-                                .padding(.top,6)
-                            }
                             Text("overport 由 ovrport 团队独立开发。").foregroundStyle(.secondary)
                             SwiftUI.Link("overport 官方下载",destination:LinkDeskUpdate.converterDownload)
                             SwiftUI.Link("查看 overport 项目与许可", destination: URL(string: "https://github.com/ovrport/app")!)

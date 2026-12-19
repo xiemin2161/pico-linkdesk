@@ -4,33 +4,33 @@
 
 例如，安装一款带资源包的 VR 游戏时，把 APK 和配套的 OBB 放在同一个游戏文件夹里，直接拖入「应用管理」。VR LinkDesk 会核对应用和资源包是否匹配，按队列安装。遇到空间不足，可以先去「空间管理」扫描，再决定清理哪些内容。
 
-[下载 0.28.1](#下载安装) · [更新日志](CHANGELOG.md) · [使用与排障](docs/使用与排障.md) · [反馈问题](https://github.com/xiemin2161/vr-linkdesk/issues)
+[下载 0.29.0](#下载安装) · [更新日志](CHANGELOG.md) · [使用与排障](docs/使用与排障.md) · [反馈问题](https://github.com/xiemin2161/vr-linkdesk/issues)
 
 ## 下载安装
 
-| 系统 | 0.28.1 官方安装包 | 安装方式 |
+| 系统 | 0.29.0 官方安装包 | 安装方式 |
 | --- | --- | --- |
-| macOS 14 及以上，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.28.1/VR-LinkDesk-macOS-arm64-0.28.1.dmg) | 打开 DMG，将 VR LinkDesk 拖到「应用程序」，再从那里启动 |
-| Windows 10 / 11，x64 | [下载 Windows 版 Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.28.1/VR-LinkDesk-Windows-x64-0.28.1-Setup.exe) | 双击安装程序，按向导完成安装 |
+| macOS 14 及以上，Apple 芯片 | [下载 Mac 版 DMG](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.29.0/VR-LinkDesk-macOS-arm64-0.29.0.dmg) | 打开 DMG，将 VR LinkDesk 拖到「应用程序」，再从那里启动 |
+| Windows 10 / 11，x64 | [下载 Windows 版 Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.29.0/VR-LinkDesk-Windows-x64-0.29.0-Setup.exe) | 双击安装程序，按向导完成安装 |
 
-[查看最新正式版](https://github.com/xiemin2161/vr-linkdesk/releases/latest) · [核对 0.28.1 安装包的 SHA-256](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.28.1)
+[查看最新正式版](https://github.com/xiemin2161/vr-linkdesk/releases/latest) · [核对 0.29.0 安装包的 SHA-256](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.29.0)
 
 两个安装包都内置 ADB 和 Python。Mac 版采用临时签名，未经 Apple 公证。Windows 版未做代码签名，部分电脑还需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。请从本项目的 GitHub Releases 下载。
 
-**已经装了旧版？** 在「设置 → 关于 VR LinkDesk」查看版本并检查更新。0.28.1 将 overport 安装说明整理成可展开的步骤，同时移除了 Mac 侧栏「设置」按钮上的版本号，避免长版本号挤占导航空间。
+**已经装了旧版？** 在「设置 → 关于 VR LinkDesk」查看版本并检查更新。0.29.0 将「安装说明」从「设置」移到「应用管理 → 安装」的拖放区右上方。
 
 ## 从哪里开始
 
 | 你想做什么 | 在哪里操作 |
 | --- | --- |
 | 连接头显、查看电量和剩余空间、切换有线或无线调试 | 我的设备 |
-| 批量安装应用、匹配游戏数据包、查找和卸载大应用 | 应用管理 |
+| 查看安装说明、批量安装应用、匹配游戏数据包、查找和卸载大应用 | 应用管理 |
 | 把电脑文件传到头显，或将头显录屏下载到电脑 | 文件管理 |
 | 扫描缓存、保护指定目录、复查清理结果 | 空间管理 |
 | 查看安装结果，排查某个任务为什么失败 | 任务记录 |
-| 检查更新、查看转换步骤、下载 overport | 设置 |
+| 检查更新、查看 overport 依赖和下载链接 | 设置 |
 
-下图均来自 macOS 版 VR LinkDesk 0.28.1 的实际窗口。部分截图只展示操作区域，以隐藏设备地址和私人信息。
+以下均为 macOS 实际窗口截图。安装页、安装说明弹窗和设置页来自 0.29.0，其余来自 0.28.1。部分截图只展示操作区域，以隐藏设备地址和私人信息。
 
 ## 连接头显
 
@@ -62,7 +62,11 @@ VR LinkDesk 会查找电脑上正在运行的 ADB 服务，并核对设备身份
 
 打开「应用管理 → 安装」。**拖入后会开始安装**，请先确认目标设备和文件来源。可以一次选择多个应用排队，每个应用使用独立的文件夹或压缩包。
 
-![应用管理的安装页，支持拖入 APK、ZIP 和解压后的文件夹](docs/screenshots/0.28.1/install.png)
+![安装区右上方的安装说明入口](docs/screenshots/0.29.0/install.png)
+
+点击「安装说明」可查看普通安装和 Quest 转 PICO 的完整步骤。弹窗底部提供 overport 官方下载链接，点击「关闭」即可返回安装页。
+
+![安装说明弹窗中的两种安装流程](docs/screenshots/0.29.0/guide.png)
 
 - **单个 APK** 可以直接拖入。普通 APK 安装无需 overport。
 - **APK 和 OBB 数据包** 可以一起打成 ZIP，也可以直接拖入解压后的整个文件夹。不要只拖出 APK 而漏掉资源。
@@ -90,7 +94,7 @@ VR LinkDesk 会查找电脑上正在运行的 ADB 服务，并核对设备身份
 4. 将结果保存到原 APK 旁边。例如原文件是 `游戏.apk`，导出文件应为 `游戏.output.apk`。不要覆盖原 APK，也不要移走数据包。
 5. 保持 VR LinkDesk 打开并保持头显连接。检测到结果后，工具会校验包名、版本、PICO 声明和签名，通过后自动匹配数据包并继续安装。
 
-等待上限为 30 分钟。超时后可在导出完成时重新拖入原文件夹。已有同名结果时，工具会优先使用它，重新转换前请先移走旧结果。也可以在「设置」展开「安装说明」随时查看步骤。
+等待上限为 30 分钟。超时后可在导出完成时重新拖入原文件夹。已有同名结果时，工具会优先使用它，重新转换前请先移走旧结果。
 
 仅处理你有权安装或修改的应用。平台专用运行库、授权和服务可能不兼容，安装成功不保证能运行。暂不支持拆分 APK 和私有数据目录迁移。[了解 overport 项目与许可](https://github.com/ovrport/app)
 
@@ -145,7 +149,7 @@ VR LinkDesk 会查找电脑上正在运行的 ADB 服务，并核对设备身份
 
 VR LinkDesk 启动时会检查本仓库的 GitHub 最新正式版。手动更新前，请先完成正在进行的安装、传输和清理任务。
 
-![设置页显示当前版本、检查更新按钮和默认收起的 overport 安装说明](docs/screenshots/0.28.1/settings.png)
+![设置页保留版本检查、overport 安装状态和官方下载链接](docs/screenshots/0.29.0/settings.png)
 
 1. 打开「设置 → 关于 VR LinkDesk」，点击版本号旁的圆形箭头。检测期间箭头会旋转。
 2. 出现绿色「有新版本」标签后，点击向上箭头下载。工具会核对文件名、大小和 SHA-256，校验失败时停止更新。

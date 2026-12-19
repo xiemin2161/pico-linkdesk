@@ -906,7 +906,13 @@ class Assistant(wx.Frame):
             control.Hide()
         self.original = wx.CheckBox(install, label="原包安装（仅下一批）")
         self.original.SetToolTip("仅安装可信文件。保留 APK 和签名，自动匹配数据包，不做平台转换，可能无法运行。")
-        install.GetSizer().Add(self.original, 0, wx.BOTTOM, dip(10))
+        options = wx.BoxSizer(wx.HORIZONTAL)
+        options.Add(self.original, 0, wx.ALIGN_CENTER_VERTICAL)
+        options.AddStretchSpacer()
+        instructions = wx.Button(install, label="安装说明")
+        instructions.Bind(wx.EVT_BUTTON, self.show_install_guide)
+        options.Add(instructions)
+        install.GetSizer().Add(options, 0, wx.EXPAND | wx.BOTTOM, dip(10))
         self.drop = wx.Panel(install)
         self.drop.SetBackgroundColour("#EDF6FF")
         self.drop.SetDropTarget(Drop(self))
@@ -982,7 +988,7 @@ class Assistant(wx.Frame):
         version_row.Add(self.check_update_button, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
         about.Add(version_row, 0, wx.EXPAND | wx.ALL, dip(8))
         settings.GetSizer().Add(about, 0, wx.EXPAND | wx.TOP, dip(22))
-        guide = wx.StaticBoxSizer(wx.VERTICAL, settings, "使用 overport 将 Quest 应用转换并安装到 PICO")
+        guide = wx.StaticBoxSizer(wx.VERTICAL, settings, "关于 overport")
         box = guide.GetStaticBox()
         def guide_line(parent, sizer, text):
             line = wx.StaticText(parent, label=text)
@@ -992,26 +998,6 @@ class Assistant(wx.Frame):
             sizer.Add(line, 0, wx.LEFT | wx.RIGHT | wx.TOP, dip(8))
 
         guide_line(box, guide, "安装普通 APK 无需 overport。若 Quest 应用需要外部转换，请先在电脑上安装 overport，并手动完成转换。VR LinkDesk 不会代你操作 overport。")
-        instructions = wx.CollapsiblePane(box, label="安装说明", style=wx.CP_NO_TLW_RESIZE)
-        guide.Add(instructions, 0, wx.EXPAND | wx.ALL, dip(8))
-        details = instructions.GetPane()
-        details.SetSizer(wx.BoxSizer(wx.VERTICAL))
-        for text in (
-            "1. 连接 PICO，打开「应用管理 → 安装」，关闭「原包安装」。如果是 ZIP，请先解压，保留原 APK 和数据包文件夹。",
-            "2. 把原 APK 或只含一个应用的文件夹拖入 VR LinkDesk。需要手动转换时，VR LinkDesk 会尝试打开 overport。若窗口未弹出，请自行打开。",
-            "3. 将同一个原 APK 再拖入 overport 窗口，点击转换按钮。即使上一步拖入的是文件夹，这一步也只拖 APK。",
-            "4. 转换完成后，将结果导出到原 APK 所在文件夹。\n原文件若为「游戏.apk」，导出文件须命名为「游戏.output.apk」。不要覆盖原文件。",
-            "5. 请勿关闭 VR LinkDesk 或断开头显。检测到导出文件并校验通过后，VR LinkDesk 会自动匹配数据包并继续安装，无需再次拖入。",
-            "等待上限为 30 分钟。若已超时，请在导出完成后将原文件夹重新拖入 VR LinkDesk。",
-        ):
-            guide_line(details, details.GetSizer(), text)
-
-        def resize_guide(event):
-            settings.Layout()
-            settings.FitInside()
-            event.Skip()
-
-        instructions.Bind(wx.EVT_COLLAPSIBLEPANE_CHANGED, resize_guide)
         guide_line(box, guide, "overport 由 ovrport 团队独立开发。")
         links = wx.BoxSizer(wx.HORIZONTAL)
         for label, url in (("VR LinkDesk 官方主页", updater.HOME_PAGE),
@@ -1051,6 +1037,51 @@ class Assistant(wx.Frame):
         self.copy.Bind(wx.EVT_BUTTON, self.copy_address)
         self.start()
         self.check_updates()
+
+    def show_install_guide(self, event):
+        with wx.Dialog(self, title="安装说明", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER) as dialog:
+            dip = dialog.FromDIP
+            layout = wx.BoxSizer(wx.VERTICAL)
+            body = wx.ScrolledWindow(dialog, style=wx.VSCROLL | wx.BORDER_NONE)
+            body.SetScrollRate(0, dip(12))
+            content = wx.BoxSizer(wx.VERTICAL)
+            body.SetSizer(content)
+            for title, steps in (
+                ("安装 APK、ZIP 或文件夹", (
+                    "连接头显，确认目标设备。将可信的 APK、ZIP 或文件夹拖入安装区，也可以点击「选择文件」或「选择文件夹」。拖入后即开始安装。",
+                    "每个文件夹只放一个应用，保留 APK 和配套的 OBB 数据包。安装进度见队列，完成后可在「任务记录」查看结果。",
+                )),
+                ("Quest 转 PICO（需要手动转换时）", (
+                    "在电脑上安装 overport，连接 PICO 并关闭「原包安装」。ZIP 请先解压。",
+                    "把原 APK 或应用文件夹拖入 VR LinkDesk。若提示手动转换，软件会尝试打开 overport。没有弹出窗口时，请自行打开。",
+                    "把同一个原 APK 再拖入 overport，点击转换。即使上一步拖入的是文件夹，这一步也只拖 APK。VR LinkDesk 不会代你执行转换。",
+                    "将结果导出到原 APK 所在文件夹，不要覆盖原文件。\n例如，保留「游戏.apk」，将结果保存为「游戏.output.apk」。",
+                    "保持头显连接和 VR LinkDesk 运行。校验通过后会自动匹配数据包并继续安装。若等待超过 30 分钟，请在导出后重新拖入原文件夹。",
+                )),
+            ):
+                heading = wx.StaticText(body, label=title)
+                heading.SetFont(heading.GetFont().Larger().Bold())
+                content.Add(heading, 0, wx.BOTTOM, dip(10))
+                for number, text in enumerate(steps, 1):
+                    line = wx.StaticText(body)
+                    dc = wx.ClientDC(line)
+                    dc.SetFont(line.GetFont())
+                    line.SetLabelText(wordwrap(f"{number}. {text}", dip(515), dc))
+                    content.Add(line, 0, wx.BOTTOM, dip(12))
+            layout.Add(body, 1, wx.EXPAND | wx.ALL, dip(18))
+            footer = wx.BoxSizer(wx.HORIZONTAL)
+            footer.Add(wx.adv.HyperlinkCtrl(dialog, wx.ID_ANY, "overport 官方下载",
+                                            "https://github.com/ovrport/app/releases/latest"),
+                       0, wx.ALIGN_CENTER_VERTICAL)
+            footer.AddStretchSpacer()
+            footer.Add(wx.Button(dialog, wx.ID_CANCEL, "关闭"))
+            layout.Add(footer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, dip(18))
+            dialog.SetSizer(layout)
+            dialog.SetMinClientSize(dip((580, 320)))
+            dialog.SetClientSize(dip((590, 500)))
+            body.FitInside()
+            dialog.CentreOnParent()
+            dialog.ShowModal()
 
     @staticmethod
     def section_pages(parent, labels, default):
