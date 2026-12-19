@@ -975,8 +975,8 @@ class Assistant(wx.Frame):
                                       if self.available_update else self.check_updates(manual=True))
         version_row.Add(self.check_update_button, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
         about.Add(version_row, 0, wx.EXPAND | wx.ALL, dip(8))
-        for text in ("VR LinkDesk 可为部分标准 OpenXR 应用调整 PICO 启动入口和 VR 声明。",
-                     "overport 转换引擎由 ovrport 项目团队独立开发。需要转换时仅打开应用窗口，由你手动完成转换。"):
+        for text in ("安装普通 APK 无需 overport。将 Quest 应用转换为 PICO 版本时，须先在本机安装 overport。",
+                     "overport 由 ovrport 团队独立开发。请在 overport 中手动完成转换，VR LinkDesk 会识别转换后的 APK 并匹配原数据包。"):
             line = wx.StaticText(box, label=text)
             line.Wrap(dip(570))
             about.Add(line, 0, wx.ALL, dip(8))

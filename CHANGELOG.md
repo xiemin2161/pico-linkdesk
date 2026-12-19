@@ -2,6 +2,11 @@
 
 日期按本地开发记录和归档包整理。早期版本没有对应的 Git 提交，以下只记录可以核实的变化。
 
+## [0.27.0](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.27.0) · 在线更新后自动重启
+
+- 从本版发起在线更新时，Mac 自动替换成功后退出并重启，Windows 安装向导成功完成后自动启动新版。
+- 设置页说明 Quest 转 PICO 所需的 overport 依赖及手动转换步骤。
+
 ## [0.26.0](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.26.0) · 圆形更新按钮
 
 - 设置页的检测和更新共用圆形按钮。检测时环形箭头绕按钮圆心旋转，更新时向上箭头从下往上循环滚动，操作结束后停止。

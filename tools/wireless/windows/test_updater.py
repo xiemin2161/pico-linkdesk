@@ -94,7 +94,7 @@ class UpdateTests(unittest.TestCase):
         installer = Path("test") / "VR-LinkDesk-Windows-x64-0.23.0-Setup.exe"
         with patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), patch.object(subprocess, "Popen") as spawn:
             updater.launch(installer)
-        spawn.assert_called_once_with([str(installer)], cwd=installer.parent, creationflags=0x08000000,
+        spawn.assert_called_once_with([str(installer), "/LINKDESKUPDATE"], cwd=installer.parent, creationflags=0x08000000,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

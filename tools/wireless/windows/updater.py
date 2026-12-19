@@ -146,5 +146,5 @@ def discard(installer):
 
 
 def launch(installer):
-    subprocess.Popen([str(installer)], cwd=installer.parent, creationflags=subprocess.CREATE_NO_WINDOW,
+    subprocess.Popen([str(installer), "/LINKDESKUPDATE"], cwd=installer.parent, creationflags=subprocess.CREATE_NO_WINDOW,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

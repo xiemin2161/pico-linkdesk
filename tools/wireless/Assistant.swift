@@ -306,6 +306,29 @@ private struct LinkDeskUpdate {
         }
     }
 
+    private static let installDirectory = URL(fileURLWithPath:"/Applications",isDirectory:true)
+
+    static func scheduleRelaunch() throws {
+        // Launch Services must not forward the open request to the exiting process.
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath:"/bin/sh")
+        helper.arguments = ["-c", """
+            attempt=0
+            while [ "$attempt" -lt 300 ]; do
+                attempt=$((attempt + 1))
+                if ! kill -0 "$1" 2>/dev/null; then
+                    exec /usr/bin/open "$2"
+                fi
+                /bin/sleep 0.1
+            done
+            """, "linkdesk-relaunch", String(ProcessInfo.processInfo.processIdentifier),
+            installDirectory.appendingPathComponent(appName).path]
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        try helper.run()
+    }
+
     func install() async throws -> ManualInstall? {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent("vr-linkdesk-\(UUID().uuidString)",isDirectory:true)
@@ -341,7 +364,7 @@ private struct LinkDeskUpdate {
         let app = mount.appendingPathComponent(Self.appName,isDirectory:true)
         try verifyApp(app)
         do {
-            try replaceApp(from:app,in:URL(fileURLWithPath:"/Applications",isDirectory:true))
+            try replaceApp(from:app,in:Self.installDirectory)
             return nil
         } catch where Self.permissionDenied(error) {
             keepImage = true
@@ -400,7 +423,12 @@ final class Model: ObservableObject {
                     installedUpdateVersion = update.version
                     availableUpdate = nil
                     updateVersion = nil
-                    toast("已安装 v\(update.version)，请退出后重新打开 VR LinkDesk。")
+                    do {
+                        try LinkDeskUpdate.scheduleRelaunch()
+                        NSApp.terminate(nil)
+                    } catch {
+                        toast("新版已安装，但无法自动重启。请退出后从「应用程序」打开新版。",error:true)
+                    }
                 }
             } catch {
                 toast((error as? UpdateError)?.reason ?? "无法下载或安装更新，请稍后重试。",error:true)
@@ -605,7 +633,7 @@ final class Model: ObservableObject {
 
     @discardableResult func enqueue(_ urls:[URL]) -> Bool {
         guard !installingUpdate, installedUpdateVersion == nil else {
-            toast("正在更新，请在更新完成并重新打开后再安装应用。",error:true)
+            toast("正在更新，请等待应用自动重启后再安装。",error:true)
             return false
         }
         guard let token = link.target, busy.isEmpty, !removing, !fileBusy, queued == nil else {
@@ -1703,13 +1731,10 @@ private struct Dashboard: View {
                             }
                         Section("关于 VR LinkDesk") {
                             versionRow
-                            if let version = model.installedUpdateVersion {
-                                Text("已安装 v\(version)，请退出后重新打开。").foregroundStyle(.secondary)
-                            }
                             SwiftUI.Link("VR LinkDesk 官方主页",destination:LinkDeskUpdate.homepage)
                             LabeledContent("本机 overport", value: Model.converter.flatMap { Bundle(url:$0) }?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "应用程序目录未检测到")
-                            Text("VR LinkDesk 可为部分标准 OpenXR 应用调整 PICO 启动入口和 VR 声明。")
-                            Text("overport 转换引擎由 ovrport 项目团队独立开发。需要转换时仅打开应用窗口，由你手动完成转换。")
+                            Text("安装普通 APK 无需 overport。将 Quest 应用转换为 PICO 版本时，须先在本机安装 overport。").fixedSize(horizontal:false,vertical:true)
+                            Text("overport 由 ovrport 团队独立开发。请在 overport 中手动完成转换，VR LinkDesk 会识别转换后的 APK 并匹配原数据包。")
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                             SwiftUI.Link("overport 官方下载",destination:LinkDeskUpdate.converterDownload)

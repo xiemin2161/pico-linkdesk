@@ -1,5 +1,6 @@
 Unicode true
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
 !define APP "VR LinkDesk"
@@ -17,11 +18,12 @@ VIAddVersionKey "FileDescription" "VR LinkDesk安装向导"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "VR LinkDesk"
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 VR LinkDesk"
-!define MUI_WELCOMEPAGE_TEXT "通过 USB 或 Wi-Fi 管理 PICO 和 Quest 头显，拖入 APK 或 ZIP 进行安装。$\r$\n$\r$\n如果已打开旧版，请先退出，再单击“下一步”。"
+!define MUI_WELCOMEPAGE_TEXT "通过 USB 或 Wi-Fi 管理 PICO 和 Quest 头显，拖入 APK 或 ZIP 进行安装。$\r$\n$\r$\n通过应用内更新时，安装成功后会自动打开新版。手动安装前请先退出旧版。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpdateFinish
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -35,7 +37,29 @@ Function .onVerifyInstDir
     Abort
   ${EndIf}
 FunctionEnd
+Var OnlineUpdate
+Function SkipUpdateFinish
+  ${If} $OnlineUpdate == 1
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+  ${If} $OnlineUpdate == 1
+    SetOutPath "$INSTDIR"
+    ClearErrors
+    Exec '"$INSTDIR\VR LinkDesk.exe"'
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "新版已安装，但无法自动启动。请从开始菜单打开 VR LinkDesk。"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 Function .onInit
+  ${GetParameters} $0
+  ${If} $0 == "/LINKDESKUPDATE"
+    StrCpy $OnlineUpdate 1
+  ${EndIf}
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
     MessageBox MB_ICONSTOP "此版本需要 Windows 10 或更高版本的 64 位系统。"
