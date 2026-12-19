@@ -63,12 +63,26 @@ def connection_label(s):
     return transport + (" 已连接" if s.get("token") else " 未连接")
 
 
-CHECK_PATH = "M20 10A8 8 0 1 0 19.6 15 M20 4V10H14"
+CHECK_PATH = "M15 17.196152423A6 6 0 1 1 18 12 M15.2 9.2L18 12L20.8 9.2"
 
 
-def icon_bitmap(size, path, circle=None, angle=0):
+def rolling_arrow(shift):
+    # Clip both copies to the center strip before rendering with wx SVG.
+    parts = []
+    for top in (6 - shift, 24 - shift):
+        if top + 12 <= 4 or top >= 20:
+            continue
+        parts.append(f"M12 {max(top, 4)}V{min(top + 12, 20)}")
+        start, end = max(0, 4 - top), min(5, 20 - top)
+        if start < end:
+            for side in (-1, 1):
+                parts.append(f"M{12 + side * start} {top + start}L{12 + side * end} {top + end}")
+    return " ".join(parts)
+
+
+def icon_bitmap(size, path, circle=None, angle=0, stroke=None):
     background = f'<circle cx="12" cy="12" r="12" fill="{circle}"/>' if circle else ""
-    stroke = "#FFFFFF" if circle else "#28558A"
+    stroke = stroke or ("#FFFFFF" if circle else "#28558A")
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
            f'{background}<path transform="rotate({angle} 12 12)" d="{path}" fill="none" '
            f'stroke="{stroke}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>')
@@ -78,8 +92,6 @@ def icon_bitmap(size, path, circle=None, angle=0):
 
 def connection_icons(size):
     paths = {
-        "check": CHECK_PATH,
-        "update": "M12 21V3 M5 10L12 3L19 10",
         "usb": "M9 9V3H15V9 M11.5 6H12.5 M7 9H17V14Q17 17 14 17H10Q7 17 7 14Z M12 17V22",
         "wifi": "M2 8Q12 -0.5 22 8 M5.5 12Q12 6 18.5 12 M9 16Q12 13 15 16 M11.8 20H12.2",
         "source": "M19 9C19 14 12 21 12 21S5 14 5 9A7 7 0 0 1 19 9Z M14.5 9A2.5 2.5 0 1 1 9.5 9A2.5 2.5 0 1 1 14.5 9Z",
@@ -948,11 +960,15 @@ class Assistant(wx.Frame):
         self.update_badge.SetBackgroundColour("#DEF7E7")
         self.update_badge.Hide()
         version_row.Add(self.update_badge, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
-        self.update_icons = icons
-        self.check_frames = [icon_bitmap(dip(18), CHECK_PATH, angle=i * 15) for i in range(24)]
+        def button_frame(path, angle=0):
+            return icon_bitmap(dip(30), path, "#E0EFFF", angle, "#096BD9")
+
+        self.check_frames = [button_frame(CHECK_PATH, i * 15) for i in range(24)]
+        self.install_frames = [button_frame(rolling_arrow(i * 18 / 28)) for i in range(28)]
         self.spin_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.spin_update, self.spin_timer)
-        self.check_update_button = wx.BitmapButton(box, bitmap=icons["check"], size=dip((30, 30)))
+        self.check_update_button = wx.BitmapButton(box, bitmap=self.check_frames[0],
+                                                  size=dip((32, 32)), style=wx.BORDER_NONE)
         self.check_update_button.SetName("检测更新")
         self.check_update_button.SetToolTip("检测更新")
         self.check_update_button.Bind(wx.EVT_BUTTON, lambda event: self.install_update(event)
@@ -2136,20 +2152,21 @@ class Assistant(wx.Frame):
         self.checking_update = True
         self.check_update_button.Disable()
         self.check_manual = manual
-        self.check_started = monotonic()
+        self.update_animation_start = monotonic()
         self.check_future = self.update_worker.submit(updater.check_latest, self.current_version)
         self.spin_timer.Start(29)
 
     def spin_update(self, event):
-        if self.closing:
+        if self.closing or not (self.checking_update or self.updating):
             self.spin_timer.Stop()
             return
-        elapsed = monotonic() - self.check_started
-        if self.check_future.done() and (not self.check_manual or elapsed >= 0.7):
+        elapsed = monotonic() - self.update_animation_start
+        if self.checking_update and self.check_future.done() and (not self.check_manual or elapsed >= 0.7):
             self.spin_timer.Stop()
             self.finish_update_check(self.check_future, self.check_manual)
             return
-        frame = self.check_frames[int(elapsed * len(self.check_frames) / 0.7) % len(self.check_frames)]
+        frames, period = (self.install_frames, 0.8) if self.updating else (self.check_frames, 0.7)
+        frame = frames[int(elapsed * len(frames) / period) % len(frames)]
         self.check_update_button.SetBitmapDisabled(frame)
         self.check_update_button.Refresh()
 
@@ -2169,7 +2186,7 @@ class Assistant(wx.Frame):
         available = self.available_update
         action = f"更新至 v{available.version}" if available else "检测更新"
         self.update_badge.Show(bool(available))
-        icon = self.update_icons["update" if available else "check"]
+        icon = self.install_frames[0] if available else self.check_frames[0]
         self.check_update_button.SetBitmap(icon)
         self.check_update_button.SetBitmapDisabled(icon)
         self.check_update_button.SetName(action)
@@ -2191,11 +2208,15 @@ class Assistant(wx.Frame):
             self.toast("请等当前操作结束后再更新。", True)
             return
         self.updating = True
+        self.update_animation_start = monotonic()
         self.check_update_button.Disable()
+        self.spin_timer.Start(29)
         self.toast("正在下载并校验安装包…", info=True)
 
         def done(installer, error):
+            self.spin_timer.Stop()
             self.updating = False
+            self.check_update_button.SetBitmapDisabled(self.install_frames[0])
             self.check_update_button.Enable()
             if error:
                 self.toast(error, True)

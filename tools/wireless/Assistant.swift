@@ -359,7 +359,7 @@ final class Model: ObservableObject {
     private var checkedOnStart = false
     var canInstallUpdate: Bool { !working && jobs.isEmpty && !loadingApps && !polling && !readingInfo && busy.isEmpty && queued == nil }
 
-    private(set) var checkStarted = Date()
+    private(set) var updateAnimationStart = Date()
     func checkForUpdate(manual:Bool = false) {
         guard !checkingUpdate, !installingUpdate, installedUpdateVersion == nil, manual || !checkedOnStart else { return }
         checkedOnStart = true
@@ -367,7 +367,7 @@ final class Model: ObservableObject {
             if manual { toast("无法识别当前应用版本。",error:true) }
             return
         }
-        checkStarted = Date()
+        updateAnimationStart = Date()
         checkingUpdate = true
         Task { @MainActor in
             defer { checkingUpdate = false }
@@ -386,6 +386,7 @@ final class Model: ObservableObject {
 
     func installUpdate() {
         guard canInstallUpdate, !checkingUpdate, let update = availableUpdate else { return }
+        updateAnimationStart = Date()
         installingUpdate = true
         toast("正在下载并验证 v\(update.version)。", info:true)
         Task { @MainActor in
@@ -1519,6 +1520,27 @@ private enum Page: String, CaseIterable {
     }
 }
 
+// Keep the arc center on the button axis regardless of the arrowhead bounds.
+private struct UpdateRing: View {
+    var body: some View {
+        Path { path in
+            path.addArc(center:CGPoint(x:15,y:15), radius:7.5,
+                        startAngle:.degrees(60), endAngle:.degrees(360), clockwise:false)
+            path.move(to:CGPoint(x:19,y:11.5))
+            path.addLine(to:CGPoint(x:22.5,y:15))
+            path.addLine(to:CGPoint(x:26,y:11.5))
+        }
+        .stroke(style:StrokeStyle(lineWidth:2.2,lineCap:.round,lineJoin:.round))
+        .frame(width:30,height:30)
+    }
+}
+
+private struct UpdateButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
 private struct Dashboard: View {
     private enum StorageSection {
         case cleanup, deep
@@ -1560,7 +1582,7 @@ private struct Dashboard: View {
 
     private var versionRow: some View {
         let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "开发版"
-        let action = model.checkingUpdate ? "正在检测更新" : model.updateVersion.map { "更新至 v\($0)" } ?? "检测更新"
+        let action = model.installingUpdate ? "正在更新" : model.checkingUpdate ? "正在检测更新" : model.updateVersion.map { "更新至 v\($0)" } ?? "检测更新"
         return LabeledContent("版本") {
             HStack(spacing:8) {
                 Text(version)
@@ -1574,19 +1596,34 @@ private struct Dashboard: View {
                     else { model.checkForUpdate(manual:true) }
                 } label: {
                     Group {
-                        if model.checkingUpdate {
+                        if model.installingUpdate {
                             TimelineView(.animation) { tick in
-                                Image(systemName:"arrow.clockwise")
-                                    .rotationEffect(.degrees(tick.date.timeIntervalSince(model.checkStarted) * 360 / 0.7))
+                                let elapsed = tick.date.timeIntervalSince(model.updateAnimationStart)
+                                let shift = CGFloat((elapsed / 0.8).truncatingRemainder(dividingBy:1)) * 22
+                                ZStack {
+                                    Image(systemName:"arrow.up").offset(y:-shift)
+                                    Image(systemName:"arrow.up").offset(y:22-shift)
+                                }
+                                .frame(width:20,height:20).clipped()
                             }
+                        } else if model.checkingUpdate {
+                            TimelineView(.animation) { tick in
+                                UpdateRing()
+                                    .rotationEffect(.degrees(tick.date.timeIntervalSince(model.updateAnimationStart) * 360 / 0.7), anchor:.center)
+                            }
+                        } else if model.updateVersion == nil {
+                            UpdateRing()
                         } else {
-                            Image(systemName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up")
+                            Image(systemName:"arrow.up")
                         }
                     }
                     .font(.system(size:15,weight:.semibold))
-                    .frame(width:26,height:26).contentShape(Rectangle())
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width:30,height:30)
+                    .background(Color.accentColor.opacity(0.13),in:Circle())
+                    .contentShape(Circle())
                 }
-                .buttonStyle(.borderless).help(action).accessibilityLabel(Text(action))
+                .buttonStyle(UpdateButtonStyle()).help(action).accessibilityLabel(Text(action))
                 .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil ||
                           (model.updateVersion != nil && !model.canInstallUpdate))
             }
