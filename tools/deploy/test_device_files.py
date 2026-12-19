@@ -1,0 +1,167 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+os.environ.setdefault("FORGE_ROOT", os.getcwd())
+import desk
+import device_files
+
+
+@unittest.skipIf(os.name == "nt", "共享存储模拟依赖本机 POSIX shell")
+class SharedStorageTests(unittest.TestCase):
+    def setUp(self):
+        work = Path(os.environ.get("LINKDESK_TEST_WORK", Path.cwd() / ".codex" / "work" / "test-device-files"))
+        work.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(dir=work)
+        self.addCleanup(temporary.cleanup)
+        self.local = Path(temporary.name).resolve()
+        self.device = self.local / "sdcard"
+        self.device.mkdir()
+
+    def adb(self, shell, no_tty, command, *, verify, timeout, source=None, destination=None):
+        self.assertEqual((shell, no_tty, verify), ("shell", "-T", True))
+        args = shlex.split(command)
+        args[2] = args[2].replace("/sdcard", shlex.quote(str(self.device)))
+        if sys.platform == "darwin":
+            args[2] = args[2].replace("stat -c %s", "stat -f %z").replace("mv -nT", "mv -n")
+        output = subprocess.run(args, stdin=source if source is not None else subprocess.DEVNULL,
+                                stdout=destination or subprocess.PIPE,
+                                stderr=subprocess.PIPE, check=False, timeout=timeout)
+        if output.returncode:
+            raise RuntimeError(device_files.remote_error(output.stderr.decode()) or "模拟设备操作失败")
+        return output.stdout.decode() if destination is None else ""
+
+    def run_files(self, action, path, local=""):
+        return device_files.run(self.adb, action, path, local)
+
+    def test_binary_transfer_listing_and_deletion(self):
+        name = "中文 'a\"; $() *\t\n文件.bin"
+        directory = "共享 空间"
+        binary = bytes(range(256)) * 257
+        source = self.local / "来 源.bin"
+        source.write_bytes(binary)
+        self.assertEqual(self.run_files("list", ""), {"items": []})
+        self.assertEqual(self.run_files("mkdir", directory), {})
+        self.assertEqual(self.run_files("upload", directory + "/" + name, source), {})
+        self.assertEqual(self.run_files("list", directory), {
+            "items": [{"name": name, "dir": False, "size": len(binary)}],
+        })
+        self.assertEqual(self.run_files("list", ""), {
+            "items": [{"name": directory, "dir": True, "size": 0}],
+        })
+        destination = self.local / "下 载.bin"
+        self.assertEqual(self.run_files("download", directory + "/" + name, destination), {})
+        self.assertEqual(destination.read_bytes(), binary)
+        with self.assertRaisesRegex(RuntimeError, "空文件夹"):
+            self.run_files("delete", directory)
+        self.assertEqual(self.run_files("delete", directory + "/" + name), {})
+        self.assertEqual(self.run_files("delete", directory), {})
+
+    def test_move_across_directories_and_back_to_root(self):
+        name = "带空格 ' &.jpg"
+        (self.device/name).write_bytes(b"image")
+        self.run_files("mkdir", "相册")
+        self.run_files("mkdir", "归档")
+        self.run_files("move", name, "相册")
+        self.assertFalse((self.device/name).exists())
+        self.run_files("move", "相册", "归档")
+        self.run_files("move", "归档/相册/" + name, "")
+        self.assertEqual((self.device/name).read_bytes(), b"image")
+        self.assertEqual(self.run_files("list", "归档/相册"), {"items":[]})
+
+    def test_move_rejects_conflicts_and_escape(self):
+        self.run_files("mkdir", "a")
+        self.run_files("mkdir", "a/b")
+        (self.device/"x").write_text("src")
+        (self.device/"a/x").write_text("dst")
+        (self.device/"link").symlink_to(self.local, target_is_directory=True)
+        for src, dst in [("a","a"), ("a","a/b"), ("x","a"), ("x","../"), ("x","link"),
+                         ("x",""), ("link","a"), ("a/b","a")]:
+            with self.subTest(src=src, dst=dst), self.assertRaises(RuntimeError):
+                self.run_files("move", src, dst)
+        self.assertEqual((self.device/"x").read_text(), "src")
+        self.assertEqual((self.device/"a/x").read_text(), "dst")
+
+    def test_thumbnail_batch(self):
+        adb = Mock(return_value="warning\n0:YWJj\n2:ignored")
+        with patch.object(desk, "bind", return_value=("key","pico",adb)):
+            result = desk.thumbs("key", "相册", "图 1.png","视频.mp4")
+            self.assertEqual(result, {"images":{"图 1.png":"YWJj"}})
+            self.assertEqual(adb.call_args.args[:3], ("shell","rm","-f"))
+            for names in [[], ["../outside"], ["a/b"], ["a.jpg"]*13]:
+                with self.assertRaises(RuntimeError):
+                    desk.thumbs("key", "", *names)
+
+    def test_no_overwrite_on_either_side(self):
+        source = self.local / "existing"
+        source.write_bytes(b"host content")
+        remote = self.device / "existing"
+        remote.write_bytes(b"headset content")
+        for action in ("upload", "download", "mkdir"):
+            with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, "同名"):
+                self.run_files(action, remote.name, source)
+        self.assertEqual(remote.read_bytes(), b"headset content")
+        self.assertEqual(source.read_bytes(), b"host content")
+
+    def test_invalid_paths_and_symbolic_links(self):
+        outside = self.local / "outside"
+        outside.mkdir()
+        (outside / "safe").write_text("outside data")
+        (self.device / "escape").symlink_to(outside, target_is_directory=True)
+        (self.device / "inside").symlink_to(outside / "safe")
+        for path in ("../outside", "/outside", "a//b", "a/../b", "a/.", "a/", "x\0"):
+            with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, "路径无效"):
+                self.run_files("list", path)
+        with self.assertRaisesRegex(RuntimeError, "请选择共享"):
+            self.run_files("delete", "")
+        for action, path in (("list", "escape"), ("delete", "escape/safe"), ("delete", "inside")):
+            with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, "符号链接"):
+                self.run_files(action, path)
+        self.assertEqual(self.run_files("list", ""), {"items": []})
+        self.assertEqual((outside / "safe").read_text(), "outside data")
+
+    def test_interrupted_upload_removes_staging_file(self):
+        command = shlex.join(("sh", "-c", device_files.SCRIPT, "linkdesk-files", "upload", "file", "5"))
+        with self.assertRaisesRegex(RuntimeError, "上传未完成"):
+            self.adb("shell", "-T", command, verify=True, timeout=10)
+        self.assertEqual(list(self.device.iterdir()), [])
+
+    def test_failed_download_does_not_create_destination(self):
+        destination = self.local / "missing"
+        with self.assertRaisesRegex(RuntimeError, "无法读取"):
+            self.run_files("download", "missing", destination)
+        self.assertFalse(destination.exists())
+
+
+class FilesEntryTests(unittest.TestCase):
+    def test_output_is_one_json_document_and_token_is_bound(self):
+        adb = Mock(return_value="f\0文件.bin\0" "123\0")
+        output = io.StringIO()
+        with patch.object(desk, "bind", return_value=("token", "pico", adb)) as bind, \
+             contextlib.redirect_stdout(output):
+            desk.main("files", "token", "list", "")
+        bind.assert_called_once_with("token")
+        self.assertTrue(adb.call_args.kwargs["verify"])
+        self.assertEqual(json.loads(output.getvalue()), {"items": [
+            {"name": "文件.bin", "dir": False, "size": 123},
+        ]})
+
+    def test_transfer_rechecks_device_before_running_adb(self):
+        with patch.object(desk.w, "run", return_value=("original", "Pico", 123, "target")), \
+             patch.object(desk.w, "identity", return_value=("other", "Pico")), \
+             patch.object(desk.subprocess, "Popen") as child:
+            with self.assertRaisesRegex(RuntimeError, "头显已切换"):
+                desk.files("original", "delete", "file")
+        child.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -36,6 +37,9 @@ class WirelessTests(unittest.TestCase):
         self.alternate_devices = []
         self.usb_port = 17483
         self.routed = []
+        self.preferred = "auto"
+        self.wlan_available = True
+        self.live_ip = IP
 
     def adb(self, *args):
         if args[0] == "-P":
@@ -55,7 +59,11 @@ class WirelessTests(unittest.TestCase):
             if self.usb_count > 1:
                 raise subprocess.CalledProcessError(1, args)
             return "usb-device0"
+        if args[0] == "mdns":
+            return getattr(self, "services", "")
         if args[0] == "connect":
+            if getattr(self, "refused", False):
+                return "Connection refused"
             self.online = True
             return "connected"
         if args[0] == "disconnect":
@@ -76,7 +84,9 @@ class WirelessTests(unittest.TestCase):
         if command[:1] == ("getprop",):
             return props[command[1]]
         if command == ("ip", "-4", "-o", "addr", "show", "wlan0"):
-            return f"2: wlan0 inet {IP}/24"
+            if not self.wlan_available:
+                raise subprocess.CalledProcessError(1, args)
+            return f"2: wlan0 inet {self.live_ip}/24"
         raise AssertionError(f"Unexpected adb command: {args}")
 
     def save(self, records, token, ip, model):
@@ -91,6 +101,7 @@ class WirelessTests(unittest.TestCase):
             routes[self.usb_port] = [[serial, "device"] + (["usb:1"] if self.usb_marker else [])
                                      for serial in self.alternate_devices]
         with patch.object(wireless, "windows", windows), \
+             patch.object(wireless, "connection_mode", return_value=self.preferred), \
              patch.object(wireless, "read_records", side_effect=lambda: self.records.copy()), \
              patch.object(wireless, "save", side_effect=self.save), \
              patch.object(wireless, "adb", side_effect=self.adb), \
@@ -101,6 +112,119 @@ class WirelessTests(unittest.TestCase):
 
     def enrolled(self):
         self.records[TOKEN] = [IP, "PICO 4"]
+
+    def test_reboot_refusal_preserves_pairing_and_recovers_with_usb(self):
+        self.enrolled()
+        self.refused = True
+        with self.assertRaisesRegex(RuntimeError, "拒绝连接.*USB"):
+            self.run_mode("connect")
+        self.assertIn(TOKEN, self.records)
+        self.refused = False
+        self.usb = True
+        self.run_mode("on")
+        self.assertTrue(self.run_mode("status")["online"])
+
+    def test_rediscover_changed_address(self):
+        self.records[TOKEN] = ["192.168.1.22", self.model]
+        self.services = "adb-test-serial-abc _adb._tcp " + ENDPOINT
+        self.run_mode("connect")
+        self.assertEqual(self.records[TOKEN][0], IP)
+        self.records[TOKEN][0] = "192.168.1.32"
+        self.assertTrue(self.run_mode("status")["online"])
+        self.assertEqual(self.records[TOKEN][0], IP)
+
+    def test_quest_usb_target_without_wireless(self):
+        self.manufacturer, self.model, self.usb = "Oculus", "Quest 3", True
+        self.assertEqual(self.run_mode("status")["vendor"], "quest")
+        self.assertEqual(self.run_mode("target"), (TOKEN, self.model, None, "usb-device0"))
+
+    def test_preference_persists_without_accessing_adb(self):
+        work = Path(os.environ.get("LINKDESK_TEST_WORK", ROOT / ".codex" / "work" / "test-wireless"))
+        work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as temporary, \
+             patch.object(wireless, "folder", Path(temporary)), \
+             patch.object(wireless, "local_servers") as servers, \
+             patch.object(wireless, "adb") as adb:
+            self.assertEqual(wireless.connection_mode(), "auto")
+            wireless.run("prefer-usb")
+            self.assertEqual(wireless.connection_mode(), "usb")
+            wireless.run("prefer-wifi")
+            self.assertEqual(wireless.connection_mode(), "wifi")
+            adb.assert_not_called()
+            servers.assert_not_called()
+
+    def test_both_transports_use_selected_server_on_mac_and_windows(self):
+        self.enrolled()
+        self.online = True
+        self.alternate_devices = ["usb-device0"]
+        for windows in (False, True):
+            for mode, server, target in (("auto", self.usb_port, "usb-device0"),
+                                         ("usb", self.usb_port, "usb-device0"),
+                                         ("wifi", 16227, ENDPOINT)):
+                with self.subTest(windows=windows, mode=mode):
+                    self.preferred = mode
+                    status = self.run_mode("status", windows=windows)
+                    self.assertEqual((status["mode"], status["token"]), (mode, TOKEN))
+                    self.assertTrue(status["usb"] and status["online"])
+                    self.assertEqual(self.run_mode("target", windows=windows),
+                                     (TOKEN, self.model, server, target))
+        self.assertFalse(any(c[0] in ("connect", "disconnect") or "tcpip" in c for c in self.commands))
+
+    def test_selected_usb_needs_no_wireless_enrollment_or_network(self):
+        self.preferred = "usb"
+        self.usb = True
+        self.wlan_available = False
+        status = self.run_mode("status")
+        self.assertEqual((status["token"], status["mode"]), (TOKEN, "usb"))
+        self.assertFalse(status["online"] or status["enrolled"])
+        self.assertEqual(self.run_mode("target"), (TOKEN, self.model, None, "usb-device0"))
+
+    def test_missing_preferred_transport_never_falls_back(self):
+        self.enrolled()
+        for preferred, usb, wifi in (("usb", False, True), ("wifi", True, False)):
+            with self.subTest(preferred=preferred):
+                self.preferred, self.usb, self.online = preferred, usb, wifi
+                status = self.run_mode("status")
+                self.assertEqual((status["token"], status["usb"], status["online"]), ("", usb, wifi))
+                with self.assertRaisesRegex(RuntimeError, "USB" if preferred == "usb" else "无线"):
+                    self.run_mode("target")
+
+    def test_enabling_wireless_over_usb_respects_preferred_wifi_target(self):
+        self.preferred = "wifi"
+        self.usb = True
+        status = self.run_mode("status")
+        self.assertTrue(status["usb"] and status["live"])
+        self.assertEqual((status["token"], status["endpoint"]), ("", ENDPOINT))
+        self.run_mode("on")
+        self.assertEqual(self.run_mode("target"), (TOKEN, self.model, None, ENDPOINT))
+        self.assertEqual(self.run_mode("status")["mode"], "wifi")
+
+    def test_wifi_preference_cannot_select_wireless_device_other_than_current_usb(self):
+        self.enrolled()
+        before = self.records.copy()
+        self.preferred = "wifi"
+        self.usb = self.online = True
+        self.serial = "new-usb-headset"
+        self.live_ip = "192.168.1.44"
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                status = self.run_mode("status", windows=windows)
+                self.assertEqual((status["token"], status["endpoint"]), ("", self.live_ip + ":5555"))
+                self.assertTrue(status["live"] and status["usb"])
+                self.assertFalse(status["online"] or status["enrolled"])
+                with self.assertRaisesRegex(RuntimeError, "验证头显的无线"):
+                    self.run_mode("target", windows=windows)
+        self.assertEqual(self.records, before)
+        self.assertFalse(any(c[0] in ("connect", "disconnect") or "tcpip" in c for c in self.commands))
+
+    def test_unverified_wireless_does_not_block_selected_usb(self):
+        self.enrolled()
+        self.preferred = "usb"
+        self.usb = self.online = True
+        self.remote_serial = "other-serial"
+        self.assertEqual(self.run_mode("status")["token"], TOKEN)
+        self.assertFalse(self.run_mode("status")["online"])
+        self.assertEqual(self.run_mode("target"), (TOKEN, self.model, None, "usb-device0"))
 
     def test_usb_enrollment_enables_and_verifies_wireless(self):
         self.usb = True
