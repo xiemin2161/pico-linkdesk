@@ -63,19 +63,29 @@ def connection_label(s):
     return transport + (" 已连接" if s.get("token") else " 未连接")
 
 
+CHECK_PATH = "M20 10A8 8 0 1 0 19.6 15 M20 4V10H14"
+
+
+def icon_bitmap(size, path, circle=None, angle=0):
+    background = f'<circle cx="12" cy="12" r="12" fill="{circle}"/>' if circle else ""
+    stroke = "#FFFFFF" if circle else "#28558A"
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+           f'{background}<path transform="rotate({angle} 12 12)" d="{path}" fill="none" '
+           f'stroke="{stroke}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    pixels = wx.Size(size, size)
+    return wx.BitmapBundle.FromSVG(svg, pixels).GetBitmap(pixels)
+
+
 def connection_icons(size):
     paths = {
-        "check": "M20 10A8 8 0 1 0 19.6 15 M20 4V10H14",
+        "check": CHECK_PATH,
         "update": "M12 21V3 M5 10L12 3L19 10",
         "usb": "M9 9V3H15V9 M11.5 6H12.5 M7 9H17V14Q17 17 14 17H10Q7 17 7 14Z M12 17V22",
         "wifi": "M2 8Q12 -0.5 22 8 M5.5 12Q12 6 18.5 12 M9 16Q12 13 15 16 M11.8 20H12.2",
         "source": "M19 9C19 14 12 21 12 21S5 14 5 9A7 7 0 0 1 19 9Z M14.5 9A2.5 2.5 0 1 1 9.5 9A2.5 2.5 0 1 1 14.5 9Z",
         "model": "M2 9Q2 6 6 6H18Q22 6 22 9V15Q21 20 16 17L13 15H11L8 17Q3 20 2 15Z",
     }
-    return {key: wx.BitmapBundle.FromSVG(
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
-        f'<path d="{path}" fill="none" stroke="#28558A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        wx.Size(size, size)).GetBitmap(wx.Size(size, size)) for key, path in paths.items()}
+    return {key: icon_bitmap(size, path) for key, path in paths.items()}
 
 
 def request(mode):
@@ -939,6 +949,9 @@ class Assistant(wx.Frame):
         self.update_badge.Hide()
         version_row.Add(self.update_badge, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
         self.update_icons = icons
+        self.check_frames = [icon_bitmap(dip(18), CHECK_PATH, angle=i * 15) for i in range(24)]
+        self.spin_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.spin_update, self.spin_timer)
         self.check_update_button = wx.BitmapButton(box, bitmap=icons["check"], size=dip((30, 30)))
         self.check_update_button.SetName("检测更新")
         self.check_update_button.SetToolTip("检测更新")
@@ -967,9 +980,15 @@ class Assistant(wx.Frame):
         self.notice = wx.Panel(panel)
         self.notice.Hide()
         self.notice_text = wx.StaticText(self.notice)
-        self.notice_text.SetForegroundColour(wx.WHITE)
-        box = wx.BoxSizer(wx.VERTICAL)
-        box.Add(self.notice_text, 0, wx.ALL, dip(12))
+        self.notice_styles = {
+            "success": ("#E5F6EB", "#155F32", icon_bitmap(dip(18), "M6 12L10 16L18 8", "#20AE55")),
+            "error": ("#FDE9E9", "#922424", icon_bitmap(dip(18), "M8 8L16 16M16 8L8 16", "#E63636")),
+            "info": ("#E8F2FF", "#1B538F", icon_bitmap(dip(18), "M12 7V7.2M12 11V17", "#287BE1")),
+        }
+        self.notice_icon = wx.StaticBitmap(self.notice, bitmap=self.notice_styles["success"][2])
+        box = wx.BoxSizer(wx.HORIZONTAL)
+        box.Add(self.notice_icon, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(12))
+        box.Add(self.notice_text, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, dip(10))
         self.notice.SetSizer(box)
         self.expiry = wx.Timer(self)
         self.poll = wx.Timer(self)
@@ -1116,7 +1135,7 @@ class Assistant(wx.Frame):
 
     def enqueue(self, paths):
         if self.updating:
-            self.toast("正在准备更新，请稍候。", True)
+            self.toast("正在准备更新，请稍候。", info=True)
             return False
         if not self.token or self.closing:
             self.toast("请先在「我的设备」中连接并授权头显。", True)
@@ -1199,7 +1218,7 @@ class Assistant(wx.Frame):
                 exe = Path(os.environ[base]) / subdir / "overport.exe"
                 if exe.is_file():
                     try:
-                        self.toast("请在 overport 手动转换，并保存到原 APK 旁。")
+                        self.toast("请在 overport 手动转换，并保存到原 APK 旁。", info=True)
                         os.startfile(str(exe))
                         return
                     except OSError:
@@ -1693,7 +1712,7 @@ class Assistant(wx.Frame):
             message = f"已上传 {completed} 个文件" if not error else f"已上传 {completed}/{len(files)} 个文件\n{error}"
             self.toast(message, bool(error))
 
-        self.toast(f"正在上传 {len(files)} 个文件…")
+        self.toast(f"正在上传 {len(files)} 个文件…", info=True)
         self.submit(upload, done)
         return True
 
@@ -1758,7 +1777,7 @@ class Assistant(wx.Frame):
                 self.toast(error or message, bool(error))
 
         if action == "download":
-            self.toast("正在下载文件…")
+            self.toast("正在下载文件…", info=True)
         self.submit(lambda: desk.files(token, action, path, local), done)
         return True
 
@@ -1795,7 +1814,7 @@ class Assistant(wx.Frame):
                 return
             self.show_file_preview(name, cache, target)
 
-        self.toast("正在准备预览…")
+        self.toast("正在准备预览…", info=True)
         self.submit(fetch, done)
 
     def show_file_preview(self, name, cache, target):
@@ -1872,7 +1891,7 @@ class Assistant(wx.Frame):
             if error:
                 self.toast(error, True)
             elif not items:
-                self.toast("未找到第三方应用。")
+                self.toast("未找到第三方应用。", info=True)
         self.submit(lambda: desk.apps(token), done)
 
     def set_apps_enabled(self, enabled):
@@ -2083,14 +2102,31 @@ class Assistant(wx.Frame):
         self.placeholder.Hide()
         self.photo.Show()
 
-    def toast(self, text, error=False):
-        self.notice.SetBackgroundColour("#982F30" if error else "#135848")
-        self.notice_text.SetLabelText(text)
-        self.notice_text.Wrap(self.FromDIP(330))
+    def toast(self, text, error=False, *, info=False):
+        bg, fg, bitmap = self.notice_styles["error" if error else "info" if info else "success"]
+        self.notice.SetBackgroundColour(bg)
+        self.notice_icon.SetBitmap(bitmap)
+        self.notice_text.SetForegroundColour(fg)
+        dc = wx.ClientDC(self.notice_text)
+        dc.SetFont(self.notice_text.GetFont())
+        limit = self.FromDIP(280)
+        lines = []
+        for line in text.split("\n"):
+            start = offset = 0
+            widths = dc.GetPartialTextExtents(line) if line else []
+            for i, width in enumerate(widths):
+                if width - offset > limit and i > start:
+                    lines.append(line[start:i])
+                    start, offset = i, widths[i - 1]
+            lines.append(line[start:])
+        self.notice_text.SetLabelText("\n".join(lines))
+        self.notice_text.InvalidateBestSize()
+        self.notice.Layout()
         self.notice.Fit()
         self.notice.Move((self.panel.ClientSize.width - self.notice.Size.width - self.FromDIP(10),
                           self.FromDIP(10)))
         self.notice.Show()
+        self.notice.Refresh()
         self.notice.Raise()
         self.expiry.StartOnce(5500 if error else 2800)
 
@@ -2099,10 +2135,23 @@ class Assistant(wx.Frame):
             return
         self.checking_update = True
         self.check_update_button.Disable()
-        if manual:
-            self.toast("正在检测更新…")
-        future = self.update_worker.submit(updater.check_latest, self.current_version)
-        future.add_done_callback(lambda result: wx.CallAfter(self.finish_update_check, result, manual))
+        self.check_manual = manual
+        self.check_started = monotonic()
+        self.check_future = self.update_worker.submit(updater.check_latest, self.current_version)
+        self.spin_timer.Start(29)
+
+    def spin_update(self, event):
+        if self.closing:
+            self.spin_timer.Stop()
+            return
+        elapsed = monotonic() - self.check_started
+        if self.check_future.done() and (not self.check_manual or elapsed >= 0.7):
+            self.spin_timer.Stop()
+            self.finish_update_check(self.check_future, self.check_manual)
+            return
+        frame = self.check_frames[int(elapsed * len(self.check_frames) / 0.7) % len(self.check_frames)]
+        self.check_update_button.SetBitmapDisabled(frame)
+        self.check_update_button.Refresh()
 
     def finish_update_check(self, future, manual):
         if self.closing:
@@ -2120,7 +2169,9 @@ class Assistant(wx.Frame):
         available = self.available_update
         action = f"更新至 v{available.version}" if available else "检测更新"
         self.update_badge.Show(bool(available))
-        self.check_update_button.SetBitmap(self.update_icons["update" if available else "check"])
+        icon = self.update_icons["update" if available else "check"]
+        self.check_update_button.SetBitmap(icon)
+        self.check_update_button.SetBitmapDisabled(icon)
         self.check_update_button.SetName(action)
         self.check_update_button.SetToolTip(action)
         self.check_update_button.GetParent().GetParent().Layout()
@@ -2141,7 +2192,7 @@ class Assistant(wx.Frame):
             return
         self.updating = True
         self.check_update_button.Disable()
-        self.toast("正在下载并校验安装包…")
+        self.toast("正在下载并校验安装包…", info=True)
 
         def done(installer, error):
             self.updating = False
@@ -2293,11 +2344,12 @@ class Assistant(wx.Frame):
 
     def close(self, event):
         if self.updating and event.CanVeto():
-            self.toast("正在准备更新，请等待安装向导打开。", True)
+            self.toast("正在准备更新，请等待安装向导打开。", info=True)
             event.Veto()
             return
         self.poll.Stop()
         self.expiry.Stop()
+        self.spin_timer.Stop()
         self.closing = True
         self.close_file_preview()
         self.thumb_worker.shutdown(wait=False, cancel_futures=True)

@@ -359,6 +359,7 @@ final class Model: ObservableObject {
     private var checkedOnStart = false
     var canInstallUpdate: Bool { !working && jobs.isEmpty && !loadingApps && !polling && !readingInfo && busy.isEmpty && queued == nil }
 
+    private(set) var checkStarted = Date()
     func checkForUpdate(manual:Bool = false) {
         guard !checkingUpdate, !installingUpdate, installedUpdateVersion == nil, manual || !checkedOnStart else { return }
         checkedOnStart = true
@@ -366,14 +367,17 @@ final class Model: ObservableObject {
             if manual { toast("无法识别当前应用版本。",error:true) }
             return
         }
+        checkStarted = Date()
         checkingUpdate = true
         Task { @MainActor in
             defer { checkingUpdate = false }
             do {
-                let update = try await LinkDeskUpdate.latest(current:current)
+                async let result = LinkDeskUpdate.latest(current:current)
+                if manual { try await Task.sleep(for:.milliseconds(700)) }
+                let update = try await result
                 availableUpdate = update
                 updateVersion = update?.version
-                if manual && update == nil { toast("当前已是最新正式版本。") }
+                if manual { toast(update.map { "发现新版本 v\($0.version)" } ?? "当前已是最新版本") }
             } catch {
                 if manual { toast((error as? UpdateError)?.reason ?? "无法检查 GitHub 更新，请稍后重试。",error:true) }
             }
@@ -383,7 +387,7 @@ final class Model: ObservableObject {
     func installUpdate() {
         guard canInstallUpdate, !checkingUpdate, let update = availableUpdate else { return }
         installingUpdate = true
-        toast("正在下载并验证 v\(update.version)。")
+        toast("正在下载并验证 v\(update.version)。", info:true)
         Task { @MainActor in
             defer { installingUpdate = false }
             do {
@@ -648,7 +652,7 @@ final class Model: ObservableObject {
             toast("未找到 overport。请手动打开转换工具，结果保存到原 APK 旁。",error:true)
             return
         }
-        toast("请在 overport 手动转换「" + name + "」，保存到原 APK 旁。")
+        toast("请在 overport 手动转换「" + name + "」，保存到原 APK 旁。", info:true)
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         config.createsNewApplicationInstance = false
@@ -764,11 +768,13 @@ final class Model: ObservableObject {
     @Published var busy = ""
     @Published var notice = ""
     @Published var failed = false
+    @Published var informational = false
     @Published var ready = false
     private var polling = false
     private var queued: String?
     private var expiry: DispatchWorkItem?
-    func toast(_ text: String, error: Bool = false) {
+    func toast(_ text: String, error: Bool = false, info: Bool = false) {
+        informational = info
         expiry?.cancel()
         notice = text
         failed = error
@@ -1554,7 +1560,7 @@ private struct Dashboard: View {
 
     private var versionRow: some View {
         let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "开发版"
-        let action = model.updateVersion.map { "更新至 v\($0)" } ?? "检测更新"
+        let action = model.checkingUpdate ? "正在检测更新" : model.updateVersion.map { "更新至 v\($0)" } ?? "检测更新"
         return LabeledContent("版本") {
             HStack(spacing:8) {
                 Text(version)
@@ -1567,9 +1573,18 @@ private struct Dashboard: View {
                     if model.updateVersion != nil { model.installUpdate() }
                     else { model.checkForUpdate(manual:true) }
                 } label: {
-                    Image(systemName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up")
-                        .font(.system(size:15,weight:.semibold))
-                        .frame(width:26,height:26).contentShape(Rectangle())
+                    Group {
+                        if model.checkingUpdate {
+                            TimelineView(.animation) { tick in
+                                Image(systemName:"arrow.clockwise")
+                                    .rotationEffect(.degrees(tick.date.timeIntervalSince(model.checkStarted) * 360 / 0.7))
+                            }
+                        } else {
+                            Image(systemName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up")
+                        }
+                    }
+                    .font(.system(size:15,weight:.semibold))
+                    .frame(width:26,height:26).contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless).help(action).accessibilityLabel(Text(action))
                 .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil ||
@@ -1671,8 +1686,19 @@ private struct Dashboard: View {
         .disabled(model.installingUpdate)
         .overlay(alignment:.topTrailing) {
             if !model.notice.isEmpty {
-                Text(model.notice).font(.callout).foregroundStyle(model.failed ? Color.red : Color.primary)
-                    .padding(12).frame(maxWidth:320).background(.regularMaterial,in:RoundedRectangle(cornerRadius:12))
+                let tint: Color = model.failed ? .red : model.informational ? .blue : .green
+                let symbol = model.failed ? "xmark" : model.informational ? "info" : "checkmark"
+                HStack(spacing:8) {
+                    Image(systemName:symbol).font(.system(size:10,weight:.bold))
+                        .foregroundStyle(.white).frame(width:18,height:18)
+                        .background(tint,in:Circle()).accessibilityHidden(true)
+                    Text(model.notice).font(.callout).foregroundStyle(.primary)
+                        .fixedSize(horizontal:false,vertical:true)
+                }
+                    .padding(.horizontal,12).padding(.vertical,10)
+                    .frame(maxWidth:320).fixedSize(horizontal:true,vertical:true)
+                    .background(tint.opacity(0.12),in:RoundedRectangle(cornerRadius:12))
+                    .background(.regularMaterial,in:RoundedRectangle(cornerRadius:12))
                     .shadow(color:.black.opacity(0.14),radius:8).padding(12).allowsHitTesting(false)
             }
         }
