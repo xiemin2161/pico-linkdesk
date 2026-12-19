@@ -1552,6 +1552,32 @@ private struct Dashboard: View {
                   || (model.installedUpdateVersion != nil && item != .settings))
     }
 
+    private var versionRow: some View {
+        let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "开发版"
+        let action = model.updateVersion.map { "更新至 v\($0)" } ?? "检测更新"
+        return LabeledContent("版本") {
+            HStack(spacing:8) {
+                Text(version)
+                if model.updateVersion != nil {
+                    Text("有新版本").font(.caption.weight(.medium))
+                        .foregroundStyle(.green).padding(.horizontal,7).padding(.vertical,3)
+                        .background(.green.opacity(0.12),in:Capsule())
+                }
+                Button {
+                    if model.updateVersion != nil { model.installUpdate() }
+                    else { model.checkForUpdate(manual:true) }
+                } label: {
+                    Image(systemName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up")
+                        .font(.system(size:15,weight:.semibold))
+                        .frame(width:26,height:26).contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless).help(action).accessibilityLabel(Text(action))
+                .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil ||
+                          (model.updateVersion != nil && !model.canInstallUpdate))
+            }
+        }
+    }
+
     var body: some View {
         HStack(spacing:0) {
             VStack(spacing:9) {
@@ -1623,16 +1649,8 @@ private struct Dashboard: View {
                                 if !enabled { UserDefaults.standard.removeObject(forKey:"history") }
                             }
                         Section("关于 VR LinkDesk") {
-                            LabeledContent("版本",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "开发版")
-                            Button(model.checkingUpdate ? "正在检查更新…" : "检查更新") { model.checkForUpdate(manual:true) }
-                                .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil)
-                            if let version = model.updateVersion {
-                                Button {
-                                    model.installUpdate()
-                                } label: {
-                                    Label("更新至 v\(version)",systemImage:"arrow.down.circle")
-                                }.disabled(!model.canInstallUpdate || model.checkingUpdate)
-                            } else if let version = model.installedUpdateVersion {
+                            versionRow
+                            if let version = model.installedUpdateVersion {
                                 Text("已安装 v\(version)，请退出后重新打开。").foregroundStyle(.secondary)
                             }
                             SwiftUI.Link("VR LinkDesk 官方主页",destination:LinkDeskUpdate.homepage)

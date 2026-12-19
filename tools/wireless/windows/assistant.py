@@ -65,6 +65,8 @@ def connection_label(s):
 
 def connection_icons(size):
     paths = {
+        "check": "M20 10A8 8 0 1 0 19.6 15 M20 4V10H14",
+        "update": "M12 21V3 M5 10L12 3L19 10",
         "usb": "M9 9V3H15V9 M11.5 6H12.5 M7 9H17V14Q17 17 14 17H10Q7 17 7 14Z M12 17V22",
         "wifi": "M2 8Q12 -0.5 22 8 M5.5 12Q12 6 18.5 12 M9 16Q12 13 15 16 M11.8 20H12.2",
         "source": "M19 9C19 14 12 21 12 21S5 14 5 9A7 7 0 0 1 19 9Z M14.5 9A2.5 2.5 0 1 1 9.5 9A2.5 2.5 0 1 1 14.5 9Z",
@@ -930,14 +932,19 @@ class Assistant(wx.Frame):
         about = wx.StaticBoxSizer(wx.VERTICAL, settings, "关于 VR LinkDesk")
         box = about.GetStaticBox()
         version_row = wx.BoxSizer(wx.HORIZONTAL)
-        version_row.Add(wx.StaticText(box, label=f"版本 {version}"), 1, wx.ALIGN_CENTER_VERTICAL)
-        self.install_update_button = wx.Button(box, size=dip((150, -1)))
-        self.install_update_button.Bind(wx.EVT_BUTTON, self.install_update)
-        self.install_update_button.Hide()
-        version_row.Add(self.install_update_button, 0, wx.RIGHT | wx.RESERVE_SPACE_EVEN_IF_HIDDEN, dip(8))
-        self.check_update_button = wx.Button(box, label="检测更新")
-        self.check_update_button.Bind(wx.EVT_BUTTON, lambda _: self.check_updates(manual=True))
-        version_row.Add(self.check_update_button)
+        version_row.Add(wx.StaticText(box, label=f"版本 {version}"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.update_badge = wx.StaticText(box, label=" 有新版本 ")
+        self.update_badge.SetForegroundColour("#14733C")
+        self.update_badge.SetBackgroundColour("#DEF7E7")
+        self.update_badge.Hide()
+        version_row.Add(self.update_badge, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
+        self.update_icons = icons
+        self.check_update_button = wx.BitmapButton(box, bitmap=icons["check"], size=dip((30, 30)))
+        self.check_update_button.SetName("检测更新")
+        self.check_update_button.SetToolTip("检测更新")
+        self.check_update_button.Bind(wx.EVT_BUTTON, lambda event: self.install_update(event)
+                                      if self.available_update else self.check_updates(manual=True))
+        version_row.Add(self.check_update_button, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
         about.Add(version_row, 0, wx.EXPAND | wx.ALL, dip(8))
         for text in ("VR LinkDesk 可为部分标准 OpenXR 应用调整 PICO 启动入口和 VR 声明。",
                      "overport 转换引擎由 ovrport 项目团队独立开发。需要转换时仅打开应用窗口，由你手动完成转换。"):
@@ -2092,7 +2099,6 @@ class Assistant(wx.Frame):
             return
         self.checking_update = True
         self.check_update_button.Disable()
-        self.install_update_button.Disable()
         if manual:
             self.toast("正在检测更新…")
         future = self.update_worker.submit(updater.check_latest, self.current_version)
@@ -2112,10 +2118,12 @@ class Assistant(wx.Frame):
         except Exception:
             error = "无法检测更新，请稍后重试。"
         available = self.available_update
-        if available:
-            self.install_update_button.SetLabel(f"↑ 更新至 {available.version}")
-        self.install_update_button.Show(bool(available))
-        self.install_update_button.Enable(bool(available))
+        action = f"更新至 v{available.version}" if available else "检测更新"
+        self.update_badge.Show(bool(available))
+        self.check_update_button.SetBitmap(self.update_icons["update" if available else "check"])
+        self.check_update_button.SetName(action)
+        self.check_update_button.SetToolTip(action)
+        self.check_update_button.GetParent().GetParent().Layout()
         if manual:
             message = f"发现新版 {available.version}。" if available else "已是最新版本。"
             self.toast(error or message, bool(error))
@@ -2133,13 +2141,11 @@ class Assistant(wx.Frame):
             return
         self.updating = True
         self.check_update_button.Disable()
-        self.install_update_button.Disable()
         self.toast("正在下载并校验安装包…")
 
         def done(installer, error):
             self.updating = False
             self.check_update_button.Enable()
-            self.install_update_button.Enable()
             if error:
                 self.toast(error, True)
                 return

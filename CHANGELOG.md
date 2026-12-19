@@ -2,6 +2,10 @@
 
 日期按本地开发记录和归档包整理。早期版本没有对应的 Git 提交，以下只记录可以核实的变化。
 
+## [0.24.0](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.24.0) · 设置页更新按钮
+
+- Mac 和 Windows 设置页可点击版本号后的环形箭头检测更新。发现新版本时显示绿色「有新版本」标签，点击向上箭头开始更新。
+
 ## [0.23.0](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.23.0) · VR LinkDesk
 
 - 项目由 PICO LinkDesk 更名为 VR LinkDesk。沿用旧版配对记录和本地配置路径。
