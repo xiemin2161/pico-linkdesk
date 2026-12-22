@@ -1,5 +1,11 @@
 # 安全与隐私
 
+## 报告安全漏洞
+
+请勿在公开 Issue、讨论或社交媒体发布漏洞复现步骤、利用代码或其他安全细节。GitHub 私密漏洞报告已启用，请使用[私密漏洞报告入口](https://github.com/xiemin2161/vr-linkdesk/security/advisories/new)，或在仓库的 Security and quality → Advisories 页面选择 Report a vulnerability。
+
+请提供受影响版本、电脑系统或头显型号、影响范围和最小化复现说明。提交前清除设备序列号、真实局域网地址、ADB 密钥、完整配对记录及日志中的私人内容。漏洞处理期间请勿公开披露细节。
+
 只在可信局域网使用。ADB TCP 5555 未加密。首次开启要求 USB 授权及 ro.adb.secure 为 1。厂商属性和序列号摘要用于减少误连，不能替代加密认证。结束后关闭无线调试。关闭会中断连接同一头显的其他调试客户端。
 
 Mac 桌面版记录位于 ~/Library/Application Support/PICO LinkDesk/environment/pico-wireless.local，源码命令行记录位于 environment/pico-wireless.local，Windows 记录位于 %LOCALAPPDATA%\PicoForge\pico-wireless.local。文件包含序列号 SHA-256 摘要、局域网地址及型号。摘要仍可关联设备，请勿上传。ADB 自身的密钥和授权由 ADB 管理。

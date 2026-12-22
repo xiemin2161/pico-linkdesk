@@ -1,0 +1,30 @@
+name: 建议功能
+description: 提出功能改进或新能力建议
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: "安全问题请使用 SECURITY.md 中的私密漏洞报告入口，不要公开漏洞细节。"
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到什么问题或需要完成什么任务？
+      description: 描述当前的使用场景。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你希望如何改进？
+      description: 可以描述期望的操作流程或结果。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 已尝试的替代方式
+  - type: input
+    id: platform
+    attributes:
+      label: 相关平台、头显型号或系统版本
+      placeholder: 请勿填写序列号或局域网地址

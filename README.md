@@ -1,11 +1,15 @@
 # VR LinkDesk
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 > [!TIP]
 > **头显重启后，无需重新插 USB 数据线**
 >
 > 以下自动无线调试流程适用于 PICO Space Pro OS 6.3.1。首次用 USB 完成调试授权、电脑配对和无线设置后，在头显打开「VR LinkDesk 头显助手」并保持「自动开启无线调试」开启。配对信息和授权仍保留时，重启后手动打开头显助手，无需再插 USB 或手动开启无线调试；电脑与头显处于同一局域网、电脑客户端已打开时，头显可通过 Wi-Fi 连接。若没有自动连上，在电脑端「我的设备」点 Wi-Fi 连接即可。首次配对仍需 USB。
 
 VR LinkDesk 是用于 Mac 和 Windows 的 PICO / Quest 头显管理工具，提供 USB 和 Wi-Fi 调试连接、应用安装、文件传输、空间清理及头显助手功能。
+
+本仓库原创源码中由项目有权授权的部分按 [Apache-2.0](LICENSE) 许可；第三方代码、依赖和素材仍按各自许可处理，见 [NOTICE.md](NOTICE.md)。
 
 [自动无线调试](#首次配对与无线调试) · [读取头显二维码与双向剪贴板](#二维码剪贴板与录屏)
 
