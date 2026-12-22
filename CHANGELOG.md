@@ -5,7 +5,7 @@
 - Mac 音频输入增加持续电平和采样状态检查，可区分设备断开、采样停更与单纯安静；低电平本身不会触发重连，也不保存声音。
 - 确认静音由 PICO 互联引起并已解除后，只有同一魔杖转发仍在运行、电脑接收开启且输入设备就绪时才尝试重连。手动关闭的接收或静音不会被自动恢复。
 - macOS 固定侧栏字号，Windows 调整侧栏间距；更新未连接状态提示和头显助手帮助入口。
-- 发布 Windows x64 安装包和 PICO 空间版助手 APK。本版暂不提供公开 Mac DMG；Mac 可按[开发与构建说明](docs/开发与构建.md)从源码构建。
+- 发布 [Mac Apple Silicon DMG](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.69.19/VR-LinkDesk-macOS-arm64-0.69.19-adhoc.dmg)、Windows x64 安装包和 PICO 空间版助手 APK。Mac DMG 使用 ad-hoc 签名且未经 Apple 公证，仅供手动安装；不支持应用内自动替换 Apple Development 签名的本机开发版。请保持 macOS 安全设置，不要绕过系统拦截。
 
 ## 0.68.0 · 文件与目录保护
 

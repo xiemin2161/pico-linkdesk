@@ -56,16 +56,16 @@ Mac 和 Windows 在「设置 → 保持头显测试状态」开启常亮。需�
 
 ## 下载安装
 
-打开 [VR LinkDesk 0.69.19 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.69.19) 下载 Windows 安装包或 PICO 空间版助手 APK。以下助手流程适用于 0.49.0 及以上版本。
+打开 [VR LinkDesk 0.69.19 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.69.19) 下载 Mac、Windows 安装包或 PICO 空间版助手 APK。以下助手流程适用于 0.49.0 及以上版本。
 
 | 电脑系统 | 下载与安装 | 连接头显 |
 | --- | --- | --- |
-| Mac（Apple 芯片，macOS 14 及以上） | 本版不提供公开 DMG。按[开发与构建](docs/开发与构建.md)从源码构建 | 通过 USB 连接并允许调试后，Mac 端会检查头显助手；未安装时自动安装内置 APK。 |
+| Mac（Apple 芯片，macOS 14 及以上） | [下载 0.69.19 Mac DMG](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.69.19/VR-LinkDesk-macOS-arm64-0.69.19-adhoc.dmg)，打开后将应用拖到「应用程序」 | 通过 USB 连接并允许调试后，Mac 端会检查头显助手；未安装时自动安装内置 APK。 |
 | Windows 10 / 11（x64） | [下载 0.69.19 Windows 安装包](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.69.19/VR-LinkDesk-Windows-x64-0.69.19-Setup.exe)，运行后按向导安装 | 通过 USB 连接并允许调试后，Windows 端会检查头显助手；未安装时自动安装内置 APK。 |
 
 发布页中的 [PICO 空间版助手 APK](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.69.19/VR-LinkDesk-PICO-arm64-0.69.19.apk) 供头显助手在线升级使用，通常无需手动下载或安装。若后来卸载了助手，再用 USB 连回电脑也会自动补装。已有兼容版本会直接复用，旧版若缺少多电脑配对能力，会在配对时提示升级。
 
-Windows 可在「设置 → 关于 VR LinkDesk」检查更新。PICO 空间版助手打开时会自动检查正式版，从 0.50.0 起，名称下方显示当前版本，点旁边的刷新图标可手动检查更新。发现新版后图标变为下载按钮，点击后按系统提示完成安装。Mac 从源码构建的版本暂不提供 GitHub 预构建包更新。
+Windows 可在「设置 → 关于 VR LinkDesk」检查更新。PICO 空间版助手打开时会自动检查正式版，从 0.50.0 起，名称下方显示当前版本，点旁边的刷新图标可手动检查更新。发现新版后图标变为下载按钮，点击后按系统提示完成安装。0.69.19 Mac DMG 需手动安装，不支持应用内自动替换 Apple Development 签名的本机开发版。
 
 Windows 覆盖升级时，如果 VR LinkDesk 仍在运行，安装向导会先询问是否退出。确认后等待旧版正常退出再继续。取消不会改动旧版。若正在录制，请先停止并保存。
 
@@ -73,7 +73,7 @@ Windows 覆盖升级时，如果 VR LinkDesk 仍在运行，安装向导会先�
 
 Windows 旧版若安装后提示「启动失败，请重新安装」，请退出旧版并运行 0.37.4 或更高版本安装包覆盖安装。若仍启动失败，可查看 `%LOCALAPPDATA%\PicoForge\startup.log`。
 
-Windows 安装包内置 ADB 和 Python，且未做代码签名；部分电脑还需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。本版不公开分发 Mac 预构建包：Apple Development 签名仅供本机测试；面向其他用户发行需使用 Developer ID Application，并完成发行检查与 Apple 公证。打开 DMG 本身不代表系统允许首次运行下载的应用。
+Windows 安装包内置 ADB 和 Python，且未做代码签名；部分电脑还需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。0.69.19 Mac DMG 使用 ad-hoc 签名，未经 Apple 公证，仅供 Apple Silicon 手动安装。首次运行是否获准由 macOS 决定；请保持系统安全设置，不要绕过系统拦截。
 
 **已经装了旧版？** 在「设置 → 关于 VR LinkDesk」查看版本并检查更新。0.30.6 修复了 PICO Space Pro 头显二维码读取失败的问题。
 
