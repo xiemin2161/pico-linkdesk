@@ -108,6 +108,8 @@ Mac 可选择系统输入设备、设为默认输入并锁定所选设备；允�
 
 ## 兼容与反馈
 
+QQ 交流群：1138840046
+
 VR LinkDesk 支持允许 ADB 调试的 PICO 和 Quest 头显；可用功能取决于型号、固件和权限。头显助手自动开启无线调试目前适用于 PICO Space Pro OS 6.3.1。
 
 遇到问题请先查看[使用与排障](docs/使用与排障.md)。提交 [GitHub Issue](https://github.com/xiemin2161/vr-linkdesk/issues) 时，请附电脑系统、软件版本、头显型号、操作步骤和脱敏后的错误提示；不要公开设备序列号、局域网地址、调试密钥或配对记录。
