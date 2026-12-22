@@ -1,4 +1,13 @@
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
+import android.net.Uri;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.ParcelFileDescriptor;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -299,27 +308,19 @@ public final class AppCatalog {
     }
 
     private static String clipboard(Context shell, String mode) throws Exception {
-        android.content.ClipboardManager manager = shell.getSystemService(android.content.ClipboardManager.class);
-        android.content.ContentResolver resolver = shell.getContentResolver();
+        ClipboardManager manager = shell.getSystemService(ClipboardManager.class);
         boolean image = mode.endsWith("-image");
         int limit = image ? 8388608 : 240000;
         if (mode.startsWith("get-")) {
-            android.content.ClipData clip = manager.getPrimaryClip();
+            ClipData clip = manager.getPrimaryClip();
             if (clip == null || clip.getItemCount() == 0) return null;
-            android.content.ClipData.Item item = clip.getItemAt(0);
+            ClipData.Item item = clip.getItemAt(0);
             byte[] data;
             if (image) {
-                android.net.Uri uri = item.getUri();
+                Uri uri = item.getUri();
                 if (uri == null || !"content".equals(uri.getScheme())
                         || !clip.getDescription().hasMimeType("image/*")) return null;
-                try (java.io.InputStream stream = resolver.openInputStream(uri)) {
-                    data = clipBytes(stream, limit);
-                }
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inJustDecodeBounds = true;
-                BitmapFactory.decodeByteArray(data, 0, data.length, options);
-                if (options.outWidth <= 0 || options.outHeight <= 0
-                        || (long)options.outWidth * options.outHeight > 32000000) return null;
+                return clipboardImage(shell, manager, uri, null, limit);
             } else {
                 if (item.getText() == null) return null;
                 data = item.getText().toString().getBytes("UTF-8");
@@ -330,26 +331,74 @@ public final class AppCatalog {
         byte[] data = clipBytes(System.in, limit);
         if (!image) {
             String text = new String(data, "UTF-8");
-            manager.setPrimaryClip(android.content.ClipData.newPlainText("LinkDesk", text));
-            android.content.ClipData result = manager.getPrimaryClip();
+            manager.setPrimaryClip(ClipData.newPlainText("LinkDesk", text));
+            ClipData result = manager.getPrimaryClip();
             return result != null && text.contentEquals(result.getItemAt(0).getText()) ? "OK" : null;
         }
-        android.content.ContentValues values = new android.content.ContentValues();
-        values.put("_display_name", "LinkDesk-" + java.util.UUID.randomUUID() + ".png");
-        values.put("mime_type", "image/png");
-        android.net.Uri uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-        if (uri == null) return null;
-        boolean sent = false;
+        if (!validClipboardImage(data, true)) return null;
+        return clipboardImage(shell, manager, android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                data, limit);
+    }
+
+    private static boolean validClipboardImage(byte[] data, boolean png) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        return options.outWidth > 0 && options.outHeight > 0
+            && (long)options.outWidth * options.outHeight <= 32000000
+            && (!png || "image/png".equals(options.outMimeType));
+    }
+
+    private static String clipboardImage(Context shell, ClipboardManager manager, Uri uri,
+            byte[] data, int limit) throws Exception {
+        // As with Android's content command, app_process has no registered application thread.
+        Class<?> amType = Class.forName("android.app.IActivityManager");
+        Object am = android.app.ActivityManager.class.getMethod("getService").invoke(null);
+        Binder token = new Binder();
+        int user = android.os.Process.myUid() / 100000;
+        String authority = uri.getAuthority();
+        Object holder = amType.getMethod("getContentProviderExternal", String.class, int.class,
+            IBinder.class, String.class).invoke(am, authority, user, token, "*linkdesk*");
+        if (holder == null) return null;
         try {
-            try (java.io.OutputStream output = resolver.openOutputStream(uri)) {
-                output.write(data);
+            Object provider = holder.getClass().getField("provider").get(holder);
+            if (provider == null) return null;
+            Class<?> type = Class.forName("android.content.IContentProvider");
+            Class<?> sourceType = Class.forName("android.content.AttributionSource");
+            Object source = Context.class.getMethod("getAttributionSource").invoke(shell);
+            java.lang.reflect.Method open = type.getMethod("openFile", sourceType, Uri.class,
+                String.class, Class.forName("android.os.ICancellationSignal"));
+            if (data == null) {
+                try (java.io.InputStream stream = new ParcelFileDescriptor.AutoCloseInputStream(
+                        (ParcelFileDescriptor)open.invoke(provider, source, uri, "r", null))) {
+                    byte[] bytes = clipBytes(stream, limit);
+                    return validClipboardImage(bytes, false) ? Base64.encodeToString(bytes, Base64.NO_WRAP) : null;
+                }
             }
-            manager.setPrimaryClip(android.content.ClipData.newUri(resolver, "LinkDesk", uri));
-            android.content.ClipData result = manager.getPrimaryClip();
-            sent = result != null && uri.equals(result.getItemAt(0).getUri());
-            return sent ? "OK" : null;
+            ContentValues values = new ContentValues();
+            values.put("_display_name", "LinkDesk-" + java.util.UUID.randomUUID() + ".png");
+            values.put("mime_type", "image/png");
+            Uri image = (Uri)type.getMethod("insert", sourceType, Uri.class, ContentValues.class, Bundle.class)
+                .invoke(provider, source, uri, values, null);
+            if (image == null) return null;
+            boolean sent = false;
+            try {
+                try (java.io.OutputStream output = new ParcelFileDescriptor.AutoCloseOutputStream(
+                        (ParcelFileDescriptor)open.invoke(provider, source, image, "w", null))) {
+                    output.write(data);
+                }
+                manager.setPrimaryClip(new ClipData(new ClipDescription("LinkDesk", new String[]{"image/png"}),
+                    new ClipData.Item(image)));
+                sent = true;
+                ClipData result = manager.getPrimaryClip();
+                return result != null && image.equals(result.getItemAt(0).getUri()) ? "OK" : null;
+            } finally {
+                if (!sent) type.getMethod("delete", sourceType, Uri.class, Bundle.class)
+                    .invoke(provider, source, image, null);
+            }
         } finally {
-            if (!sent) resolver.delete(uri, null, null);
+            amType.getMethod("removeContentProviderExternalAsUser", String.class, IBinder.class, int.class)
+                .invoke(am, authority, token, user);
         }
     }
 
@@ -402,7 +451,16 @@ public final class AppCatalog {
         }
         if (args.length == 2 && args[0].equals("--clip")) {
             try {
-                String reply = clipboard(context.createPackageContext("com.android.shell", 0), args[1]);
+                // A context derived from the system context keeps its "android" AppOps identity.
+                ApplicationInfo shell = context.getPackageManager().getApplicationInfo("com.android.shell", 0);
+                if (shell.uid != android.os.Process.myUid()) return;
+                Class<?> compatibility = Class.forName("android.content.res.CompatibilityInfo");
+                Object loaded = thread.getMethod("getPackageInfoNoCheck", ApplicationInfo.class, compatibility)
+                    .invoke(instance, shell, compatibility.getField("DEFAULT_COMPATIBILITY_INFO").get(null));
+                java.lang.reflect.Method createAppContext = context.getClass().getDeclaredMethod(
+                    "createAppContext", thread, Class.forName("android.app.LoadedApk"));
+                createAppContext.setAccessible(true);
+                String reply = clipboard((Context)createAppContext.invoke(null, instance, loaded), args[1]);
                 if (reply != null) System.out.println("LINKDESK_CLIP " + reply);
             } catch (Exception ignored) { /* Never print clipboard contents or URIs. */ }
             return;

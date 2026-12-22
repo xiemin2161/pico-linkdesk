@@ -13,23 +13,23 @@ VR LinkDesk 是用于 Mac 和 Windows 的 PICO / Quest 头显管理工具，提�
 
 [自动无线调试](#首次配对与无线调试) · [读取头显二维码与双向剪贴板](#二维码剪贴板与录屏)
 
-## 下载 0.69.19
+## 下载 0.72.1
 
 | 平台 | 安装包 |
 | --- | --- |
-| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.69.19-adhoc.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.69.19/VR-LinkDesk-macOS-arm64-0.69.19-adhoc.dmg) |
-| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.69.19-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.69.19/VR-LinkDesk-Windows-x64-0.69.19-Setup.exe) |
-| PICO 空间版头显助手 | [VR-LinkDesk-PICO-arm64-0.69.19.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.69.19/VR-LinkDesk-PICO-arm64-0.69.19.apk) |
+| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.72.1.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.72.1/VR-LinkDesk-macOS-arm64-0.72.1.dmg) |
+| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.72.1-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.72.1/VR-LinkDesk-Windows-x64-0.72.1-Setup.exe) |
+| PICO 空间版头显助手 | [VR-LinkDesk-PICO-arm64-0.72.1.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.72.1/VR-LinkDesk-PICO-arm64-0.72.1.apk) |
 
-也可查看 [0.69.19 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.69.19)。电脑端通过 USB 连接后会检查内置头显助手，缺少时自动安装；APK 通常不用手动下载。
+也可查看 [0.72.1 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.72.1)。电脑端通过 USB 连接后会检查内置头显助手，缺少时自动安装；APK 通常不用手动下载。
 
 SHA-256：
 
-- Mac DMG：bf48eb400fd6ebf2565a4091213b59d50fa3b8cbeb647e78aa31f95783b0c25f
-- Windows 安装包：f727aa5878c8f0fb0d1e3ec871a4b8309466be91d669db9f64fc5283e98c641d
-- PICO 助手 APK：0948d6f791a5fd08a26f95460748eade1ae3a93238d8f59b014c44ff6fe92129
+- Mac DMG：136328518a63323c85bdd5e9d1affe83a5d79ccdee426aa1ef69ed4798919930
+- Windows 安装包：503b4e756120d19bd6b29d0cca54070f118f8df9034555966d8eb7f650380e8e
+- PICO 助手 APK：244a627030e7b5cdc6d5044e333e89402286071490209248b8aba561c8add8ad
 
-Mac DMG 使用 ad-hoc 签名，未经 Apple 公证，仅供 Apple Silicon 手动安装，也不能在应用内自动替换 Apple Development 签名的本机开发版。请保持 macOS 安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+0.72.1 Mac DMG 使用 Apple Development 签名，不是 Developer ID 签名，也未经 Apple 公证。Gatekeeper 可能阻止它在未信任该开发证书的 Mac 上启动；此包用于获授权的开发验证环境。请保持 macOS 安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 
 ## 首次配对与无线调试
 
@@ -47,7 +47,7 @@ Mac DMG 使用 ad-hoc 签名，未经 Apple 公证，仅供 Apple Silicon 手动
 
 支持的 PICO 系统可启用「保持头显唤醒」，方便摘下头显后继续调试。此功能会更改头显自动息屏设置并增加耗电；完成后从电脑关闭开关以恢复原设置。
 
-![Mac 设备连接与状态](docs/screenshots/0.69.19/mac-device.png)
+![Mac 设备连接与状态](docs/screenshots/0.72.1/mac-device.png)
 
 ## 应用安装与卸载
 
@@ -57,9 +57,9 @@ Mac DMG 使用 ad-hoc 签名，未经 Apple 公证，仅供 Apple Silicon 手动
 
 「应用管理 → 卸载」可搜索、排序和查看应用占用空间。卸载会删除应用及其本地数据，操作前请备份存档并核对包名。
 
-![Mac 应用安装页](docs/screenshots/0.69.19/mac-install.png)
+![Mac 应用安装页](docs/screenshots/0.72.1/mac-install.png)
 
-![Mac 应用卸载页](docs/screenshots/0.69.19/mac-uninstall.png)
+![Mac 应用卸载页](docs/screenshots/0.72.1/mac-uninstall.png)
 
 ## 文件传输
 
@@ -67,7 +67,7 @@ Mac DMG 使用 ad-hoc 签名，未经 Apple 公证，仅供 Apple Silicon 手动
 
 头显助手提供「VR LinkDesk 文件夹」作为电脑与头显之间的共享位置。传输完成后列表会刷新；若未更新，可手动刷新。
 
-![Mac 文件管理页](docs/screenshots/0.69.19/mac-files.png)
+![Mac 文件管理页](docs/screenshots/0.72.1/mac-files.png)
 
 ## 空间管理与文件保护
 
@@ -75,9 +75,9 @@ Mac DMG 使用 ad-hoc 签名，未经 Apple 公证，仅供 Apple Silicon 手动
 
 文件保护可按路径锁定内部存储中的文件或文件夹，避免它们进入 VR LinkDesk 的清理范围。保护文件夹也会保护其下内容；这不阻止你在文件管理中主动删除文件。
 
-![Mac 空间管理页](docs/screenshots/0.69.19/mac-space.png)
+![Mac 空间管理页](docs/screenshots/0.72.1/mac-space.png)
 
-![Mac 文件保护页](docs/screenshots/0.69.19/mac-protection.png)
+![Mac 文件保护页](docs/screenshots/0.72.1/mac-protection.png)
 
 ## 二维码、剪贴板与录屏
 
@@ -85,15 +85,15 @@ Mac DMG 使用 ad-hoc 签名，未经 Apple 公证，仅供 Apple Silicon 手动
 
 双向剪贴板可在头显和电脑之间传递文本。Mac 还支持发送图片到头显，头显会保留图片副本。该页也能查看头显截图和录屏；录屏时长上限为 3 分钟。清除电脑文件会将本工具文件移入废纸篓，清除头显截图或录屏则会永久删除匹配到的 PICO 系统文件，请在确认前核对位置和数量。
 
-![Mac 二维码与剪贴板入口](docs/screenshots/0.69.19/mac-clipboard.png)
+![Mac 二维码与剪贴板入口](docs/screenshots/0.72.1/mac-clipboard.png)
 
 ## 任务记录与设置
 
 任务记录用于查看应用安装等操作的处理结果。Mac 可在设置中选择是否在本机保留最近 100 条记录。
 
-设置提供版本检查、开机启动、关闭窗口后的运行方式、无线重连以及平台相关的权限和依赖信息。0.69.19 更新了未连接状态提示和头显助手帮助入口；Mac 固定了侧栏字号，Windows 调整了侧栏间距。
+设置提供版本检查、开机启动、关闭窗口后的运行方式以及平台相关的权限和依赖信息。0.72.1 将无线连接操作留在「我的设备」的 Wi-Fi 行，展开后可查看并复制无线地址、查看地址来源、设置自动重连。连接状态下的「断开连接」只断开本机 Wi-Fi；「关闭无线调试」会关闭自动重连，系统配对的头显仍需在头显开发者设置中关闭无线调试。
 
-![Mac 设置页](docs/screenshots/0.69.19/mac-settings.png)
+![Mac 设置页](docs/screenshots/0.72.1/mac-settings.png)
 
 <details>
 <summary>Mac 麦克风设置与收音保护</summary>
@@ -102,7 +102,7 @@ Mac 可选择系统输入设备、设为默认输入并锁定所选设备；允�
 
 0.69.19 增加持续电平和采样状态检查，可区分设备断开、采样停更与单纯安静。低电平或安静本身不会触发重连。确认静音由 PICO 互联引起并已解除后，只有同一魔杖转发仍在运行、电脑接收开启且输入设备就绪时才尝试重连。手动关闭的接收和手动静音会保留。
 
-![Mac 收音保护与输入状态](docs/screenshots/0.69.19/mac-tools.png)
+![Mac 收音保护与输入状态](docs/screenshots/0.72.1/mac-tools.png)
 
 </details>
 

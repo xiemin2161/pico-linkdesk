@@ -505,6 +505,7 @@ def run(folder, token, adb, action, arg=""):
     if db.exists():
         state.update(json.loads(db.read_text(encoding="utf-8")))
     initialize_totals(state)
+    state["warning"] = ""
     # Completion figures are per operation, never replayed from saved history.
     state.update(message="", unverified=False, cleanedApps=0, cleanedBytes=0, cleanedCount=0)
     rules = state["protected"]

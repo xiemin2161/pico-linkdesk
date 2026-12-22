@@ -139,6 +139,20 @@ class CleanupTests(unittest.TestCase):
         self.invoke("unprotect", "download")
         self.assertTrue(self.invoke("scan")["items"])
 
+    def test_protection_does_not_replay_scan_warning(self):
+        warning = "系统缓存权限受限，仅检查可写的影音缓存"
+        c.write(self.root / "review.json", dict(warning=warning, cacheStatus=warning))
+        for action in ("protect", "unprotect"):
+            result = self.invoke(action, "Download/example.apk")
+            self.assertEqual(result["message"], "文件保护已更新")
+            self.assertEqual(result["warning"], "")
+            state = self.invoke("state")
+            self.assertEqual(state["warning"], "")
+            self.assertEqual(state["cacheStatus"], warning)
+            self.assertEqual(c.protected("Download/example.apk", state["protected"]), action == "protect")
+        with self.assertRaises(RuntimeError):
+            self.invoke("protect", "/storage/invalid")
+
     def test_file_protection_persists_and_unprotect_normalizes(self):
         path = "Download/Deep/Nested/file.apk "
         self.invoke("protect", path)
@@ -205,7 +219,14 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual((state["cleanedCount"], state["cleanedBytes"]), (1,len(DATA)))
             self.assertEqual(len(state["trash"]), 1)
             self.assertFalse(state["items"])
-            self.assertTrue(self.invoke("restore", row["id"])["trash"])
+            state["warning"] = "系统缓存权限受限，仅检查可写的影音缓存"
+            state["cacheStatus"] = state["warning"]
+            c.write(self.root / "review.json", state)
+            restored = self.invoke("restore", row["id"])
+            self.assertTrue(restored["trash"])
+            self.assertEqual(restored["warning"], "")
+            self.assertEqual(self.invoke("state")["warning"], "")
+            self.assertEqual(self.invoke("state")["cacheStatus"], state["cacheStatus"])
             self.assertFalse(self.invoke("purge", row["id"])["trash"])
             current = self.invoke("state")
             self.assertEqual(len(current["history"]), 3)

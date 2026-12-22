@@ -3,6 +3,7 @@ import AppKit
 import ImageIO
 
 import AVFoundation
+import AVKit
 
 private struct CaptureFile {
     let id: URL
@@ -84,6 +85,45 @@ private struct LocalCapture: Identifiable {
     }
 }
 
+private struct NativeCapturePlayer: NSViewRepresentable {
+    let player: AVPlayer?
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .floating
+        view.player = player
+        return view
+    }
+    func updateNSView(_ view: AVPlayerView, context: Context) { view.player = player }
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player = nil }
+}
+
+private struct CaptureVideoPreview: View {
+    let url: URL
+    @State private var player: AVPlayer?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("录屏预览").font(.headline)
+                Spacer()
+                Button("关闭") { dismiss() }
+            }.padding()
+            NativeCapturePlayer(player: player).frame(minWidth: 640, minHeight: 360)
+        }
+        .onAppear {
+            let next = AVPlayer(url: url)
+            player = next
+            next.play()
+        }
+        .onDisappear {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            player = nil
+        }
+    }
+}
+
 private final class CaptureState: ObservableObject {
     static let shared = CaptureState()
     @Published var cleaning = false
@@ -107,6 +147,7 @@ struct CaptureSection: View {
     @ObservedObject private var state = CaptureState.shared
 
     @State private var hovered: URL?
+    @State private var videoPreview: LocalCapture?
 
     private struct Batch {
         let video: Bool
@@ -278,22 +319,35 @@ struct CaptureSection: View {
                         .disabled(state.stopping || (state.session != nil && state.owner != target))
                         .help("每次最多录制 3 分钟")
                 }.disabled(state.cleaning || target == nil || !model.ready || target != model.link.target)
-                DeskAction("历史文件夹",icon:"folder") {
+                DeskAction("查看全部",icon:"folder") {
                     do {
                         try FileManager.default.createDirectory(at:CaptureFile.folder,withIntermediateDirectories:true)
                         if !NSWorkspace.shared.open(CaptureFile.folder) { model.toast("无法打开历史文件夹",error:true) }
                     } catch { model.toast(error.localizedDescription,error:true) }
-                }.help("打开历史文件夹")
+                }.help("打开本机截图与录屏文件夹")
             }
             if state.recent.isEmpty {
                 Text("暂无截图或录制").foregroundStyle(.secondary).frame(maxWidth:.infinity,minHeight:74)
             } else {
             HStack(spacing:10) {
                 ForEach(state.recent) { item in
-                    Button { NSWorkspace.shared.open(item.id) } label: {
+                    Button {
+                        if item.id.pathExtension.lowercased() == "mp4" { videoPreview = item }
+                        else { NSWorkspace.shared.open(item.id) }
+                    } label: {
                         VStack(alignment:.leading,spacing:5) {
                             Color.black.aspectRatio(1.78,contentMode:.fit)
                                 .overlay(Image(nsImage:item.preview).resizable().scaledToFill())
+                                .overlay {
+                                    if item.id.pathExtension.lowercased() == "mp4" {
+                                        Image(systemName:"play.fill")
+                                            .font(.system(size:18,weight:.semibold))
+                                            .foregroundStyle(.white)
+                                            .frame(width:44,height:44)
+                                            .background(.black.opacity(0.68),in:Circle())
+                                            .accessibilityHidden(true)
+                                    }
+                                }
                                 .clipShape(RoundedRectangle(cornerRadius:7))
                             Text(item.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
                         }
@@ -334,6 +388,7 @@ struct CaptureSection: View {
             }
             .disabled(state.cleaning || state.shooting || state.session != nil)
         }.buttonStyle(PressFeedback()).frame(maxWidth:.infinity,alignment:.leading).onAppear { if state.scan == nil { reload() } }
+        .sheet(item:$videoPreview) { item in CaptureVideoPreview(url:item.id) }
         .preference(key: DeskLoadingKey.self, value: state.shooting || state.stopping || state.cleaning)
         .alert("清除\(pending?.title ?? "")？",isPresented:Binding(get:{pending != nil},set:{if !$0 { pending = nil }}),presenting:pending) { batch in
             Button("取消",role:.cancel) {}

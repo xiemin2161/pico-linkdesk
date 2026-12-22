@@ -1467,7 +1467,7 @@ class CleanupPage:
 
     def primary_action(self):
         if not self.busy:
-            self.run("safe" if self.phase == "summary" and not self.cache_unavailable() else "scan")
+            self.run("safe" if self.phase == "summary" and self.safe_items() else "scan")
 
     def clear_captures(self, operation):
         if not self.ready():
@@ -1480,10 +1480,8 @@ class CleanupPage:
         self.frame.toast("正在清理头显文件…", info=True)
         self.frame.submit(lambda: getattr(desk, operation.replace("-", "_"))(self.token), done)
 
-    def cache_unavailable(self):
-        return bool(self.data.get("cacheStatus")) and not any(
-            row["safe"] and row["canClean"] for row in self.data.get("items", [])
-        )
+    def safe_items(self):
+        return [row for row in self.data.get("items", []) if row["safe"] and row["canClean"]]
 
     @staticmethod
     def cleaned_items(files, apps):
@@ -1494,7 +1492,7 @@ class CleanupPage:
 
     def render_overview(self):
         phase = self.phase
-        safe = [row for row in self.data.get("items", []) if row["safe"] and row["canClean"]]
+        safe = self.safe_items()
         caption, value, detail, label = "可用空间", "待扫描", "头显存储", "开始扫描"
         overview = "应用缓存清理后，部分内容可能需要重新下载"
         if phase == "initial" and self.data.get("total", 0) > 0:
@@ -1507,14 +1505,16 @@ class CleanupPage:
             label = "请稍候"
         elif phase == "summary":
             caption = "可清理空间估算"
-            if self.cache_unavailable():
-                value, label = "不可用", "重新扫描"
-                detail = "暂无安全项"
-                overview = self.data["cacheStatus"]
+            if not safe:
+                value, label = "没有可清理项目", "重新扫描"
+                detail = ("剩余可用空间：" + space_size(self.data.get("free", 0))
+                          if self.data.get("total", 0) > 0 else "空间信息暂不可用")
+                overview = self.data.get("cacheStatus") or ""
             else:
                 value = space_size(sum(max(0, row["size"]) for row in safe))
                 label = "开始清理"
-                detail = f"共 {len(safe)} 项" if safe else "暂无安全项"
+                detail = f"共 {len(safe)} 项"
+                overview = self.data.get("cacheStatus") or overview
         elif phase == "success":
             caption = "本次已清理"
             value = space_size(self.cleaned_bytes)
@@ -1625,6 +1625,10 @@ class CleanupPage:
                 return
             self.needs_state = False
             self.data = result
+            if action in ("protect", "unprotect"):
+                rules = {desk.cleanup.normalized(p) for p in result.get("protected", [])}
+                if (desk.cleanup.normalized(argument) in rules) == (action == "protect"):
+                    self.protected.animate_lock(argument, action == "protect")
             if action in ("clean", "safe", "restore"):
                 self.invalidate_protection_tree()
             if result.get("cleanedApps", 0) > 0:
@@ -1761,6 +1765,23 @@ class CleanupPage:
         return True
 
 
+def protection_lock_frame(progress):
+    # progress 0 is closed; 1 is open. Raise first, then turn around the left hinge.
+    progress = max(0.0, min(1.0, progress))
+    ease = lambda x: x * x * (3 - 2 * x)
+    lift = 2 * ease(min(progress / 0.3, 1))
+    turn = ease(max(0, (progress - 0.3) / 0.7))
+    scale = 1 - 1.8 * turn
+    def point(x, y):
+        return f"{10 + (x - 10) * scale:.3f} {y - lift:.3f}"
+    path = (f"M 9 12 H 22 V 21 H 9 Z M 10 12 L {point(10, 12)} L {point(10, 7)} "
+            f"C {point(10, 2)} {point(20, 2)} {point(20, 7)} "
+            f"L {10 + 10 * scale:.3f} {12 - lift - 2 * turn:.3f} M 15.5 15 V 18")
+    start, end = (8, 123, 255), (89, 92, 97)
+    colour = "#" + "".join(f"{round(a + (b - a) * progress):02X}" for a, b in zip(start, end))
+    return path, colour
+
+
 class ProtectionRows(wx.VListBox):
     def __init__(self, parent, cleanup):
         super().__init__(parent, style=wx.BORDER_NONE)
@@ -1772,10 +1793,13 @@ class ProtectionRows(wx.VListBox):
         self.icons = {key: icon_bitmap(dip(size), GLYPHS[glyph], stroke=colour) for key, (glyph, size, colour) in {
             "dir": ("folder", 22, "#087BFF"), "file": ("doc", 22, "#77777C"),
             "expanded": ("chevron.down", 16, "#394255"),
-            "unlocked": ("lock.open", 16, "#394255"), "locked": ("lock", 16, "#087BFF"),
-            "inherited": ("lock", 16, "#747478"), "unavailable": ("lock.open", 16, "#A5A5A8"),
+            "unlocked": ("lock.open", 18, "#595C61"), "locked": ("lock", 18, "#087BFF"),
+            "inherited": ("lock", 18, "#087BFF"), "unavailable": ("lock.open", 18, "#A5A5A8"),
         }.items()}
         self.icons["collapsed"] = wx.Bitmap(self.icons["expanded"].ConvertToImage().Rotate90(False))
+        self.lock_animations = {}
+        self.lock_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.tick_locks, self.lock_timer)
         self.reset()
         self.Bind(wx.EVT_LEFT_DOWN, self.press)
         self.Bind(wx.EVT_LEFT_UP, self.release)
@@ -1796,6 +1820,20 @@ class ProtectionRows(wx.VListBox):
         self.rules = {}
         self.SetItemCount(0)
         self.UnsetToolTip()
+
+    def animate_lock(self, path, locked):
+        self.lock_animations[desk.cleanup.normalized(path)] = (monotonic(), locked)
+        if not self.lock_timer.IsRunning():
+            self.lock_timer.Start(33)
+        self.Refresh(False)
+
+    def tick_locks(self, event):
+        now = monotonic()
+        self.lock_animations = {key: value for key, value in self.lock_animations.items()
+                                if now - value[0] < 0.4}
+        if not self.lock_animations:
+            self.lock_timer.Stop()
+        self.Refresh(False)
 
     def set_rules(self, rules):
         self.rules = {}
@@ -1869,8 +1907,19 @@ class ProtectionRows(wx.VListBox):
             dc.SetPen(wx.TRANSPARENT_PEN)
             dc.SetBrush(wx.Brush(action_surface("#FFFFFF", True, self.pressed == (path, True))))
             dc.DrawRoundedRectangle(box.x, box.y, box.width, box.height, dip(6))
-        lock = self.icons[state]
-        dc.DrawBitmap(lock, box.x + (box.width - lock.Width) // 2, box.y + (box.height - lock.Height) // 2, True)
+        if state in ("locked", "unlocked", "inherited"):
+            animation = self.lock_animations.get(desk.cleanup.normalized(path))
+            progress = 0.0 if state in ("locked", "inherited") else 1.0
+            if animation:
+                started, locked = animation
+                elapsed = min(1.0, max(0.0, (monotonic() - started) / 0.4))
+                progress = 1 - elapsed if locked else elapsed
+            shape, colour = protection_lock_frame(progress)
+            lock = icon_bitmap(dip(18), shape, stroke=colour)
+        else:
+            lock = self.icons[state]
+        offset = round(dip(2.6) * (1 - progress)) if state in ("locked", "unlocked", "inherited") else 0
+        dc.DrawBitmap(lock, box.x + (box.width - lock.Width) // 2 - offset, box.y + (box.height - lock.Height) // 2, True)
         dc.SetFont(self.GetFont())
         dc.SetTextForeground("#282828")
         start = x + dip(54)
@@ -2757,10 +2806,55 @@ class Assistant(wx.Frame):
         row = self.device_connection_row(panel, body, "Wi-Fi 无线调试", icons["wifi"])
         self.wifi_status = DeskLabel(panel, label="正在读取")
         row.Add(self.wifi_status, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
-        self.primary = DeskButton(panel, "打开", kind="compact")
-        self.primary.SetName("打开 Wi-Fi 无线调试")
+        self.primary = DeskButton(panel, "连接", kind="compact")
+        self.primary.SetName("连接 Wi-Fi 无线调试")
         self.primary.Disable()
         row.Add(self.primary, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.off = DeskButton(panel, "关闭无线调试", kind="compact")
+        row.Add(self.off, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
+        self.wifi_more = DeskButton(panel, "更多", kind="compact")
+        self.wifi_more.Bind(wx.EVT_BUTTON, self.toggle_wireless_details)
+        row.Add(self.wifi_more, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
+        self.wifi_details = details = wx.Panel(panel)
+        details.SetBackgroundColour("#FFFFFF")
+        details_layout = wx.BoxSizer(wx.VERTICAL)
+        details.SetSizer(details_layout)
+        body.Add(details, 0, wx.EXPAND)
+        details.Hide()
+        details_layout.Add(divider(details), 0, wx.EXPAND)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticBitmap(details, bitmap=icons["wifi"]), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+        row.Add(DeskLabel(details, label="无线地址"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+        self.wifi_address = DeskLabel(details, label="未获取", style=wx.ALIGN_RIGHT | wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE)
+        row.Add(self.wifi_address, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.copy = DeskButton(details, "复制", kind="compact")
+        row.Add(self.copy, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(8))
+        details_layout.Add(row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(8))
+        details_layout.Add(divider(details), 0, wx.EXPAND)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        location_icon = icon_bitmap(dip(18), "M12 21C10 18 6 14.5 6 9.5A6 6 0 0 1 18 9.5C18 14.5 14 18 12 21Z M10 9.5A2 2 0 1 0 14 9.5A2 2 0 1 0 10 9.5", stroke="#363638")
+        row.Add(wx.StaticBitmap(details, bitmap=location_icon), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+        row.Add(DeskLabel(details, label="地址来源"), 1, wx.ALIGN_CENTER_VERTICAL)
+        self.address_source = DeskLabel(details, label="等待头显")
+        row.Add(self.address_source, 0, wx.ALIGN_CENTER_VERTICAL)
+        details_layout.Add(row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(8))
+        details_layout.Add(divider(details), 0, wx.EXPAND)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticBitmap(details, bitmap=icon_bitmap(dip(18), GLYPHS["arrow.clockwise"], stroke="#363638")), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+        row.Add(DeskLabel(details, label="无线调试自动重连"), 1, wx.ALIGN_CENTER_VERTICAL)
+        self.auto_label = DeskLabel(details, label="未开启")
+        self.auto_label.SetForegroundColour("#747478")
+        row.Add(self.auto_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+        self.auto_stop = DeskButton(details, "关闭", kind="compact")
+        self.auto_stop.SetName("关闭自动重连")
+        self.auto_stop.Bind(wx.EVT_BUTTON, lambda _: self.start("auto-off"))
+        row.Add(self.auto_stop, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(ACTION_GAP))
+        self.auto_button = DeskButton(details, "设置", kind="compact")
+        self.auto_button.SetName("设置无线调试自动重连")
+        self.auto_button.Bind(wx.EVT_BUTTON, lambda _: self.configure_reconnect())
+        row.Add(self.auto_button, 0, wx.ALIGN_CENTER_VERTICAL)
+        details_layout.Add(row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(8))
+
         row = self.device_connection_row(panel, body, "头显助手连接", icons["assistant"])
         self.assistant_status = DeskLabel(panel, label="正在读取")
         row.Add(self.assistant_status, 0, wx.ALIGN_CENTER_VERTICAL)
@@ -2952,50 +3046,12 @@ class Assistant(wx.Frame):
         options.Add(row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(5))
         options.Add(hint, 0, wx.EXPAND | wx.BOTTOM, dip(6))
         exit_mode(full_exit, False)
-        box, wireless_settings = group("头显与无线调试")
-        row = wx.BoxSizer(wx.HORIZONTAL)
-        row.Add(wx.StaticBitmap(box, bitmap=icon_bitmap(dip(16), GLYPHS["wifi"], stroke="#282828")), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
-        row.Add(DeskLabel(box, label="无线地址"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
-        self.wifi_address = DeskLabel(box, label="未获取", style=wx.ALIGN_RIGHT | wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE)
-        row.Add(self.wifi_address, 1, wx.ALIGN_CENTER_VERTICAL)
-        self.copy = DeskButton(box, "复制", kind="compact")
-        row.Add(self.copy, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(8))
-        wireless_settings.Add(row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(8))
-        wireless_settings.Add(divider(box), 0, wx.EXPAND)
-        row = wx.BoxSizer(wx.HORIZONTAL)
-        row.Add(wx.StaticBitmap(box, bitmap=icon_bitmap(dip(16), GLYPHS["clock"], stroke="#282828")), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
-        row.Add(DeskLabel(box, label="地址来源"), 1, wx.ALIGN_CENTER_VERTICAL)
-        self.address_source = DeskLabel(box, label="等待头显")
-        row.Add(self.address_source, 0, wx.ALIGN_CENTER_VERTICAL)
-        wireless_settings.Add(row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(12))
-        wireless_settings.Add(divider(box), 0, wx.EXPAND)
-        row = wx.BoxSizer(wx.HORIZONTAL)
-        row.Add(wx.StaticBitmap(box, bitmap=icon_bitmap(dip(16), GLYPHS["arrow.clockwise"], stroke="#282828")), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
-        row.Add(DeskLabel(box, label="无线调试自动重连"), 1, wx.ALIGN_CENTER_VERTICAL)
-        self.auto_label = DeskLabel(box, label="未开启")
-        self.auto_label.SetForegroundColour("#747478")
-        row.Add(self.auto_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
-        self.auto_stop = DeskButton(box, "关闭", kind="compact")
-        self.auto_stop.SetName("关闭自动重连")
-        self.auto_stop.Bind(wx.EVT_BUTTON, lambda _: self.start("auto-off"))
-        row.Add(self.auto_stop, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(ACTION_GAP))
-        self.auto_button = DeskButton(box, "设置", kind="compact")
-        self.auto_button.SetName("设置无线调试自动重连")
-        self.auto_button.Bind(wx.EVT_BUTTON, lambda _: self.configure_reconnect())
-        row.Add(self.auto_button, 0, wx.ALIGN_CENTER_VERTICAL)
-        wireless_settings.Add(row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(8))
-        wireless_settings.Add(divider(box), 0, wx.EXPAND)
-        notice = DeskLabel(box, label="断开连接或关闭无线调试会同时关闭自动重连。\n传统无线调试连接未加密，请仅在可信网络使用。")
-        notice.SetForegroundColour("#747478")
-        notice.SetFont(desk_font(12))
-        wireless_settings.Add(notice, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(8))
-        self.off = DeskButton(box, "关闭无线调试", kind="compact")
-        wireless_settings.Add(self.off, 0, wx.BOTTOM, dip(8))
-
         box, about = group("关于 VR LinkDesk")
         version_row = wx.BoxSizer(wx.HORIZONTAL)
-        version_row.Add(DeskLabel(box, label="版本"), 1, wx.ALIGN_CENTER_VERTICAL)
-        version_row.Add(DeskLabel(box, label=version), 0, wx.ALIGN_CENTER_VERTICAL)
+        version_title = DeskLabel(box, label="版本")
+        version_row.Add(version_title, 1, wx.EXPAND)
+        version_value = DeskLabel(box, label=version)
+        version_row.Add(version_value, 0, wx.EXPAND)
         self.update_badge = DeskLabel(box, label=" 有新版本 ")
         self.update_badge.SetForegroundColour("#14733C")
         self.update_badge.SetBackgroundColour("#DEF7E7")
@@ -3026,9 +3082,10 @@ class Assistant(wx.Frame):
         add_link(box, about, "VR LinkDesk 官方主页", updater.HOME_PAGE)
         box, guide = group("关于 overport")
         overport_row = wx.BoxSizer(wx.HORIZONTAL)
-        overport_row.Add(DeskLabel(box, label="本机 overport"), 1, wx.ALIGN_CENTER_VERTICAL)
+        overport_title = DeskLabel(box, label="本机 overport")
+        overport_row.Add(overport_title, 1, wx.EXPAND)
         self.overport_version = DeskLabel(box, label="正在读取版本…")
-        overport_row.Add(self.overport_version, 0, wx.ALIGN_CENTER_VERTICAL)
+        overport_row.Add(self.overport_version, 0, wx.EXPAND)
         self.overport_button = DeskBitmapButton(box, bitmap=self.check_frames[0],
                                               size=dip((32, 32)), style=wx.BORDER_NONE)
         self.overport_button.SetName("检测 overport 更新")
@@ -3211,8 +3268,8 @@ class Assistant(wx.Frame):
         action(capture_row, "一键截图", self.capture_headset, True, kind="primary", icon="camera")
         self.recording_button = action(capture_row, "一键录制", self.toggle_headset_recording, True, icon="record.circle")
         self.recording_button.SetToolTip("每次最多录制 3 分钟")
-        folder = action(capture_row, "历史文件夹", self.open_media_folder, icon="folder")
-        folder.SetToolTip("打开历史文件夹")
+        folder = action(capture_row, "查看全部", self.open_media_folder, icon="folder")
+        folder.SetToolTip("打开本机截图与录屏文件夹")
         self.recent_media = wx.Panel(scroller)
         recent_layout = wx.FlexGridSizer(1, 3, 0, dip(10))
         recent_layout.SetFlexibleDirection(wx.HORIZONTAL)
@@ -3475,18 +3532,25 @@ class Assistant(wx.Frame):
         self.clip_picture.Layout()
         return True
 
-    def transfer_picture(self, token, send):
+    def transfer_clipboard(self, token, send):
+        picture = self.image_mode
         data = BytesIO()
-        if send:
+        if send and picture:
             if not self.clip_image:
                 self.toast("请先粘贴图片。", True)
                 return
             if not self.clip_image.ConvertToImage().SaveFile(data, wx.BITMAP_TYPE_PNG) or data.tell() > 8388608:
                 self.toast("图片转换失败或超过 8 MB。", True)
                 return
+        elif send:
+            data.write(self.clipboard_editor.GetValue().encode("utf-8"))
+            if data.tell() > 240000:
+                self.toast("文字超过 240 KB。", True)
+                return
         sequence = ctypes.windll.user32.GetClipboardSequenceNumber()
-        def request_image():
-            mode = "set-image" if send else "get-image"
+
+        def request():
+            mode = ("set-" if send else "get-") + ("image" if picture else "text")
             result = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("clipboard_image.py")), mode, token],
                                     input=data.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=90)
@@ -3496,25 +3560,29 @@ class Assistant(wx.Frame):
             if token != self.token:
                 self.toast("头显连接已变化，请重新操作。", True)
             elif error or (send and reply != b"OK"):
-                self.toast("图片传输失败，请检查头显连接和剪贴板权限。", True)
+                self.toast("剪贴板传输失败，请检查头显连接、内容和权限。", True)
             elif send:
                 self.toast("已发送到头显剪贴板。")
-            elif self.image_mode:
+            else:
                 try:
-                    image = wx.Image(BytesIO(b64decode(reply, validate=True)))
-                    if not image.IsOk():
-                        raise ValueError()
-                    if not self.preview_clipboard(wx.Bitmap(image)):
-                        return
+                    payload = b64decode(reply, validate=True)
+                    if picture:
+                        if not self.preview_clipboard(wx.Bitmap(wx.Image(BytesIO(payload)))):
+                            return
+                    else:
+                        self.clipboard_editor.SetValue(payload.decode("utf-8"))
                 except (ValueError, RuntimeError):
-                    self.toast("无法解析头显剪贴板图片。", True)
+                    self.toast("无法解析头显剪贴板内容。", True)
                     return
-                if sequence == ctypes.windll.user32.GetClipboardSequenceNumber():
+                if picture != self.image_mode:
+                    self.toast("已读取头显剪贴板。")
+                elif sequence == ctypes.windll.user32.GetClipboardSequenceNumber():
                     self.copy_clipboard(None)
                 else:
-                    self.toast("已读取图片，电脑剪贴板有新内容，已保留。")
-        self.toast("正在发送图片…" if send else "正在读取图片…", info=True)
-        self.submit(request_image, done)
+                    self.toast("已读取，电脑剪贴板有新内容，已保留。")
+
+        self.toast("正在发送到头显…" if send else "正在读取头显剪贴板…", info=True)
+        self.submit(request, done)
 
     def read_computer_clipboard(self, event):
         if not wx.TheClipboard.Open():
@@ -3554,42 +3622,13 @@ class Assistant(wx.Frame):
 
     def send_clipboard(self, event):
         token = self.available_other_target()
-        if not token:
-            return
-        if self.image_mode:
-            return self.transfer_picture(token, True)
-        text = self.clipboard_editor.GetValue()
-
-        def done(value, error):
-            if token == self.token:
-                self.toast("无法发送文本，请检查头显剪贴板权限。" if error else "已发送到头显剪贴板。", bool(error))
-
-        self.toast("正在发送到头显…", info=True)
-        self.submit(lambda: desk.clipboard_write(token, text), done)
+        if token:
+            self.transfer_clipboard(token, True)
 
     def read_clipboard(self, event):
         token = self.available_other_target()
-        if not token:
-            return
-        if self.image_mode:
-            return self.transfer_picture(token, False)
-
-        def done(value, error):
-            if token != self.token:
-                return
-            if error:
-                self.toast("无法读取头显剪贴板，请检查头显剪贴板权限。", True)
-                return
-            text = value.get("text", "")
-            if not text:
-                self.toast("头显剪贴板没有可读取的文本。", True)
-                return
-            self.clipboard_editor.SetValue(text)
-            if not self.image_mode:
-                self.copy_clipboard(event)
-
-        self.toast("正在读取头显剪贴板…", info=True)
-        self.submit(lambda: desk.clipboard_read(token), done)
+        if token:
+            self.transfer_clipboard(token, False)
 
     def capture_headset(self, event):
         token = self.available_other_target()
@@ -3708,6 +3747,81 @@ class Assistant(wx.Frame):
     def open_media(self, event):
         self.open_media_at(self.media_history.GetSelection())
 
+    @staticmethod
+    def video_thumbnail(path, width, height):
+        """Use the registered Windows Shell thumbnail provider, if available."""
+        from ctypes import wintypes
+        from uuid import UUID
+
+        class Size(ctypes.Structure):
+            _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+        class Bitmap(ctypes.Structure):
+            _fields_ = [("type", ctypes.c_long), ("width", ctypes.c_long), ("height", ctypes.c_long),
+                        ("stride", ctypes.c_long), ("planes", wintypes.WORD), ("bits", wintypes.WORD),
+                        ("pixels", ctypes.c_void_p)]
+
+        class BitmapInfoHeader(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("width", ctypes.c_long), ("height", ctypes.c_long),
+                        ("planes", wintypes.WORD), ("bits", wintypes.WORD), ("compression", wintypes.DWORD),
+                        ("image_size", wintypes.DWORD), ("xppm", ctypes.c_long), ("yppm", ctypes.c_long),
+                        ("used", wintypes.DWORD), ("important", wintypes.DWORD)]
+
+        class BitmapInfo(ctypes.Structure):
+            _fields_ = [("header", BitmapInfoHeader), ("colors", wintypes.DWORD * 3)]
+
+        try:
+            shell, ole, gdi = ctypes.windll.shell32, ctypes.windll.ole32, ctypes.windll.gdi32
+            shell.SHCreateItemFromParsingName.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p,
+                                                         ctypes.POINTER(ctypes.c_void_p)]
+            gdi.GetObjectW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p]
+            gdi.CreateCompatibleDC.argtypes = [wintypes.HDC]
+            gdi.CreateCompatibleDC.restype = wintypes.HDC
+            gdi.DeleteDC.argtypes = [wintypes.HDC]
+            gdi.DeleteObject.argtypes = [wintypes.HANDLE]
+            gdi.GetDIBits.argtypes = [wintypes.HDC, wintypes.HANDLE, wintypes.UINT, wintypes.UINT,
+                                     ctypes.c_void_p, ctypes.POINTER(BitmapInfo), wintypes.UINT]
+            initialized = ole.CoInitializeEx(None, 2) in (0, 1)
+            item, handle, dc = ctypes.c_void_p(), ctypes.c_void_p(), None
+            try:
+                iid = (ctypes.c_ubyte * 16).from_buffer_copy(UUID("bcc18b79-ba16-442f-80c4-8a59c30c463b").bytes_le)
+                if shell.SHCreateItemFromParsingName(str(path), None, ctypes.byref(iid), ctypes.byref(item)) != 0:
+                    return None
+                vtable = ctypes.cast(item, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                get_image = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, Size, ctypes.c_int,
+                                               ctypes.POINTER(ctypes.c_void_p))(vtable[3])
+                if get_image(item, Size(width, height), 0x8, ctypes.byref(handle)) != 0:
+                    return None
+                info = Bitmap()
+                if not gdi.GetObjectW(handle, ctypes.sizeof(info), ctypes.byref(info)) or info.width <= 0 or info.height <= 0:
+                    return None
+                dib = BitmapInfo()
+                dib.header.size = ctypes.sizeof(BitmapInfoHeader)
+                dib.header.width, dib.header.height = info.width, -info.height
+                dib.header.planes, dib.header.bits = 1, 32
+                pixels = (ctypes.c_ubyte * (info.width * info.height * 4))()
+                dc = gdi.CreateCompatibleDC(None)
+                if not dc or not gdi.GetDIBits(dc, handle, 0, info.height, pixels, ctypes.byref(dib), 0):
+                    return None
+                raw = bytes(pixels)
+                rgb = bytearray(info.width * info.height * 3)
+                rgb[0::3], rgb[1::3], rgb[2::3] = raw[2::4], raw[1::4], raw[0::4]
+                image = wx.Image(info.width, info.height)
+                image.SetData(bytes(rgb))
+                return wx.Bitmap(image)
+            finally:
+                if dc:
+                    gdi.DeleteDC(dc)
+                if handle:
+                    gdi.DeleteObject(handle)
+                if item:
+                    vtable = ctypes.cast(item, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                    ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])(item)
+                if initialized:
+                    ole.CoUninitialize()
+        except (OSError, AttributeError, ValueError, wx.wxAssertionError):
+            return None
+
     @lru_cache(maxsize=6)
     def media_card_bitmap(self, path, timestamp):
         dip = self.FromDIP
@@ -3718,6 +3832,10 @@ class Assistant(wx.Frame):
         dc.Clear()
         preview = icon_bitmap(dip(24), GLYPHS["video" if path.suffix.lower() == ".mp4" else "photo"],
                               stroke="#FFFFFF")
+        if path.suffix.lower() == ".mp4":
+            thumbnail = self.video_thumbnail(path, width, height)
+            if thumbnail:
+                preview = thumbnail
         if path.suffix.lower() in IMAGE_TYPES:
             try:
                 with wx.LogNull():
@@ -3730,14 +3848,37 @@ class Assistant(wx.Frame):
             except (OSError, wx.wxAssertionError):
                 pass
         dc.DrawBitmap(preview, (width - preview.Width) // 2, (height - preview.Height) // 2, True)
+        if path.suffix.lower() == ".mp4":
+            gc = wx.GraphicsContext.Create(dc)
+            if gc:
+                radius = dip(14)
+                cx, cy = width / 2, height / 2
+                gc.SetPen(wx.TRANSPARENT_PEN)
+                gc.SetBrush(wx.Brush(wx.Colour(20, 20, 24, 180)))
+                gc.DrawEllipse(cx - radius, cy - radius, radius * 2, radius * 2)
+                triangle = gc.CreatePath()
+                triangle.MoveToPoint(cx - radius * 0.25, cy - radius * 0.48)
+                triangle.AddLineToPoint(cx + radius * 0.55, cy)
+                triangle.AddLineToPoint(cx - radius * 0.25, cy + radius * 0.48)
+                triangle.CloseSubpath()
+                gc.SetBrush(wx.Brush("#FFFFFF"))
+                gc.FillPath(triangle)
         dc.SelectObject(wx.NullBitmap)
         return bitmap
 
     def open_media_at(self, index):
         if not 0 <= index < len(self.media_paths):
             return
+        path = self.media_paths[index]
+        if path.suffix.lower() == ".mp4":
+            if not path.is_file():
+                self.toast("无法打开文件，请检查文件是否已被移动或删除。", True)
+                self.refresh_media_history()
+                return
+            self.show_file_preview(path.name, None, path)
+            return
         try:
-            os.startfile(self.media_paths[index])
+            os.startfile(path)
         except OSError:
             self.toast("无法打开文件，请检查文件是否已被移动或删除。", True)
             self.refresh_media_history()
@@ -3747,7 +3888,7 @@ class Assistant(wx.Frame):
             self.media_folder.mkdir(parents=True, exist_ok=True)
             os.startfile(self.media_folder)
         except OSError:
-            self.toast("无法打开历史文件夹，请检查电脑存储权限。", True)
+            self.toast("无法打开截图与录屏文件夹，请检查电脑存储权限。", True)
 
     def clear_media(self, location, kind):
         if self.recording_session:
@@ -5047,9 +5188,13 @@ class Assistant(wx.Frame):
         if self.file_preview:
             dialog, cache = self.file_preview
             self.file_preview = None
+            for child in dialog.GetChildren():
+                if hasattr(child, "Stop"):
+                    child.Stop()
             dialog.DestroyChildren()
             dialog.Destroy()
-            cache.cleanup()
+            if cache is not None:
+                cache.cleanup()
 
     def defer_app_action(self, token, action):
         if not (self.pending and self.pending_quiet_status and token):
@@ -5649,6 +5794,9 @@ class Assistant(wx.Frame):
         self.submit(lambda: updater.download(available), done)
 
     def copy_address(self, event):
+        if not self.auto_status.get("endpoint"):
+            self.toast("无线地址尚未获取。", True)
+            return
         copied = False
         if wx.TheClipboard.Open():
             try:
@@ -5656,6 +5804,14 @@ class Assistant(wx.Frame):
             finally:
                 wx.TheClipboard.Close()
         self.toast("地址已复制" if copied else "无法复制地址，请重试。", not copied)
+
+    def toggle_wireless_details(self, event):
+        expanded = not self.wifi_details.IsShown()
+        self.wifi_details.Show(expanded)
+        self.wifi_more.SetLabel("收起" if expanded else "更多")
+        self.wifi_more.SetName("收起无线调试详情" if expanded else "展开无线调试详情")
+        self.device_scroller.Layout()
+        self.device_scroller.FitInside()
 
     def device_hint(self, panel, body, text):
         hint = DeskLabel(panel, label=text)
@@ -6143,7 +6299,7 @@ class Assistant(wx.Frame):
             status.SetLabel(label)
             badge.SetLabel(label)
             status.SetForegroundColour("#138240" if connected else "#747478")
-        wifi_label = "断开连接" if wifi else "打开 Wi-Fi 无线调试"
+        wifi_label = "断开连接" if wifi else "连接"
         if self.primary.GetLabel() != wifi_label:
             glyph = GLYPHS["wifi.slash" if wifi else "wifi"]
             self.primary.icon = icon_bitmap(self.FromDIP(16), glyph, stroke="#282828" if wifi else "#FFFFFF")
@@ -6151,7 +6307,7 @@ class Assistant(wx.Frame):
             self.primary.SetLabel(wifi_label)
             self.primary.SetBackgroundColour("#F4F4F5" if wifi else "#087BFF")
             self.primary.SetForegroundColour("#282828" if wifi else "#FFFFFF")
-        self.primary.SetName(("断开" if wifi else "打开") + " Wi-Fi 无线调试")
+        self.primary.SetName(("断开" if wifi else "连接") + " Wi-Fi 无线调试")
         wifi_hint = ("仅断开本机的 Wi-Fi 连接。" if wifi else
                      "请在可信网络中使用无线调试。" if action else
                      "请先用 USB 连接头显，并在头显内允许 USB 调试。")

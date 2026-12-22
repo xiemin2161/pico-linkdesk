@@ -1085,3 +1085,100 @@ class DesktopLayoutTests(unittest.TestCase):
                 frame.load_files.assert_called_once_with("目录")
             else:
                 frame.load_files.assert_not_called()
+
+class MediaPlaybackTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(__file__).with_name('assistant.py')
+        tree = ast.parse(source.read_text(encoding='utf-8'))
+        assistant = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Assistant')
+        functions = [n for n in assistant.body if isinstance(n, ast.FunctionDef)
+                     and n.name in ('open_media_at', 'close_file_preview')]
+        frame = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                     and n.name == 'protection_lock_frame')
+        scope = {'os': os}
+        exec(compile(ast.Module(body=functions + [frame], type_ignores=[]), str(source), 'exec'), scope)
+        cls.methods = scope
+
+    def test_video_uses_preview_and_close_releases_player(self):
+        file = Mock(suffix='.mp4')
+        file.name = 'recording.mp4'
+        file.is_file.return_value = True
+        owner = SimpleNamespace(media_paths=[file], show_file_preview=Mock(), toast=Mock(),
+                                refresh_media_history=Mock())
+        self.methods['open_media_at'](owner, 0)
+        owner.show_file_preview.assert_called_once_with('recording.mp4', None, file)
+        player, dialog = Mock(), Mock()
+        dialog.GetChildren.return_value = [player]
+        owner.file_preview = (dialog, None)
+        self.methods['close_file_preview'](owner)
+        player.Stop.assert_called_once()
+        dialog.Destroy.assert_called_once()
+        self.assertIsNone(owner.file_preview)
+
+    def test_lock_hinge_stays_attached_at_both_endpoints(self):
+        for value in (0, 0.3, 1):
+            shape, colour = self.methods['protection_lock_frame'](value)
+            self.assertIn('M 10 12 L 10.000', shape)
+        self.assertEqual(self.methods['protection_lock_frame'](0)[1], '#087BFF')
+        self.assertEqual(self.methods['protection_lock_frame'](1)[1], '#595C61')
+
+    def test_video_thumbnail_gracefully_falls_back_when_shell_is_unavailable(self):
+        source = Path(__file__).with_name('assistant.py')
+        tree = ast.parse(source.read_text(encoding='utf-8'))
+        assistant = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Assistant')
+        function = next(n for n in assistant.body if isinstance(n, ast.FunctionDef) and n.name == 'video_thumbnail')
+        function.decorator_list = []
+        import ctypes
+        scope = {'ctypes': ctypes, 'wx': SimpleNamespace(wxAssertionError=RuntimeError)}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), 'exec'), scope)
+        if not hasattr(ctypes, 'windll'):
+            self.assertIsNone(scope['video_thumbnail'](Path('sample.mp4'), 112, 63))
+
+class WirelessDeviceLayoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(__file__).with_name('assistant.py')
+        tree = ast.parse(source.read_text(encoding='utf-8'))
+        assistant = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Assistant')
+        methods = [n for n in assistant.body if isinstance(n, ast.FunctionDef)
+                   and n.name in ('toggle_wireless_details', 'copy_address')]
+        clipboard = Mock()
+        clipboard.Open.return_value = True
+        clipboard.SetData.return_value = True
+        cls.clipboard = clipboard
+        cls.scope = {'wx': SimpleNamespace(TheClipboard=clipboard, TextDataObject=lambda text: text)}
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), cls.scope)
+
+    def test_toggle_expands_details_and_updates_layout(self):
+        details, button, scroller = Mock(), Mock(), Mock()
+        details.IsShown.return_value = False
+        owner = SimpleNamespace(wifi_details=details, wifi_more=button, device_scroller=scroller)
+        self.scope['toggle_wireless_details'](owner, None)
+        details.Show.assert_called_once_with(True)
+        button.SetLabel.assert_called_once_with('收起')
+        scroller.FitInside.assert_called_once()
+
+    def test_copy_uses_current_address_and_rejects_missing(self):
+        self.clipboard.reset_mock()
+        owner = SimpleNamespace(auto_status={'endpoint': '192.0.2.1:5555'}, toast=Mock())
+        self.scope['copy_address'](owner, None)
+        self.clipboard.SetData.assert_called_once_with('192.0.2.1:5555')
+        self.clipboard.reset_mock()
+        owner.auto_status = {}
+        self.scope['copy_address'](owner, None)
+        self.clipboard.Open.assert_not_called()
+        owner.toast.assert_called_with('无线地址尚未获取。', True)
+
+    def test_main_row_and_expanded_controls_have_expected_parents(self):
+        source = Path(__file__).with_name('assistant.py').read_text(encoding='utf-8')
+        section = source.split('row = self.device_connection_row(panel, body, "Wi-Fi 无线调试"', 1)[1].split('row = self.device_connection_row(panel, body, "头显助手连接"', 1)[0]
+        self.assertLess(section.index('self.wifi_status ='), section.index('self.primary ='))
+        self.assertLess(section.index('self.primary ='), section.index('self.off ='))
+        self.assertLess(section.index('self.off ='), section.index('self.wifi_more ='))
+        self.assertIn('self.off = DeskButton(panel, "关闭无线调试"', section)
+        self.assertIn('self.wifi_address = DeskLabel(details,', section)
+        self.assertIn('self.copy = DeskButton(details,', section)
+        self.assertIn('self.address_source = DeskLabel(details,', section)
+        self.assertIn('self.auto_label = DeskLabel(details,', section)
+        self.assertNotIn('DeskLabel(details, label="无线调试")', section)

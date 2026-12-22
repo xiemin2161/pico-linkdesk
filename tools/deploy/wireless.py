@@ -144,7 +144,7 @@ def adb(*args):
     exe = Path(__file__).with_name("adb.exe") if windows else "adb"
     result = subprocess.run([str(exe), *args], timeout=90 if "install" in args else 12, check=True,
                             creationflags=subprocess.CREATE_NO_WINDOW if windows else 0,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return result.stdout.decode("utf-8").replace("\r\n", "\n").strip()
 
 

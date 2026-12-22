@@ -4,6 +4,7 @@ import SwiftUI
 struct ClipboardSection: View {
     @ObservedObject var model: Model
     let target: String?
+    @FocusState private var editingText: Bool
     @State private var text = ""
     @State private var image: NSImage?
     @State private var images = false
@@ -29,11 +30,12 @@ struct ClipboardSection: View {
                 } else {
                     ZStack(alignment:.topLeading) {
                         TextEditor(text: $text)
+                            .focused($editingText)
                             .font(.body)
                             .lineSpacing(3)
                             .scrollContentBackground(.hidden)
                             .accessibilityLabel("剪贴板文字")
-                        if text.isEmpty { Text("输入文字，或切换到图片后粘贴…").font(.body).foregroundStyle(.secondary).padding(.leading,5).allowsHitTesting(false) }
+                        if text.isEmpty && !editingText { Text("输入文字，或切换到图片后粘贴…").font(.body).foregroundStyle(.secondary).padding(.leading,5).allowsHitTesting(false) }
                     }
                 }
             }

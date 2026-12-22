@@ -71,13 +71,32 @@ struct Link: Decodable {
 private func focusQRCode(_ image:NSImage) -> NSImage? {
     var proposed = CGRect.zero
     guard let cgImage = image.cgImage(forProposedRect:&proposed,context:nil,hints:nil) else { return nil }
-    let request = VNDetectBarcodesRequest()
-    request.symbologies = [.qr]
-    guard (try? VNImageRequestHandler(cgImage:cgImage,options:[:]).perform([request])) != nil,
-          let observation = request.results?.max(by:{ $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height }) else {
-        return nil
+    // A small code at the edge of a wide headset frame can be lost during downsampling.
+    func detect(in frame: CGImage) -> CGRect? {
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        guard (try? VNImageRequestHandler(cgImage:frame,options:[:]).perform([request])) != nil else { return nil }
+        return request.results?.max(by:{ $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height })?.boundingBox
     }
-    let bounds = observation.boundingBox
+    func locate() -> CGRect? {
+        if let full = detect(in:cgImage) { return full }
+        let w = CGFloat(cgImage.width), h = CGFloat(cgImage.height)
+        guard max(w,h) > 1200 else { return nil }
+        var best: CGRect?
+        for x in [CGFloat(0), 0.4] {
+            for y in [CGFloat(0), 0.4] {
+                let area = CGRect(x:x*w,y:y*h,width:w*0.6,height:h*0.6).integral
+                guard let tile = cgImage.cropping(to:area), let box = detect(in:tile) else { continue }
+                let candidate = CGRect(x:(area.minX + box.minX*area.width)/w,
+                                       y:1 - (area.minY + (1-box.minY)*area.height)/h,
+                                       width:box.width*area.width/w,height:box.height*area.height/h)
+                if let old = best, old.width*old.height >= candidate.width*candidate.height { continue }
+                best = candidate
+            }
+        }
+        return best
+    }
+    guard let bounds = locate() else { return nil }
     let width = CGFloat(cgImage.width), height = CGFloat(cgImage.height)
     let rect = CGRect(x:bounds.minX * width,
                       y:(1 - bounds.maxY) * height,
@@ -1274,6 +1293,9 @@ final class Model: ObservableObject {
     }
 
     @Published var report:CleanupReport?
+    @Published var protectionAnimationSerial = 0
+    var protectionAnimationPath = ""
+    var protectionAnimationLocked = false
     @Published var cleaning = ""
     @Published var cleanupFailure = ""
     @Published var didClean = false
@@ -1316,6 +1338,12 @@ final class Model: ObservableObject {
                 switch result {
                 case .success(let value):
                     self.report = value
+                    if ["protect", "unprotect"].contains(action), let path = arg,
+                       (value.protected.contains { StorageProtectionTree.samePath($0,path) }) == (action == "protect") {
+                        self.protectionAnimationPath = path
+                        self.protectionAnimationLocked = action == "protect"
+                        self.protectionAnimationSerial += 1
+                    }
                     if removing {
                         let apps = value.cleanedApps ?? 0
                         guard let count = value.cleanedCount, let size = value.cleanedBytes,
@@ -1753,7 +1781,7 @@ final class Model: ObservableObject {
                 }
                 guard let focused = focusQRCode(image) else {
                     Self.discardQR(target, reply.cleanupPath)
-                    throw NSError(domain:"PICO",code:1,userInfo:[NSLocalizedDescriptionKey:"没检测到二维码"])
+                    throw NSError(domain:"PICO",code:1,userInfo:[NSLocalizedDescriptionKey:"没检测到完整二维码，请将二维码完整移入头显画面后重试。"])
                 }
                 return (focused, reply.cleanupPath)
             }
@@ -1973,7 +2001,7 @@ struct DeviceRowLabel: View {
     let icon: String
     var body: some View {
         HStack(spacing:8) {
-            Image(deskName:icon,side:18).accessibilityHidden(true)
+            Image(deskName:icon,side:18).frame(width:18,height:18).accessibilityHidden(true)
             Text(title)
         }
     }
@@ -2014,11 +2042,13 @@ private enum ConnectionSymbol {
     static let source = "mappin.and.ellipse"
 }
 
-private struct QRImageBox: Identifiable { let id = UUID(); let image:NSImage }
+private struct QRImageBox: Identifiable { let id = "qr"; let image:NSImage }
 
 struct DevicePage: View {
     @ObservedObject var model: Model
     @ObservedObject var direct: DirectSession
+    @State private var wirelessExpanded = false
+    @State private var confirmWirelessOff = false
 
     var body: some View {
         let s = model.link
@@ -2058,19 +2088,37 @@ struct DevicePage: View {
                     connectionState(s.usbConnected)
                 }.frame(minHeight:32)
                 Divider()
-                DirectLinkRows(model:model,session:direct)
+                DirectLinkRows(model:model,session:direct).disabled(busy || model.working)
                 Divider()
                 HStack(spacing:10) {
                     DeviceRowLabel(title:"Wi-Fi 无线调试",icon:"wifi")
                     Spacer()
                     connectionState(s.wifiConnected)
-                    DeskAction(s.wifiConnected ? "断开连接" : "打开 Wi-Fi 无线调试",
+                    DeskAction(s.wifiConnected ? "断开连接" : "连接",
                                icon:s.wifiConnected ? "wifi.slash" : "wifi",prominent:!s.wifiConnected) {
                         if s.wifiConnected { model.perform("disconnect") }
                         else { model.perform(s.usb ? "on" : "connect") }
                     }
-                    .disabled(!model.ready || (!s.wifiConnected && !s.canConnect))
+                    .disabled(busy || model.working || !model.ready || (!s.wifiConnected && !s.canConnect))
                     .help(s.wifiConnected ? "断开本机 Wi-Fi 连接并停止自动重连" : "首次连接请先通过 USB 授权，仅在可信网络开启无线调试")
+                    DeskAction("关闭无线调试",icon:"power",role:.destructive) { confirmWirelessOff = true }
+                        .disabled(busy || model.working || !model.ready || (!s.online && !s.listening && (!s.enrolled || s.usb)))
+                    DeskAction(wirelessExpanded ? "收起" : "更多",icon:wirelessExpanded ? "chevron.up" : "chevron.down") {
+                        withAnimation(.easeInOut(duration:0.18)) { wirelessExpanded.toggle() }
+                    }.help(wirelessExpanded ? "收起无线调试设置" : "展开无线调试设置")
+                }
+                if wirelessExpanded {
+                HStack {
+                    DeviceRowLabel(title:"无线地址",icon:"wifi")
+                    Spacer()
+                    Text(s.endpoint.isEmpty ? "未获取" : s.endpoint).monospacedDigit().textSelection(.enabled)
+                    DeskAction("复制",icon:"doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(s.endpoint,forType:.string)
+                        model.toast("地址已复制")
+                    }.disabled(s.endpoint.isEmpty).help("复制无线地址").accessibilityLabel("复制无线地址")
+                }.frame(minHeight:32)
+                DeviceSettings(model:model,direct:direct).disabled(busy || model.working)
                 }
                 Divider()
                 VStack(alignment:.leading,spacing:6) {
@@ -2084,11 +2132,15 @@ struct DevicePage: View {
                 }
                 Divider()
                 KeepHeadsetAwake(model:model, revision:direct.status?.awakeRevision, assistantOnline:direct.status?.online == true)
+                    .disabled(busy || model.working)
             }
             .labelStyle(ConnectionLabelStyle())
-            .disabled(busy || model.working)
             .frame(maxWidth:660).frame(maxWidth:.infinity).padding(.vertical,20)
         }.deskScrollMargins()
+        .alert("关闭头显的无线调试？",isPresented:$confirmWirelessOff) {
+            Button("取消",role:.cancel){}
+            Button("关闭无线调试",role:.destructive){model.perform("off")}
+        } message: { Text("将断开本机连接并关闭自动重连。使用系统配对的头显，需要在头显的开发者设置中关闭无线调试。") }
     }
 
     private func connectionState(_ connected: Bool) -> some View {
@@ -2100,24 +2152,11 @@ struct DevicePage: View {
 private struct DeviceSettings: View {
     @ObservedObject var model: Model
     @ObservedObject var direct: DirectSession
-    @State private var confirm = false
-    @State private var communityPreview: URL?
     var body: some View {
         let s = model.link
-        Section("头显与无线调试") {
+        VStack(alignment:.leading,spacing:8) {
             HStack {
-                Label("无线地址",deskImage:ConnectionSymbol.wifi)
-                Spacer()
-                Text(s.endpoint.isEmpty ? "未获取" : s.endpoint).monospacedDigit().textSelection(.enabled)
-                DeskAction("复制",icon:"doc.on.doc") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(s.endpoint, forType:.string)
-                    model.toast("地址已复制")
-                }.disabled(s.endpoint.isEmpty).help("复制地址").accessibilityLabel("复制地址")
-            }
-            Divider()
-            HStack {
-                Label("地址来源",deskImage:ConnectionSymbol.source)
+                DeviceRowLabel(title:"地址来源",icon:ConnectionSymbol.source)
                 Spacer()
                 Text(s.online ? "无线已核验" : s.live ? "实时读取" : s.endpoint.isEmpty ? "等待头显" : "上次记录")
                 if s.live {
@@ -2125,9 +2164,9 @@ private struct DeviceSettings: View {
                 } else if s.updated>0 {
                     Text(Date(timeIntervalSince1970:s.updated),format:.dateTime.month().day().hour().minute()).foregroundStyle(Color.primary.opacity(0.77))
                 }
-            }
+            }.frame(minHeight:32)
             HStack(spacing:DeskControlStyle.actionGap) {
-                Label("无线调试自动重连",deskImage:"arrow.clockwise")
+                DeviceRowLabel(title:"无线调试自动重连",icon:"arrow.clockwise")
                 Spacer()
                 Text(s.autoEnabled == true ? "已开启" : "未开启").foregroundStyle(.secondary)
                 if s.autoEnabled == true {
@@ -2138,22 +2177,8 @@ private struct DeviceSettings: View {
                     model.showAutoSetup(includePairing:s.autoOffer == true && direct.status?.hasPairing == false)
                 }
                     .accessibilityLabel("设置自动重连")
-            }.disabled(!model.ready || model.working)
-            Text("断开连接或关闭无线调试会同时关闭自动重连。\n传统无线调试连接未加密，请仅在可信网络使用。")
-                .font(.callout).foregroundStyle(Color.primary.opacity(0.77)).fixedSize(horizontal:false,vertical:true)
-            DeskAction("关闭无线调试",icon:"power",role:.destructive) { confirm = true }
-                .disabled(!model.ready || model.working || (!s.online && !s.listening && (!s.enrolled || s.usb)))
-            if s.communityAvailable == true {
-                DeskAction("查看头显无线调试设置",icon:"photo") {
-                    communityPreview = Bundle.main.url(forResource:"auto-wireless-debug",withExtension:"png",subdirectory:"images")
-                }
-            }
+            }.frame(minHeight:32).disabled(!model.ready || model.working)
         }
-        .quickLookPreview($communityPreview)
-        .alert("关闭头显的无线调试？",isPresented:$confirm) {
-            Button("取消",role:.cancel){}
-            Button("关闭无线调试",role:.destructive){model.perform("off")}
-        } message: { Text("将断开本机连接并关闭自动重连。使用系统配对的头显，需要在头显的开发者设置中关闭无线调试。") }
     }
 
 }
@@ -2877,6 +2902,69 @@ private struct FileBrowser: View {
     }
 }
 
+private struct ProtectionShackle: Shape {
+    var turn: CGFloat
+    var lift: CGFloat
+    var animatableData: AnimatablePair<CGFloat,CGFloat> {
+        get { AnimatablePair(turn,lift) }
+        set { turn = newValue.first; lift = newValue.second }
+    }
+    func path(in rect:CGRect) -> Path {
+        let scale = rect.width / 24
+        func point(_ x:CGFloat,_ y:CGFloat) -> CGPoint { CGPoint(x:x * scale,y:y * scale) }
+        let top = 2 - lift
+        var path = Path()
+        path.move(to:point(10,12))
+        path.addLine(to:point(10,7-lift))
+        path.addCurve(to:point(20 - 18 * turn,7-lift),
+                      control1:point(10,top), control2:point(20 - 18 * turn,top))
+        path.addLine(to:point(20 - 18 * turn,12 - lift - 2 * turn))
+        return path
+    }
+}
+
+private struct ProtectionLock: View {
+    @ObservedObject var model:Model
+    let path:String
+    let locked:Bool
+    @State private var turn:CGFloat = 0
+    @State private var lift:CGFloat = 0
+    var body:some View {
+        let color = locked ? Color(red:0.031,green:0.482,blue:1) : Color(red:0.35,green:0.36,blue:0.38)
+        ZStack {
+            Path { p in
+                p.addRect(CGRect(x:9,y:12,width:13,height:9))
+                p.move(to:CGPoint(x:15.5,y:15)); p.addLine(to:CGPoint(x:15.5,y:18))
+            }.stroke(color,style:StrokeStyle(lineWidth:1.65,lineCap:.round,lineJoin:.round))
+            ProtectionShackle(turn:turn,lift:lift)
+                .stroke(color,style:StrokeStyle(lineWidth:1.65,lineCap:.round,lineJoin:.round))
+        }
+        .frame(width:24,height:24).scaleEffect(0.75).frame(width:18,height:18)
+        .offset(x:locked ? -2.625 : 0)
+        .animation(.easeInOut(duration:0.4),value:locked)
+        .onAppear { turn = locked ? 0 : 1; lift = locked ? 0 : 2 }
+        .onChange(of:model.protectionAnimationSerial) { _ in
+            guard StorageProtectionTree.samePath(path,model.protectionAnimationPath) else {
+                turn = locked ? 0 : 1; lift = locked ? 0 : 2
+                return
+            }
+            if model.protectionAnimationLocked {
+                turn = 1; lift = 2
+                withAnimation(.easeInOut(duration:0.28)) { turn = 0 }
+                DispatchQueue.main.asyncAfter(deadline:.now() + 0.28) {
+                    withAnimation(.easeInOut(duration:0.12)) { lift = 0 }
+                }
+            } else {
+                turn = 0; lift = 0
+                withAnimation(.easeInOut(duration:0.12)) { lift = 2 }
+                DispatchQueue.main.asyncAfter(deadline:.now() + 0.12) {
+                    withAnimation(.easeInOut(duration:0.28)) { turn = 1 }
+                }
+            }
+        }
+    }
+}
+
 private struct StorageProtectionTree: View {
     @ObservedObject var model:Model
     let target:String
@@ -2936,6 +3024,8 @@ private struct StorageProtectionTree: View {
             .folding(options:.caseInsensitive,locale:Locale(identifier:"en_US_POSIX"))
     }
 
+    static func samePath(_ a:String,_ b:String) -> Bool { folded(a) == folded(b) }
+
     static func protection(_ path:String, rules:[String]) -> (explicit:String?, inherited:Bool) {
         let key = folded(path)
         let explicit = rules.first { folded($0) == key }
@@ -2972,9 +3062,9 @@ private struct StorageProtectionTree: View {
                 if let rule = protection.explicit { model.cleanup("unprotect",target:target,arg:rule) }
                 else { model.cleanup("protect",target:target,arg:row.path) }
             } label: {
-                Image(deskName:locked ? "lock" : "lock.open")
+                ProtectionLock(model:model,path:row.path,locked:locked)
                     .frame(width:28,height:28).contentShape(Rectangle())
-            }.buttonStyle(.borderless).deskHover().help(action)
+            }.buttonStyle(.plain).deskHover(tint:Color.black.opacity(0.06)).help(action)
                 .accessibilityLabel(action + " · " + row.item.name)
                 .disabled(!available || model.report == nil || protection.inherited || (!compatible && !locked))
         }.padding(.leading,CGFloat(min(row.depth,12)) * 16)
@@ -3066,9 +3156,11 @@ private struct CleanupPage: View {
             }.accessibilityHidden(true)
             VStack(spacing:8) {
                 Text(title).font(.system(size:15,weight:.medium)).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.7)
                 Text(value).font(.system(size:38,weight:.semibold,design:.rounded)).monospacedDigit()
                     .lineLimit(1).minimumScaleFactor(0.55)
                 Text(detail).font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.7)
             }.frame(width:188).multilineTextAlignment(.center)
         }.frame(width:224,height:224).padding(7).accessibilityElement(children:.combine)
     }
@@ -3081,12 +3173,13 @@ private struct CleanupPage: View {
         let cleaned = report?.cleanedCount ?? 0
         let cleanedApps = report?.cleanedApps ?? 0
         let cacheStatus = report?.cacheStatus ?? ""
-        let unavailable = scanned && safe.isEmpty && !cacheStatus.isEmpty
+        let noSafeItems = scanned && safe.isEmpty
+        let availableDetail = report.map { $0.total > 0 ? "剩余可用空间：\(bytes($0.free))" : "空间信息暂不可用" } ?? "空间信息暂不可用"
         let working = !model.cleaning.isEmpty
         let removing = ["safe","clean"].contains(model.cleaning)
         let failed = model.cleanupFailure
         let finished = model.didClean && failed.isEmpty
-        let canStart = scanned && !finished && failed.isEmpty && !unavailable
+        let canStart = scanned && !finished && failed.isEmpty && !safe.isEmpty
         return VStack(spacing:22) {
             Spacer(minLength:4)
             if working {
@@ -3096,7 +3189,7 @@ private struct CleanupPage: View {
             } else if finished {
                 ring("本次已清理",bytes(report?.cleanedBytes ?? 0),cleaned > 0 || cleanedApps > 0 ? "清理完成" : "未清理任何项目",spinning:false)
             } else if scanned {
-                ring("可清理空间估算",unavailable ? "不可用" : bytes(direct),safe.isEmpty ? "暂无安全项" : "共 \(safe.count) 项",spinning:false)
+                ring("可清理空间估算",noSafeItems ? "没有可清理项目" : bytes(direct),noSafeItems ? availableDetail : "共 \(safe.count) 项",spinning:false)
             } else {
                 ring("可用空间",report.map { $0.total > 0 ? bytes($0.free) : "待扫描" } ?? "待扫描",
                      report.map { $0.total > 0 ? "共 " + bytes($0.total) : "头显存储" } ?? "头显存储",spinning:false)
@@ -3108,18 +3201,21 @@ private struct CleanupPage: View {
                     Text("本次清理 \(cleanedItems(files:cleaned,apps:cleanedApps))").font(.headline).foregroundStyle(.primary)
                 } else if !failed.isEmpty {
                     Text(failed == "结果未核实" ? "未确认释放空间，请重新扫描" : "请检查设备连接后重试")
-                } else if unavailable {
-                    Text(cacheStatus).multilineTextAlignment(.center)
+                } else if noSafeItems {
+                    if !cacheStatus.isEmpty { Text(cacheStatus) } else { EmptyView() }
+                } else if !cacheStatus.isEmpty {
+                    Text(cacheStatus)
                 } else {
                     Text("应用缓存清理后，部分内容可能需要重新下载")
                 }
             }.foregroundStyle(.secondary).font(.system(size:14))
+                .lineLimit(1).minimumScaleFactor(0.65).multilineTextAlignment(.center)
             HStack(spacing:DeskControlStyle.actionGap) {
                 DeskAction("一键清理截图",icon:"trash",role:.destructive) { model.clearCaptureFiles("clear-screenshots",target:target) }
                 DeskAction("一键清理录屏",icon:"trash",role:.destructive) { model.clearCaptureFiles("clear-recordings",target:target) }
             }.disabled(working)
             DeskAction(working ? "请稍候" : canStart ? "开始清理" :
-                       finished || unavailable || !failed.isEmpty ? "重新扫描" : "开始扫描",
+                       finished || noSafeItems || !failed.isEmpty ? "重新扫描" : "开始扫描",
                        icon:canStart ? "trash" : "magnifyingglass",prominent:true) {
                 model.cleanup(canStart ? "safe" : "scan",target:target)
             }.disabled(working)
@@ -3646,7 +3742,9 @@ private struct Dashboard: View {
     private var versionRow: some View {
         let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "开发版"
         let action = model.installingUpdate ? "正在更新" : model.checkingUpdate ? "正在检测更新" : model.updateVersion.map { "更新至 v\($0)" } ?? "检测更新"
-        return LabeledContent("版本") {
+        return HStack(alignment:.center,spacing:8) {
+            Text("版本")
+            Spacer()
             HStack(spacing:8) {
                 Text(version)
                 if model.updateVersion != nil {
@@ -3788,7 +3886,6 @@ private struct Dashboard: View {
                             }
                             Text(quitCompletely ? "点击左下角“退出”时，关闭窗口和后台程序。" : "点击左下角“退出”时，保留菜单栏图标和后台连接。")
                                 .foregroundStyle(.secondary)
-                            DeviceSettings(model:model,direct:direct)
                             Section("Mac 权限") {
                                 HStack {
                                     Label("辅助功能",deskImage:"accessibility")
@@ -3814,7 +3911,9 @@ private struct Dashboard: View {
                                 DeskAction("VR LinkDesk 官方主页",icon:"arrow.up.right.square") { NSWorkspace.shared.open(LinkDeskUpdate.homepage) }
                             }
                             Section("关于 overport") {
-                                LabeledContent("本机 overport") {
+                                HStack(alignment:.center,spacing:8) {
+                                    Text("本机 overport")
+                                    Spacer()
                                     HStack(spacing:8) {
                                         Text(model.converterVersion ?? "未检测到")
                                         let version = model.availableConverterVersion
@@ -3975,7 +4074,7 @@ private struct Dashboard: View {
             ? "将授予助手修改系统设置的权限，信任当前 Wi-Fi 接入点并开启无线调试。"
             : "请在头显中按系统提示开启无线调试并完成系统调试授权。"
         return repair + companionSetupNote + wireless + "\n\n" + pairing +
-            "仅在可信网络使用。请保持电脑端运行，重启头显后请手动打开头显助手。"
+            "传统无线调试连接未加密，请仅在可信网络使用。请保持电脑端运行，重启头显后请手动打开头显助手。"
     }
 
     private var folder: some View {
