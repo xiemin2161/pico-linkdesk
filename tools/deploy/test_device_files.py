@@ -32,7 +32,7 @@ class SharedStorageTests(unittest.TestCase):
         args[2] = args[2].replace("/sdcard", shlex.quote(str(self.device)))
         if sys.platform == "darwin":
             args[2] = args[2].replace("stat -c %s", "stat -f %z").replace("mv -nT", "mv -n")
-        output = subprocess.run(args, stdin=source if source is not None else subprocess.DEVNULL,
+        output = subprocess.run(args, env=dict(os.environ, COPYFILE_DISABLE="1"), stdin=source if source is not None else subprocess.DEVNULL,
                                 stdout=destination or subprocess.PIPE,
                                 stderr=subprocess.PIPE, check=False, timeout=timeout)
         if output.returncode:
@@ -127,6 +127,36 @@ class SharedStorageTests(unittest.TestCase):
                 self.run_files(action, path)
         self.assertEqual(self.run_files("list", ""), {"items": []})
         self.assertEqual((outside / "safe").read_text(), "outside data")
+
+    def test_directory_upload_copy_and_zip(self):
+        import zipfile
+        source = self.local / "测试 目录"
+        (source / "子目录" / "空目录").mkdir(parents=True)
+        (source / "子目录" / "文字.txt").write_bytes(b"hello")
+        self.run_files("upload", source.name, source)
+        self.run_files("mkdir", "目标")
+        self.run_files("copy", source.name, "目标")
+        self.assertTrue((self.device / source.name).is_dir())
+        for target in ("目标", source.name, source.name + "/子目录"):
+            with self.assertRaises(RuntimeError):
+                self.run_files("copy", source.name, target)
+        output = self.local / "文件夹.zip"
+        self.run_files("archive", "目标/" + source.name, output)
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(archive.read("测试 目录/子目录/文字.txt"), b"hello")
+            self.assertIn("测试 目录/子目录/空目录/", archive.namelist())
+        with self.assertRaises(RuntimeError):
+            self.run_files("archive", source.name, output)
+
+    def test_link_not_followed_in_directory(self):
+        source = self.device / "test"
+        source.mkdir()
+        (source / "link").symlink_to(self.local)
+        with self.assertRaises(RuntimeError):
+            self.run_files("upload", "另一份", source)
+        with self.assertRaises(RuntimeError):
+            self.run_files("archive", "test", self.local / "bad.zip")
+        self.assertFalse((self.local / "bad.zip").exists())
 
     def test_interrupted_upload_removes_staging_file(self):
         command = shlex.join(("sh", "-c", device_files.SCRIPT, "linkdesk-files", "upload", "file", "5"))

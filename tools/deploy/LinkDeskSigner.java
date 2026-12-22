@@ -8,6 +8,15 @@ import java.util.List;
 
 public final class LinkDeskSigner {
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && args[0].equals("--certificate")) {
+            var result = new ApkVerifier.Builder(new File(args[1])).build().verify();
+            if (!result.isVerified() || result.getSignerCertificates().size() != 1)
+                throw new IllegalArgumentException("Invalid APK signer");
+            var certificate = result.getSignerCertificates().get(0);
+            var hash = java.security.MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded());
+            System.out.println(java.util.HexFormat.of().formatHex(hash));
+            return;
+        }
         File input = new File(args[0]);
         if (args.length == 1) {
             if (!new ApkVerifier.Builder(input).build().verify().isVerified())

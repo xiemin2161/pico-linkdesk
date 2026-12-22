@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import zipfile
 
@@ -31,6 +32,59 @@ def fetch(file, url, digest):
     return path
 
 
+def win_resource(kind, number, data):
+    header = struct.pack("<IIHHHHIHHII", len(data), 32, 0xFFFF, kind,
+                         0xFFFF, number, 0, 0, 0, 0, 0)
+    return header + data + b"\0" * (-len(data) % 4)
+
+
+def build_icon():
+    iconset = work / "AppIcon.iconset"
+    iconset.mkdir(exist_ok=True)
+    subprocess.run(["xcrun", "swiftc", "-target", "arm64-apple-macosx14.0",
+                    "-parse-as-library", "-module-cache-path", work / "modules",
+                    src.parent / "Icon.swift", "-o", work / "makeicon"], check=True)
+    subprocess.run([work / "makeicon", iconset, src.parent / "companion/spatial/src/main/res/drawable"], check=True)
+    sizes = (16, 24, 32, 48, 64, 96, 128, 256)
+    source = iconset / "icon_256x256.png"
+    entries = []
+    images = []
+    offset = 6 + 16 * len(sizes)
+    for size in sizes:
+        image = iconset / f"windows-{size}.png"
+        subprocess.run(["sips", "-z", str(size), str(size), source, "--out", image],
+                       stdout=subprocess.DEVNULL, check=True)
+        data = image.read_bytes()
+        if data[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack_from(">II", data, 16) != (size, size):
+            raise SystemExit("图标尺寸校验失败。")
+        entries.append(struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0,
+                                   1, 32, len(data), offset))
+        images.append(data)
+        offset += len(data)
+    directory = struct.pack("<HHH", 0, 1, len(sizes))
+    (work / "LinkDesk.ico").write_bytes(directory + b"".join(entries + images))
+
+    # Emit the Win32 RT_ICON and RT_GROUP_ICON records for the launcher's PE resources.
+    group = directory + b"".join(entry[:12] + struct.pack("<H", number)
+                                  for number, entry in enumerate(entries, 1))
+    with (work / "launcher.res").open("wb") as output:
+        output.write(win_resource(0, 0, b""))
+        for number, data in enumerate(images, 1):
+            output.write(win_resource(3, number, data))
+        output.write(win_resource(14, 1, group))
+
+
+def close_helper_resources():
+    manifest = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency><dependentAssembly>
+    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+      version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+  </dependentAssembly></dependency>
+</assembly>"""
+    return win_resource(0, 0, b"") + win_resource(24, 1, manifest)
+
+
 jre = fetch("jre.zip", "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jre_x64_windows_hotspot_17.0.21.1_2.zip",
             "739d8f2fd286dc2736d55cc8c9260980baefd275ad48cda242335bb0f08e0795")
 python = fetch("python.zip", "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
@@ -47,22 +101,41 @@ with zipfile.ZipFile(zig) as z:
 compiler.chmod(0o755)
 env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(work/"global"),
            ZIG_LOCAL_CACHE_DIR=str(work/"local"), TMPDIR=str(work))
+build_icon()
 subprocess.run([compiler, "cc", "-target", "x86_64-windows-gnu", "-Os",
-                "-Wl,--subsystem,windows", src/"launcher.c", "-luser32", "-o", "launcher.exe"],
+                "-Wl,--subsystem,windows", src/"launcher.c", "launcher.res",
+                "-luser32", "-lshell32", "-lole32", "-luuid", "-o", "launcher.exe"],
+               cwd=work, env=env, check=True)
+close_helper = work / "close_running.exe"
+(work / "close_running.res").write_bytes(close_helper_resources())
+subprocess.run([compiler, "cc", "-target", "x86_64-windows-gnu", "-Os",
+                "-Wl,--subsystem,windows", src/"close_running.c", "close_running.res",
+                "-lshell32", "-luser32", "-o", close_helper],
                cwd=work, env=env, check=True)
 subprocess.run(["bash", src.parent/"catalog.sh", work/"catalog"], check=True)
+spatial = work / "LinkDeskSpatial.apk"
+subprocess.run(["python3.12", "-B", src.parent/"companion/spatial_build.py", spatial], check=True)
+companion = work / "LinkDeskCompanion.apk"
+subprocess.run(["python3.12", "-B", src.parent/"companion/build.py", companion], check=True)
 stage = work / "payload.zip"
 with zipfile.ZipFile(stage, "w", zipfile.ZIP_DEFLATED) as out:
     with zipfile.ZipFile(jre) as runtime:
         for item in runtime.namelist():
             if not item.endswith("/"):
                 out.writestr("runtime/jre/" + item.split("/", 1)[1], runtime.read(item))
+    out.write(spatial, "runtime/LinkDeskSpatial.apk")
+    out.write(companion, "runtime/LinkDeskCompanion.apk")
     out.write(work/"catalog/classes.dex", "runtime/catalog.dex")
     out.write(work/"launcher.exe", "VR LinkDesk.exe")
+    out.write(work/"LinkDesk.ico", "runtime/LinkDesk.ico")
+    out.write(work/"AppIcon.iconset/icon_512x512@2x.png", "runtime/LinkDesk.png")
     out.write(src/"使用说明.txt", "使用说明.txt")
     out.write(src/"updater.py", "runtime/updater.py")
-    for f in [root/"VERSION", src/"assistant.py", src/"start.py", root/"tools/deploy/wireless.py", root/"tools/deploy/desk.py", root/"tools/deploy/device_files.py", root/"tools/deploy/cleanup.py", root/"tools/deploy/packages.py", root/"tools/deploy/openxr_port.py", work/"catalog/linkdesk.jar", work/"catalog/android-notice.txt"]:
+    for f in [root/"VERSION", src/"assistant.py", src/"start.py", root/"tools/deploy/wireless.py", root/"tools/deploy/direct_session.py", root/"tools/deploy/direct_link.py", root/"tools/deploy/desk.py", root/"tools/deploy/clipboard_image.py", root/"tools/deploy/device_files.py", root/"tools/deploy/cleanup.py", root/"tools/deploy/packages.py", root/"tools/deploy/openxr_port.py", work/"catalog/linkdesk.jar", work/"catalog/android-notice.txt"]:
         out.write(f, "runtime/" + f.name)
+    out.write(src.parent/"images/glyphs.json", "runtime/images/glyphs.json")
+    for f in (src.parent/"images").glob("*.svg"):
+        out.write(f, "runtime/images/" + f.name)
     for f in (src.parent/"images").glob("*.png"):
         out.write(f, "runtime/images/" + f.name)
     for package in (python, wx, adb):
@@ -99,6 +172,7 @@ with manifest.open("w", encoding="utf-8-sig") as uninstall, preflight.open("w", 
 stage = work / name
 subprocess.run(["makensis", "-V2", "-INPUTCHARSET", "UTF8", f"-DVERSION={version}",
                 f"-DOUTPUT={stage}", f"-DPAYLOAD={payload}", f"-DMANIFEST={manifest}", f"-DPREFLIGHT={preflight}",
+                f"-DCLOSEHELPER={close_helper}",
                 src / "setup.nsi"], check=True)
 for old in [*dist.glob("PICO-LinkDesk-Windows-x64-*"), *dist.glob("VR-LinkDesk-Windows-x64-*")]:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")

@@ -1,0 +1,306 @@
+import unittest
+import json
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
+import os
+with patch.dict(os.environ, FORGE_ROOT=os.environ.get("LINKDESK_TEST_WORK", ".")):
+    import direct_session as d
+
+
+class PairingTests(unittest.TestCase):
+    def test_awake_callback_requires_confirmed_current_peer_and_bound_headset(self):
+        token = "a" * 64
+        with patch.object(d, "CONFIG") as config, patch.object(d, "Bridge") as bridge, \
+             patch.object(d, "identity", return_value=("cert", "key", "pin")), \
+             patch.object(d.w, "computer_name", return_value="电脑"):
+            config.is_file.return_value = False
+            session = d.Session()
+            peer = {"headsetToken": token, "host": "192.168.1.2", "token": "b" * 64}
+            session.start(peer)
+            awake = bridge.return_value.awake_action
+            with patch.object(d.desk, "test_awake", return_value={"supported": True, "enabled": False, "message": ""}) as run:
+                session.pending = peer
+                with self.assertRaises(d.ProtocolError) as pending:
+                    awake("status")
+                self.assertEqual(pending.exception.status, 403)
+                session.pending = None
+                session.peer = dict(peer)
+                with self.assertRaises(d.ProtocolError) as replaced:
+                    awake("on")
+                self.assertEqual(replaced.exception.status, 403)
+                session.peer = peer
+                del peer["headsetToken"]
+                with self.assertRaises(d.ProtocolError) as legacy:
+                    awake("on")
+                self.assertEqual(legacy.exception.status, 403)
+                run.assert_not_called()
+                peer["headsetToken"] = token
+                self.assertEqual(awake("off"), run.return_value)
+                run.assert_called_once_with(token, "off")
+            with patch.object(d.w, "run", return_value=("c" * 64, "PICO", 5037, "other")), \
+                 patch.object(d.desk.subprocess, "Popen") as command:
+                with self.assertRaises(d.ProtocolError) as wrong_headset:
+                    awake("on")
+                self.assertEqual(wrong_headset.exception.status, 409)
+                command.assert_not_called()
+            session.close()
+            with self.assertRaises(d.ProtocolError) as stopped:
+                awake("on")
+            self.assertEqual(stopped.exception.status, 403)
+
+    def test_delete_uses_shared_id_without_a_local_path(self):
+        with patch.object(d, "CONFIG") as config, patch.object(d, "Bridge") as bridge:
+            config.is_file.return_value = False
+            session = d.Session()
+            session.bridge = bridge.return_value
+            session.bridge.status.return_value = {"online": True, "canDelete": True}
+            self.assertTrue(session.handle("status")["canDelete"])
+            session.handle("delete", id="a" * 64)
+            session.bridge.delete.assert_called_once_with("a" * 64)
+
+    def test_wrong_usb(self):
+        with patch.object(d.w, "run", return_value=("b"*64, "other", None, "usb")), patch.object(d.w,"via") as via:
+            with self.assertRaises(RuntimeError):
+                d.verified_usb("a"*64)
+            via.assert_not_called()
+
+    def test_device_changed_or_install_failed(self):
+        for outcome, second in [("Failure","a"),("Success","b")]:
+            with patch.object(d.w, "identity", side_effect=[("a","other"),(second,"other")]), patch.object(d.w,"shell",return_value="1"), patch.object(d.w,"ensure_companion",side_effect=RuntimeError("安装失败") if outcome == "Failure" else None), patch.object(d.subprocess,"run") as run:
+                with self.assertRaises(RuntimeError):
+                    d.launch(None,"usb","a","192.168.1.1","pin","token")
+                run.assert_not_called()
+
+    def test_unpair_stops_listener(self):
+        with patch.object(d,"CONFIG") as config, patch.object(d,"identity", return_value=("cert","key","pin")), patch.object(d,"Bridge") as bridge:
+            config.read_text.return_value='{"host":"192.168.1.2","token":"test"}'
+            session=d.Session()
+            session.handle("status")
+            session.handle("unpair")
+            bridge.return_value.stop.assert_called_once()
+            config.unlink.assert_called_once()
+            self.assertFalse(session.handle("status")["paired"])
+
+    def test_pair_waits_for_authenticated_contact(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(dir=os.getenv("LINKDESK_TEST_WORK")) as directory, \
+             patch.object(d, "HOME", Path(directory)), patch.object(d, "CONFIG", Path(directory)/"peer.json"), \
+             patch.object(d, "verified_usb", return_value=(None, "usb", "192.168.1.2")), \
+             patch.object(d, "identity", return_value=("cert", "key", "pin")), \
+             patch.object(d, "Bridge", return_value=Mock()) as bridge, patch.object(d, "launch"):
+            session = d.Session()
+            session.handle("pair", token="a"*64)
+            bridge.return_value.status.return_value = {"online": False}
+            self.assertTrue(session.handle("status")["awaitingConfirmation"])
+            self.assertFalse(session.handle("status")["paired"])
+            self.assertFalse(d.CONFIG.exists())
+            bridge.return_value.status.return_value = {"online": True}
+            self.assertTrue(session.handle("status")["paired"])
+            original = d.CONFIG.read_bytes()
+            session.handle("pair", token="a"*64)
+            bridge.return_value.status.return_value = {"online": False}
+            session.deadline = 0
+            self.assertTrue(session.handle("status")["paired"])
+            self.assertEqual(original, d.CONFIG.read_bytes())
+
+
+class WirelessHeartbeatTests(unittest.TestCase):
+    HEADSET = "a" * 64
+    PIN = "b" * 64
+    SECRET = "c" * 64
+
+    def session(self):
+        with patch.object(d, "CONFIG") as config:
+            config.is_file.return_value = False
+            session = d.Session()
+        session.peer = dict(headsetToken=self.HEADSET, host="192.168.1.2", token=self.SECRET)
+        session.pin = self.PIN
+        session.bridge = Mock()
+        session.bridge.status.return_value = {"online": False}
+        return session
+
+    def test_only_matching_verified_wireless_route_is_reported(self):
+        session = self.session()
+        with patch.object(d.w, "run", return_value=("d" * 64, "PICO", 5037, "192.168.1.3:5555")) as run, \
+             patch.object(d.w, "shell") as shell, patch.object(d.w, "wireless_heartbeat") as heartbeat:
+            session.handle("status", wirelessToken="e" * 64)
+            run.assert_not_called()
+            session.handle("status", wirelessToken=self.HEADSET)
+            run.assert_called_once_with("target", wifi_target=True)
+            shell.assert_not_called()
+            heartbeat.assert_not_called()
+
+    def test_reports_and_clears_wireless_without_marking_transfer_online(self):
+        session = self.session()
+        route = (5037, "192.168.1.3:5555", self.PIN, self.SECRET)
+        with patch.object(d.w, "run", return_value=(self.HEADSET, "PICO", *route[:2])) as run, \
+             patch.object(d.w, "auto_lock", return_value=nullcontext()), patch.object(d.w, "shell", return_value="1"), \
+             patch.object(d.w, "wireless_heartbeat", return_value=True) as heartbeat:
+            state = session.handle("status", wirelessToken=self.HEADSET)
+            self.assertFalse(state["online"])
+            heartbeat.assert_called_once_with(*route, online=True)
+            session.handle("status", wirelessToken=self.HEADSET)
+            run.assert_called_once()
+            session.handle("status")
+            heartbeat.assert_called_once()
+            session.handle("status", wirelessToken="")
+            heartbeat.assert_called_with(*route, online=False)
+            count = heartbeat.call_count
+            session.close()
+            self.assertEqual(heartbeat.call_count, count)
+
+    def test_legacy_peer_uses_only_verified_wifi_and_keeps_its_missing_binding(self):
+        session = self.session()
+        del session.peer["headsetToken"]
+        route = (5037, "192.168.1.3:5555", self.PIN, self.SECRET)
+        with patch.object(d.w, "run", return_value=(self.HEADSET, "PICO", *route[:2])) as run, \
+             patch.object(d.w, "auto_lock", return_value=nullcontext()), patch.object(d.w, "shell", return_value="1") as shell, \
+             patch.object(d.w, "wireless_heartbeat", side_effect=[False, True, True]) as heartbeat:
+            session.handle("status", wirelessToken="d" * 64)
+            shell.assert_not_called()
+            heartbeat.assert_not_called()
+            session.heartbeat_retry_at = 0
+            session.handle("status", wirelessToken=self.HEADSET)
+            self.assertIsNone(session.heartbeat_route)
+            session.heartbeat_retry_at = 0
+            state = session.handle("status", wirelessToken=self.HEADSET)
+            self.assertFalse(state["online"])
+            self.assertEqual(state["headsetToken"], "")
+            self.assertNotIn("headsetToken", session.peer)
+            self.assertTrue(all(call.kwargs == {"wifi_target": True} for call in run.call_args_list))
+            heartbeat.assert_called_with(*route, online=True)
+            session.handle("status", wirelessToken="")
+            heartbeat.assert_called_with(*route, online=False)
+
+    def test_empty_legacy_headset_identity_is_equivalent_to_missing(self):
+        peer = dict(headsetToken="", token=self.SECRET)
+        self.assertEqual(d.w.wireless_heartbeat_secret(peer, self.HEADSET), self.SECRET)
+        self.assertEqual(d.w.wireless_heartbeat_secret(peer, ""), "")
+
+    def test_disconnect_requires_verified_pair_and_pauses_reconnect(self):
+        session = self.session()
+        session.heartbeat_headset = self.HEADSET
+        session.heartbeat_route = (5037, "192.168.1.3:5555", self.PIN, self.SECRET)
+        with patch.object(d.w, "auto_lock", return_value=nullcontext()), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO"), \
+             patch.object(d.w, "wireless_heartbeat", return_value=True), \
+             patch.object(d.w, "auto_state", return_value={"enrolled": True, "tlsEndpoint": "host"}), \
+             patch.object(d.w, "save_auto") as save, patch.object(d.w, "via") as via, \
+             patch.object(d.w, "peers", return_value=[]):
+            self.assertEqual(session.disconnect_wifi(session.peer, session.bridge), {"ok": True})
+            save.assert_called_once_with(self.HEADSET, enabled=False, enrolled=True, paused=True, tls_endpoint="host")
+            via.assert_called_once_with(5037, "disconnect", "192.168.1.3:5555")
+            with self.assertRaises(d.ProtocolError):
+                session.disconnect_wifi(session.peer, session.bridge)
+
+    def test_disconnect_rejects_wrong_pair_and_failed_signature(self):
+        session = self.session()
+        session.heartbeat_headset = self.HEADSET
+        session.heartbeat_route = (5037, "192.168.1.3:5555", self.PIN, self.SECRET)
+        with patch.object(d.w, "auto_lock", return_value=nullcontext()), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO"), \
+             patch.object(d.w, "wireless_heartbeat", return_value=False), patch.object(d.w, "via") as via:
+            with self.assertRaises(d.ProtocolError):
+                session.disconnect_wifi(session.peer, session.bridge)
+            session.peer["headsetToken"] = "d" * 64
+            with self.assertRaises(d.ProtocolError):
+                session.disconnect_wifi(session.peer, session.bridge)
+            via.assert_not_called()
+
+    def test_usb_status_requires_matching_pair_and_legacy_signature(self):
+        session = self.session()
+        with patch.object(d.time, "monotonic", return_value=42):
+            session.handle("status", usbToken=self.HEADSET)
+            self.assertEqual(session.bridge.usb_seen, 42)
+            session.handle("status", usbToken="d" * 64)
+            self.assertIsNone(session.bridge.usb_seen)
+            del session.peer["headsetToken"]
+            with patch.object(session, "verify_legacy_usb", return_value=False):
+                session.handle("status", usbToken=self.HEADSET)
+                self.assertIsNone(session.bridge.usb_seen)
+            with patch.object(session, "verify_legacy_usb", return_value=True):
+                session.handle("status", usbToken=self.HEADSET)
+                self.assertEqual(session.bridge.usb_seen, 42)
+                session.handle("status", usbToken="")
+                self.assertIsNone(session.bridge.usb_seen)
+
+    def test_legacy_usb_verifies_device_and_pairing_signature(self):
+        session = self.session()
+        del session.peer["headsetToken"]
+        with patch.object(d.w, "run", return_value=(self.HEADSET, "PICO", 5037, "usb")), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO") as verify, \
+             patch.object(d.w, "wireless_heartbeat", return_value=True) as heartbeat:
+            self.assertTrue(session.verify_legacy_usb(self.HEADSET))
+            verify.assert_called_once_with(self.HEADSET, 5037, "usb")
+            heartbeat.assert_called_once_with(5037, "usb", self.PIN, self.SECRET, online=False)
+            heartbeat.return_value = False
+            self.assertFalse(session.verify_legacy_usb(self.HEADSET))
+
+    def test_computer_name_is_not_network_address(self):
+        with patch.object(d.w.sys, "platform", "darwin"), patch.object(d.w.subprocess, "check_output",
+                return_value="客厅的 Mac Mini\n") as scutil:
+            self.assertEqual(d.w.computer_name(), "客厅的 Mac Mini")
+            self.assertEqual(scutil.call_args.args[0][-1], "ComputerName")
+            scutil.return_value = "192.168.1.10"
+            self.assertEqual(d.w.computer_name(), "")
+        with patch.object(d.w.sys, "platform", "win32"), patch.object(d.w, "windows", True), \
+                patch.dict(d.w.os.environ, {"COMPUTERNAME": "OFFICE-PC"}):
+            self.assertEqual(d.w.computer_name(), "OFFICE-PC")
+
+    def test_broadcast_signs_canonical_payload_without_transmitting_pairing_key(self):
+        import re
+        with patch.object(d.time, "time_ns", return_value=1_800_000_000_000_000_000), \
+             patch.object(d.w, "computer_name", return_value="客厅 电脑"), \
+             patch.object(d.w, "companion_command", return_value=Mock(returncode=0, stdout=b"Broadcast completed: result=1\n")) as command:
+            self.assertTrue(d.w.wireless_heartbeat(5037, "wireless", self.PIN, self.SECRET, True))
+        server, device, sent = command.call_args.args
+        self.assertEqual((server, device), (5037, "wireless"))
+        self.assertNotIn(self.SECRET, sent)
+        self.assertIn(f"--es pin {self.PIN} --es timestamp 1800000000000", sent)
+        proof = re.search(r"--es proof ([0-9a-f]{64}) --ez online true", sent)
+        self.assertIsNotNone(proof)
+        payload = f"VRLinkDeskWirelessHeartbeat/v1\n{self.PIN}\n1800000000000\ntrue"
+        self.assertEqual(proof[1], d.w.hmac.digest(self.SECRET.encode(), payload.encode(), "sha256").hex())
+        name_fields = re.search(r"--es computerName ([A-Za-z0-9_-]+) --es nameProof ([0-9a-f]{64})$", sent)
+        self.assertIsNotNone(name_fields)
+        self.assertEqual(name_fields[1], "5a6i5Y6FIOeUteiEkQ")
+        self.assertEqual(name_fields[2], d.w.hmac.digest(self.SECRET.encode(),
+                         f"{payload}\n{name_fields[1]}".encode(), "sha256").hex())
+
+    def test_disconnect_reports_only_the_paired_route_before_teardown(self):
+        target = "192.168.1.3:5555"
+        for mode, adb_args in (("disconnect", ("disconnect", target)), ("off", ("-s", target, "usb"))):
+            self.assert_disconnect_reports_first(mode, target, adb_args, True)
+            self.assert_disconnect_reports_first(mode, target, adb_args, OSError("disconnected"))
+            self.assert_disconnect_reports_first(mode, target, adb_args, True, legacy=True)
+
+    def assert_disconnect_reports_first(self, mode, target, adb_args, result, legacy=False):
+        with self.subTest(mode=mode, result=result), patch.object(d.w, "DIRECT_FOLDER") as folder, \
+                 patch.object(d.w, "local_servers", return_value=[]), \
+                 patch.object(d.w, "peers", side_effect=[[[target, "device"]], []]), \
+                 patch.object(d.w, "read_records", return_value={self.HEADSET: ["192.168.1.3", "PICO"]}), \
+                 patch.object(d.w, "identity", return_value=(self.HEADSET, "PICO")), \
+                 patch.object(d.w, "auto_state", return_value={}), \
+                 patch.object(d.w, "auto_lock", return_value=nullcontext()), \
+                 patch.object(d.w.time, "sleep"), \
+                 patch.object(d.w, "certificate_pin", return_value=self.PIN), \
+                 patch.object(d.w, "verify_auto_peer", return_value="PICO") as verify, \
+                 patch.object(d.w, "wireless_heartbeat", side_effect=[result]) as heartbeat, \
+                 patch.object(d.w, "via") as via:
+            peer = self.session().peer
+            if legacy:
+                del peer["headsetToken"]
+            folder.__truediv__.return_value.read_text.return_value = json.dumps(peer)
+            via.side_effect = lambda *args: heartbeat.assert_called_once_with(None, target, self.PIN, self.SECRET, False)
+            d.w.run(mode)
+            verify.assert_called_once_with(self.HEADSET, None, target)
+            via.assert_called_once_with(None, *adb_args)
+
+    def test_disconnect_never_signs_for_an_explicitly_different_headset(self):
+        with patch.object(d.w, "DIRECT_FOLDER") as folder, patch.object(d.w, "verify_auto_peer") as verify, \
+             patch.object(d.w, "wireless_heartbeat") as heartbeat:
+            folder.__truediv__.return_value.read_text.return_value = json.dumps(self.session().peer)
+            d.w.report_wireless_disconnect("d" * 64, [(None, "192.168.1.3:5555")])
+            verify.assert_not_called()
+            heartbeat.assert_not_called()

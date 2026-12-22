@@ -139,6 +139,27 @@ class CleanupTests(unittest.TestCase):
         self.invoke("unprotect", "download")
         self.assertTrue(self.invoke("scan")["items"])
 
+    def test_file_protection_persists_and_unprotect_normalizes(self):
+        path = "Download/Deep/Nested/file.apk "
+        self.invoke("protect", path)
+        self.invoke("protect", "/sdcard/download/deep/nested/FILE.apk ")
+        self.assertEqual(self.invoke("state")["protected"], [path])
+        self.assertTrue(c.protected(path, self.invoke("state")["protected"]))
+        self.assertFalse(c.protected(path.rstrip(), self.invoke("state")["protected"]))
+        self.invoke("unprotect", "/sdcard/download/deep/nested/FILE.apk ")
+        self.assertFalse(self.invoke("state")["protected"])
+
+    def test_external_absolute_path_is_rejected(self):
+        with self.assertRaises(RuntimeError):
+            self.invoke("protect", "/storage/AB-CD/Download")
+        self.assertFalse(self.invoke("state")["protected"])
+
+    def test_parent_protection_inherits_at_any_depth(self):
+        self.invoke("protect", "Download/Deep")
+        rules = self.invoke("state")["protected"]
+        self.assertTrue(c.protected("Download/Deep/a/b/file.apk", rules))
+        self.assertFalse(c.protected("Download/Deeper/file.apk", rules))
+
     def test_reinstalled_package_is_skipped(self):
         self.rows[:] = [item(OBB)]
         row = self.invoke("scan")["items"][0]

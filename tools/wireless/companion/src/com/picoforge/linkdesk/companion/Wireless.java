@@ -1,0 +1,52 @@
+package com.picoforge.linkdesk.companion;
+
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.provider.Settings;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+
+final class Wireless {
+    private static final String KEY = "adb_wifi_enabled";
+
+    static boolean supported(Context c) {
+        return "B3110".equals(android.os.Build.MODEL) && android.os.Build.VERSION.SDK_INT == 36
+                && c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static boolean enabled(Context c) {
+        return Settings.Global.getInt(c.getContentResolver(), KEY, 0) == 1;
+    }
+
+    static boolean automatic(Context c) {
+        return supported(c) && c.getSharedPreferences("wireless", 0).getBoolean("automatic", true);
+    }
+
+    static void setAutomatic(Context c, boolean value) {
+        if (!supported(c)) throw new IllegalStateException("请通过 USB 在电脑上设置自动重连。");
+        c.getSharedPreferences("wireless", 0).edit().putBoolean("automatic", value).apply();
+        if (value) resume(c);
+    }
+
+    static void setEnabled(Context c, boolean value) {
+        if (!supported(c)) throw new IllegalStateException("请通过 USB 在电脑上设置自动重连。");
+        if (value) {
+            ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
+            NetworkCapabilities net = cm.getNetworkCapabilities(cm.getActiveNetwork());
+            if (net == null || !net.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+                throw new IllegalStateException("请先连接已授权的 Wi-Fi。");
+        } else {
+            setAutomatic(c, false);
+        }
+        try {
+            if (!Settings.Global.putInt(c.getContentResolver(), KEY, value ? 1 : 0))
+                throw new IllegalStateException("系统未接受无线调试设置。");
+        } catch (SecurityException e) {
+            throw new IllegalStateException("请重新通过 USB 授权无线调试。");
+        }
+    }
+
+    static void resume(Context c) {
+        if (automatic(c) && !enabled(c)) setEnabled(c, true);
+    }
+}

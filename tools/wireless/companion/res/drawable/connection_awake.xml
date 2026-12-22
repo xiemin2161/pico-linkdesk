@@ -1,0 +1,6 @@
+<!-- Source: images/connection-awake.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeWidth="1.65" android:strokeColor="#FF363638" android:strokeLineCap="round"
+        android:strokeLineJoin="round" android:pathData="M12 2V11 M7 5A9 9 0 1 0 17 5"/>
+</vector>

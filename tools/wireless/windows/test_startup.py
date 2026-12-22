@@ -1,0 +1,1087 @@
+import ast
+from collections import namedtuple
+from concurrent.futures import Future
+import os
+from pathlib import Path, PureWindowsPath
+from re import fullmatch
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, Mock, patch
+import xml.etree.ElementTree as ET
+
+import start
+
+
+class StartupTests(unittest.TestCase):
+    def test_login_start_is_opt_in_and_changes_only_its_registry_value(self):
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if
+                     isinstance(node, ast.FunctionDef) and node.name in
+                     {"login_start_command", "login_start_enabled", "set_login_start"} or
+                     isinstance(node, ast.Assign) and any(isinstance(item, ast.Name) and
+                     item.id.startswith("LOGIN_RUN_") for item in node.targets)]
+        class InstalledPath(PureWindowsPath):
+            def resolve(self):
+                return self
+
+            def is_file(self):
+                return self.name == "VR LinkDesk.exe"
+
+        scope = {"__file__": r"C:\VR LinkDesk\runtime\assistant.py", "Path": InstalledPath}
+        exec(compile(tree, str(source), "exec"), scope)
+        registry = MagicMock(REG_SZ=1, KEY_SET_VALUE=2)
+        registry.QueryValueEx.side_effect = FileNotFoundError
+        with patch.dict(sys.modules, winreg=registry):
+            self.assertFalse(scope["login_start_enabled"]())
+            scope["set_login_start"](True)
+            command = '"C:\\VR LinkDesk\\VR LinkDesk.exe" --login-start'
+            registry.SetValueEx.assert_called_once_with(registry.CreateKeyEx().__enter__(),
+                                                       "PicoForge.VRLinkDesk", 0, registry.REG_SZ, command)
+            registry.QueryValueEx.side_effect = None
+            registry.QueryValueEx.return_value = (command, registry.REG_SZ)
+            self.assertTrue(scope["login_start_enabled"]())
+            scope["set_login_start"](False)
+            registry.DeleteValue.assert_called_once_with(registry.OpenKey().__enter__(), "PicoForge.VRLinkDesk")
+        installer = Path(__file__).with_name("setup.nsi").read_text(encoding="utf-8")
+        self.assertIn(f'DeleteRegValue HKCU "{scope["LOGIN_RUN_KEY"]}" "{scope["LOGIN_RUN_NAME"]}"',
+                      installer.split('Section "Uninstall"', 1)[1])
+
+    def test_login_start_dispatches_without_popup_on_failure(self):
+        assistant = Mock()
+        user32 = Mock()
+        with patch.dict(sys.modules, assistant=assistant), patch.object(sys, "argv", ["start.py", "--login-start"]), \
+                patch.object(start.ctypes, "windll", SimpleNamespace(user32=user32), create=True), \
+                patch.object(start, "startup_message", return_value="启动失败") as diagnostic:
+            self.assertEqual(start.main(), 0)
+            assistant.main.assert_called_once_with(login_background=True)
+            assistant.main.side_effect = RuntimeError
+            self.assertEqual(start.main(), 1)
+            diagnostic.assert_called_once()
+            user32.MessageBoxW.assert_not_called()
+
+    def test_installer_waits_for_consent_and_exit_before_writing(self):
+        installer = Path(__file__).with_name("setup.nsi").read_text()
+        required = installer.split('Section "VR LinkDesk（必选）"', 1)[1]
+        self.assertLess(required.index("Call RequireClosedApp"), required.index('SetOutPath "$INSTDIR"'))
+        close = installer.split("Function RequireClosedApp", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertIn("ExecWait", close)
+        self.assertIn("$1 == 0", close)
+        self.assertEqual(close.count("Abort"), 2)
+        helper = Path(__file__).with_name("close_running.c").read_text()
+        self.assertIn("QueryFullProcessImageNameW", helper)
+        self.assertIn("WaitForSingleObject", helper)
+        self.assertIn("退出并继续升级", helper)
+        self.assertLess(helper.index("!confirm_close(owner)"), helper.index("EnumWindows(close_main_window"))
+        self.assertIn("WM_CLOSE", helper)
+        self.assertNotIn("TerminateProcess", helper)
+        self.assertIn('SetPropW(window, L"VRLinkDesk.UpgradeExit"', helper)
+        self.assertNotIn("IsWindowVisible", helper)
+
+    def test_action_buttons_fit_label_and_icon_at_shared_height(self):
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        control_height = next(node for node in tree.body if isinstance(node, ast.Assign)
+                              and any(isinstance(target, ast.Name) and target.id == "CONTROL_HEIGHT"
+                                      for target in node.targets))
+        styles = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "action_style")
+        button = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "DeskButton")
+        size = next(node for node in button.body if isinstance(node, ast.FunctionDef) and node.name == "DoGetBestSize")
+        storage = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StorageMenu")
+        selection = next(node for node in storage.body if isinstance(node, ast.FunctionDef) and node.name == "SetSelection")
+        loader = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "load_glyphs")
+        tree.body = [loader, control_height, styles, size, selection]
+        scope = {"__file__": str(source), "json": __import__("json"), "Path": Path, "wx": SimpleNamespace(Size=namedtuple("Size", "width height"))}
+        exec(compile(tree, str(source), "exec"), scope)
+        scope["GLYPHS"] = scope["load_glyphs"]()
+        self.assertEqual(scope["action_style"]("解除配对"), (scope["GLYPHS"]["link.badge.minus"], True))
+        subject = SimpleNamespace(kind="compact", action=True, GetLabel=lambda: "重新配对",
+                                  GetTextExtent=lambda _: (64, 16), FromDIP=lambda value: value,
+                                  icon=SimpleNamespace(GetWidth=lambda: 16), arrow=None)
+        self.assertEqual(scope["DoGetBestSize"](subject), (112, 32))
+        subject.kind = "dialog"
+        subject.icon = None
+        self.assertEqual(scope["DoGetBestSize"](subject), (88, 32))
+        self.assertTrue(scope["action_style"]("永久删除")[1])
+        self.assertFalse(scope["action_style"]("下载")[1])
+        menu = Mock(choices=["内部存储", "USB 外接存储"], adaptive_width=True, kind="plain", icon=None)
+        menu.SetLabel.side_effect = lambda label: setattr(menu, "label", label)
+        menu.GetLabel.side_effect = lambda: menu.label
+        menu.GetTextExtent.side_effect = lambda label: (len(label) * 10, 16)
+        menu.FromDIP.side_effect = lambda value: value
+        menu.arrow.GetWidth.return_value = 14
+        menu.DoGetBestSize.side_effect = lambda: scope["DoGetBestSize"](menu)
+        menu.GetMinSize.return_value.width = -1
+        scope["SetSelection"](menu, 1)
+        menu.SetMinSize.assert_called_with((len("USB 外接存储") * 10 + 14 + 8 + 24, 32))
+        scope["SetSelection"](menu, 0)
+        menu.SetMinSize.assert_called_with((len("内部存储") * 10 + 14 + 8 + 24, 32))
+
+    def setup_methods(self, wx):
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        assistant = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Assistant")
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"connection_label", "wifi_action"}]
+        tree.body = functions + [node for node in assistant.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"configure_reconnect", "finish_setup_pair", "maybe_offer_first_setup",
+                                       "pair_direct", "companion_setup_copy", "update_direct_pair_label",
+                                       "current_pairing_needs_repair", "maybe_check_companion",
+                                       "update_test_awake_switch", "toggle_test_awake", "request_test_awake",
+                                       "finish_test_awake", "available_other_target",
+                                       "open_linkdesk_folder", "switch_storage", "upload_files", "move_file", "download_file",
+                                       "close", "footer_exit", "hide_to_background", "exit_application", "show_from_tray", "update_device_header",
+                                       "change_wifi_connection", "start", "defer_app_action", "set_apps_enabled", "direct_request", "direct_done", "forget_direct",
+                                       "load_files", "finished"}]
+        scope = {"wx": wx, "desk": SimpleNamespace(test_awake=Mock()), "DEVICE_PAGE": 0, "os": os,
+                 "APPS_PAGE": 1, "FILES_PAGE": 2, "SPACE_PAGE": 3, "SETTINGS_PAGE": 6, "INSTALL_TAB": 0,
+                 "LINKDESK_FOLDER": "Android/media/com.picoforge.linkdesk.companion/VR LinkDesk",
+                 "Path": Path, "PureWindowsPath": PureWindowsPath, "fullmatch": fullmatch}
+        exec(compile(tree, str(source), "exec"), scope)
+        return scope
+
+    def test_linkdesk_folder_opens_internal_storage(self):
+        methods = self.setup_methods(None)
+        window = Mock()
+        methods["open_linkdesk_folder"](window, None)
+        window.load_files.assert_called_once_with(
+            "Android/media/com.picoforge.linkdesk.companion/VR LinkDesk", notify=True, storage="internal")
+
+    def test_storage_switch_defers_selection_until_loading_target(self):
+        switch = self.setup_methods(None)["switch_storage"]
+        window = Mock(pending=True, closing=False, token="headset", storage_ids=["internal", "external"])
+        switch(window, 1)
+        window.load_files.assert_not_called()
+        window.pending = False
+        switch(window, 1)
+        window.load_files.assert_called_once_with("", storage="external")
+        window.file_storage.SetSelection.assert_not_called()
+
+    def test_file_upload_keeps_target_for_both_files_and_directories(self):
+        methods = self.setup_methods(None)
+        window = Mock()
+        context = ("headset", "当前目录", "internal")
+        files = methods["desk"].files = Mock()
+        with patch.object(Path, "is_file", autospec=True, side_effect=lambda path: path.suffix == ".txt"), \
+                patch.object(Path, "is_dir", autospec=True, side_effect=lambda path: path.name == "照片"):
+            entered = methods["upload_files"](window, context, context[1], ["/local/test.txt", "/local/照片"])
+        self.assertTrue(entered)
+        run, _ = window.submit.call_args.args
+        window.file_context.return_value = ("headset", "其他目录", "external")
+        self.assertEqual(run(), (2, ""))
+        self.assertEqual([call.args for call in files.call_args_list], [
+            ("headset", "upload", "当前目录/test.txt", "/local/test.txt", "internal"),
+            ("headset", "upload", "当前目录/照片", "/local/照片", "internal"),
+        ])
+
+    def test_file_copy_reuses_target_guard(self):
+        methods = self.setup_methods(None)
+        window = Mock()
+        context = ("headset", "", "internal")
+        run = methods["move_file"]
+        self.assertFalse(run(window, context, "资料", "资料/子目录", action="copy"))
+        window.file_change.assert_not_called()
+        run(window, context, "资料", "归档", action="copy")
+        window.file_change.assert_called_once_with(context, "copy", "资料", "已复制", "归档")
+
+    def test_folder_download_saves_through_archive(self):
+        dialog = Mock()
+        context_manager = Mock()
+        context_manager.__enter__ = Mock(return_value=dialog)
+        context_manager.__exit__ = Mock(return_value=False)
+        wx = SimpleNamespace(FileDialog=Mock(return_value=context_manager), FD_SAVE=1, ID_OK=2)
+        dialog.ShowModal.return_value = wx.ID_OK
+        dialog.GetPath.return_value = "C:\\本地\\资料.zip"
+        context = ("headset", "共享", "internal")
+        window = Mock()
+        window.file_context.return_value = context
+        window.selected_file.return_value = {"name": "资料", "dir": True}
+        window.child_file_path.return_value = "共享/资料"
+        with patch.object(os.path, "lexists", return_value=False):
+            self.setup_methods(wx)["download_file"](window, None)
+        self.assertEqual(wx.FileDialog.call_args.kwargs["defaultFile"], "资料.zip")
+        window.file_change.assert_called_once_with(context, "archive", "共享/资料",
+                                                   "已保存文件夹 ZIP", dialog.GetPath.return_value)
+
+    def test_explicit_exit_removes_tray_and_respects_recording(self):
+        methods = self.setup_methods(None)
+        tray = Mock()
+        window = Mock(tray=tray, updating=False, recording_session=True, active=None, pending=False,
+                      consume_upgrade_exit=Mock(return_value=False))
+        event = Mock()
+        event.CanVeto.return_value = True
+        window.Close.side_effect = lambda: methods["close"](window, event)
+        methods["exit_application"](window)
+        event.Veto.assert_called_once()
+        tray.RemoveIcon.assert_not_called()
+        self.assertFalse(window.exit_requested)
+        window.recording_session = False
+        methods["exit_application"](window)
+        tray.RemoveIcon.assert_called_once()
+        tray.Destroy.assert_called_once()
+        window.Destroy.assert_called_once()
+        window.Hide.assert_not_called()
+        self.assertFalse(window.exit_requested)
+
+    def test_footer_exit_defaults_to_background_and_obeys_saved_mode(self):
+        action = self.setup_methods(None)["footer_exit"]
+        window = SimpleNamespace(prefs=Mock(), exit_application=Mock(), hide_to_background=Mock())
+        window.prefs.ReadBool.side_effect = lambda key, default: default
+        action(window)
+        window.prefs.ReadBool.assert_called_once_with("quitCompletely", False)
+        window.hide_to_background.assert_called_once_with()
+        window.exit_application.assert_not_called()
+        window.prefs.ReadBool.side_effect = None
+        window.prefs.ReadBool.return_value = True
+        action(window)
+        window.exit_application.assert_called_once_with()
+        window.hide_to_background.assert_called_once_with()
+
+    def test_footer_only_hides_and_keeps_a_restore_path_without_tray(self):
+        hide = self.setup_methods(None)["hide_to_background"]
+        window = SimpleNamespace(tray=Mock(), Hide=Mock(), Iconize=Mock())
+        hide(window)
+        window.Hide.assert_called_once_with()
+        window.tray.Destroy.assert_not_called()
+        window.Iconize.assert_not_called()
+        window.tray = None
+        hide(window)
+        window.Iconize.assert_called_once_with(True)
+        window.Hide.assert_called_once_with()
+
+    def test_regular_tray_close_hides_and_upgrade_close_reaches_busy_guard(self):
+        methods = self.setup_methods(None)
+        window = SimpleNamespace(tray=Mock(), exit_requested=False, consume_upgrade_exit=Mock(return_value=False),
+                                 Hide=Mock(), updating=True, show_from_tray=Mock(), toast=Mock(), poll=Mock())
+        event = Mock()
+        event.CanVeto.return_value = True
+        methods["close"](window, event)
+        window.Hide.assert_called_once_with()
+        window.poll.Stop.assert_not_called()
+        window.toast.assert_not_called()
+        window.consume_upgrade_exit.return_value = True
+        methods["close"](window, event)
+        window.show_from_tray.assert_called_once_with()
+        self.assertEqual(window.Hide.call_count, 1)
+        self.assertEqual(event.Veto.call_count, 2)
+
+    def setup_dialog(self):
+        dialog = Mock()
+        context = Mock()
+        context.__enter__ = Mock(return_value=dialog)
+        context.__exit__ = Mock(return_value=False)
+        wx = SimpleNamespace(MessageDialog=Mock(return_value=context), YES_NO=1, NO_DEFAULT=2,
+                             ICON_INFORMATION=4, ID_YES=7, Dialog=type("Dialog", (), {}), GetTopLevelWindows=lambda: [])
+        return wx, dialog
+
+    def setup_window(self, methods):
+        window = SimpleNamespace(auto_status={"autoToken": "headset", "autoAvailable": True,
+                                               "autoOffer": True, "companionState": "ready", "usb": True},
+                                 auto_prompted=set(), direct_state={"paired": False}, closing=False, pending=False,
+                                 direct_busy=False, active=False, queue=[], updating=False, reconnect_prompt_open=False,
+                                 login_background=False,
+                                 cleanup=SimpleNamespace(busy=False), file_drag=False, file_picker_open=False,
+                                 direct_timer=Mock(), poll=Mock(), direct_request=Mock(), toast=Mock(), start=Mock(),
+                                 reconnect_requested=None, pending_quiet_status=False, setup_pair_token=None,
+                                 setup_pair_restored=False, checked_companion_token="headset", prefs=Mock(),
+                                 update_direct_pair_label=Mock())
+        window.prefs.ReadBool.return_value = False
+        window.companion_setup_copy = lambda action: methods["companion_setup_copy"](window, action)
+        window.configure_reconnect = lambda **kw: methods["configure_reconnect"](window, **kw)
+        window.current_pairing_needs_repair = lambda: methods["current_pairing_needs_repair"](window)
+        return window
+
+    def test_awake_only_queues_behind_quiet_refresh(self):
+        methods = self.setup_methods(SimpleNamespace())
+        window = SimpleNamespace(token="headset", pending=Future(), pending_quiet_status=True,
+                                 active=None, cleanup=SimpleNamespace(busy=False), toast=Mock(),
+                                 test_awake_state=dict(supported=True, enabled=False), request_test_awake=Mock())
+        window.available_other_target = lambda **kw: methods["available_other_target"](window, **kw)
+        methods["toggle_test_awake"](window, None)
+        window.request_test_awake.assert_called_once_with("on")
+        window.toast.assert_not_called()
+        self.assertIsNone(window.available_other_target())
+        for quiet, active, cleaning in [(False, None, False), (True, object(), False), (True, None, True)]:
+            window.pending_quiet_status, window.active, window.cleanup.busy = quiet, active, cleaning
+            methods["toggle_test_awake"](window, None)
+        window.request_test_awake.assert_called_once_with("on")
+
+    def test_awake_refresh_toggle_and_manual_restore_use_confirmed_state(self):
+        methods = self.setup_methods(SimpleNamespace(CallAfter=lambda callback, *args: callback(*args)))
+        read = Future()
+        mutation = Future()
+        window = SimpleNamespace(test_awake_state=None, test_awake_future=None, closing=False, token="headset",
+                                 book=SimpleNamespace(GetSelection=Mock(return_value=4)), awake_worker=Mock(),
+                                 test_awake_switch=Mock(), paint_switch=Mock(), toast=Mock(),
+                                 available_other_target=lambda **kwargs: "headset")
+        for name in ("update_test_awake_switch", "request_test_awake", "finish_test_awake"):
+            setattr(window, name, lambda *args, method=name: methods[method](window, *args))
+        window.awake_worker.submit.side_effect = [read, mutation]
+
+        window.request_test_awake()
+        window.awake_worker.submit.assert_not_called()
+        window.book.GetSelection.return_value = methods["DEVICE_PAGE"]
+        window.request_test_awake()
+        window.awake_worker.submit.assert_called_once_with(methods["desk"].test_awake, "headset", "status")
+        window.test_awake_switch.Enable.assert_called_with(False)
+        read.set_result({"supported": True, "enabled": True, "message": ""})
+        window.test_awake_switch.Enable.assert_called_with(True)
+
+        methods["toggle_test_awake"](window, None)
+        window.paint_switch.assert_called_with(window.test_awake_switch, False)
+        window.awake_worker.submit.assert_called_with(methods["desk"].test_awake, "headset", "off")
+        methods["toggle_test_awake"](window, None)
+        self.assertEqual(window.awake_worker.submit.call_count, 2)
+        mutation.set_result({"supported": True, "enabled": True, "message": "请在头显中选择自动熄屏时间。"})
+        window.paint_switch.assert_called_with(window.test_awake_switch, True)
+        window.toast.assert_called_once_with("请在头显中选择自动熄屏时间。", False, info=True)
+
+    def test_awake_remote_changes_and_late_poll_cannot_undo_user_choice(self):
+        methods = self.setup_methods(SimpleNamespace(CallAfter=lambda fn, *args: fn(*args)))
+        window = SimpleNamespace(test_awake_state=None, test_awake_future=None, closing=False, token="headset",
+                                 book=SimpleNamespace(GetSelection=Mock(return_value=methods["DEVICE_PAGE"])),
+                                 awake_worker=Mock(), test_awake_switch=Mock(), paint_switch=Mock(), toast=Mock(),
+                                 available_other_target=lambda **kwargs: "headset")
+        for name in ("update_test_awake_switch", "request_test_awake", "finish_test_awake"):
+            setattr(window, name, lambda *args, method=name: methods[method](window, *args))
+        read_on, read_off, late, write = [Future() for _ in range(4)]
+        window.awake_worker.submit.side_effect = [read_on, read_off, late, write]
+        for poll, enabled in ((read_on, True), (read_off, False)):
+            window.request_test_awake()
+            poll.set_result(dict(supported=True, enabled=enabled))
+            window.paint_switch.assert_called_with(window.test_awake_switch, enabled)
+        window.request_test_awake()
+        window.test_awake_switch.Enable.assert_called_with(True)
+        methods["toggle_test_awake"](window, None)
+        window.awake_worker.submit.assert_called_with(methods["desk"].test_awake, "headset", "on")
+        window.paint_switch.assert_called_with(window.test_awake_switch, True)
+        window.test_awake_switch.Enable.assert_called_with(False)
+        write.set_result(dict(supported=True, enabled=True))
+        late.set_result(dict(supported=True, enabled=False))
+        failed = Future()
+        window.awake_worker.submit.side_effect = [failed]
+        methods["toggle_test_awake"](window, None)
+        window.paint_switch.assert_called_with(window.test_awake_switch, False)
+        failed.set_exception(RuntimeError("设置失败"))
+        window.paint_switch.assert_called_with(window.test_awake_switch, True)
+        window.test_awake_switch.Enable.assert_called_with(True)
+        self.assertTrue(window.test_awake_state["enabled"])
+
+    def test_awake_ignores_stale_result_and_disables_when_disconnected(self):
+        methods = self.setup_methods(None)
+        pending = Future()
+        pending.set_result({"supported": True, "enabled": True, "message": "已开启"})
+        window = SimpleNamespace(test_awake_state=None, test_awake_future=Future(), token="", closing=False,
+                                 test_awake_switch=Mock(), paint_switch=Mock(), toast=Mock())
+        methods["finish_test_awake"](window, pending, "previous-headset", "on")
+        self.assertIsNone(window.test_awake_state)
+        window.toast.assert_not_called()
+        methods["update_test_awake_switch"](window)
+        window.test_awake_switch.Enable.assert_called_once_with(False)
+        window.paint_switch.assert_called_once_with(window.test_awake_switch, False)
+
+    def test_first_setup_uses_one_confirmation_and_honors_later(self):
+        wx, dialog = self.setup_dialog()
+        methods = self.setup_methods(wx)
+        window = self.setup_window(methods)
+        dialog.ShowModal.return_value = 0
+        methods["maybe_offer_first_setup"](window)
+        message = wx.MessageDialog.call_args.args[1]
+        self.assertNotIn("安装", message)
+        dialog.SetYesNoLabels.assert_called_once_with("配对并开启自动重连", "稍后")
+        window.start.assert_called_once_with("auto-later", quiet=True, auto_token="headset")
+        window.direct_request.assert_not_called()
+        methods["maybe_offer_first_setup"](window)
+        self.assertEqual(wx.MessageDialog.call_count, 1)
+
+    def test_first_setup_uses_state_specific_copy_and_pairs_after_wireless_setup(self):
+        wx, dialog = self.setup_dialog()
+        methods = self.setup_methods(wx)
+        window = self.setup_window(methods)
+        window.auto_status["companionState"] = "update"
+        self.assertIn("查看各台电脑的连接状态", window.companion_setup_copy("配对")[1])
+        window.auto_status["companionState"] = "missing"
+        self.assertEqual(window.companion_setup_copy("配对")[0], "安装并配对")
+        window.auto_status["companionState"] = "unknown"
+        self.assertEqual(window.companion_setup_copy("配对")[0], "检查并继续")
+        dialog.ShowModal.return_value = wx.ID_YES
+        methods["maybe_offer_first_setup"](window)
+        window.start.assert_called_once_with("auto-on", auto_token="headset", pair_after_setup=True)
+        window.direct_request.assert_not_called()
+
+        window.setup_pair_token = "headset"
+        window.pending = True
+        methods["finish_setup_pair"](window)
+        window.direct_request.assert_not_called()
+        window.pending = False
+        window.auto_status["autoEnabled"] = True
+        methods["finish_setup_pair"](window)
+        window.direct_request.assert_called_once_with("pair", token="headset")
+        self.assertEqual(wx.MessageDialog.call_count, 1)
+
+        window.direct_request.reset_mock()
+        window.setup_pair_token = "headset"
+        window.auto_status["autoToken"] = "different-headset"
+        methods["finish_setup_pair"](window)
+        window.direct_request.assert_not_called()
+
+    def test_windows_setup_click_queues_during_quiet_refresh(self):
+        wx, dialog = self.setup_dialog()
+        methods = self.setup_methods(wx)
+        window = self.setup_window(methods)
+        window.pending = True
+        window.pending_quiet_status = True
+        window.configure_reconnect()
+        self.assertEqual(window.reconnect_requested, "headset")
+        wx.MessageDialog.assert_not_called()
+        window.pending = False
+        window.pending_quiet_status = False
+        window.auto_status["autoToken"] = "different-headset"
+        window.configure_reconnect(expected_token=window.reconnect_requested)
+        wx.MessageDialog.assert_not_called()
+        window.auto_status["autoToken"] = "headset"
+        dialog.ShowModal.return_value = wx.ID_YES
+        window.configure_reconnect(expected_token=window.reconnect_requested)
+        wx.MessageDialog.assert_called_once()
+
+    def test_manual_usb_pairing_requires_confirmation_and_same_headset(self):
+        wx, dialog = self.setup_dialog()
+        methods = self.setup_methods(wx)
+        window = self.setup_window(methods)
+        pair = methods["pair_direct"]
+        dialog.ShowModal.return_value = 0
+        pair(window, None)
+        window.direct_request.assert_not_called()
+
+        def change_device():
+            window.auto_status["autoToken"] = "different-headset"
+            return wx.ID_YES
+
+        dialog.ShowModal.side_effect = change_device
+        pair(window, None)
+        window.direct_request.assert_not_called()
+        dialog.ShowModal.side_effect = None
+        dialog.ShowModal.return_value = wx.ID_YES
+        window.auto_status["autoToken"] = "headset"
+        pair(window, None)
+        window.direct_request.assert_called_once_with("pair", token="headset")
+
+    def test_pairing_status_uses_confirmed_pairing_independent_of_heartbeat(self):
+        methods = self.setup_methods(None)
+        window = Mock(auto_status={}, direct_busy=False, direct_state={"paired": True, "online": False},
+                      checking_companion=False, companion_check_failed=False,
+                      current_pairing_needs_repair=Mock(return_value=False))
+        update = methods["update_direct_pair_label"]
+        update(window)
+        window.direct_pair_label.SetLabel.assert_called_with("已配对")
+        window.direct_badge.SetLabel.assert_called_with("未连接")
+        window.assistant_status.SetLabel.assert_called_with("未连接")
+        window.direct_pair_hint.Show.assert_called_with(True)
+        window.auto_status = {"usb": True}
+        window.direct_state["online"] = True
+        update(window)
+        window.direct_pair_label.SetLabel.assert_called_with("已配对")
+        window.direct_badge.SetLabel.assert_called_with("已连接")
+        window.assistant_status.SetLabel.assert_called_with("已连接")
+        window.direct_pair_hint.Show.assert_called_with(False)
+        window.direct_state = {}
+        update(window)
+        window.direct_badge.SetLabel.assert_called_with("未连接")
+        window.direct_state = {"paired": False, "online": True, "awaitingConfirmation": True}
+        update(window)
+        window.direct_pair_label.SetLabel.assert_called_with("等待头显确认")
+        window.direct_badge.SetLabel.assert_called_with("等待确认")
+        window.direct_state["awaitingConfirmation"] = False
+        update(window)
+        window.direct_pair_label.SetLabel.assert_called_with("未配对")
+
+    def test_pairing_tracks_the_connected_headset(self):
+        update = self.setup_methods(None)["update_direct_pair_label"]
+        window = Mock(auto_status={"usb": True, "token": "B"}, direct_busy=False,
+                      direct_state={"paired": True, "headsetToken": "A"},
+                      checking_companion=False, companion_check_failed=False,
+                      current_pairing_needs_repair=Mock(return_value=False))
+        update(window)
+        window.direct_pair_label.SetLabel.assert_called_with("未配对")
+        window.direct_badge.SetLabel.assert_called_with("未配对")
+        window.direct_forget.Show.assert_called_with(False)
+        for state in ({"token": "A"}, {}):
+            window.auto_status = state
+            update(window)
+            window.direct_pair_label.SetLabel.assert_called_with("已配对")
+
+    def test_file_management_remains_visible_without_adb(self):
+        methods = self.setup_methods(None)
+        window = Mock(token="", auto_status={})
+        window.book.GetSelection.return_value = methods["FILES_PAGE"]
+        methods["update_device_header"](window)
+        window.book.Show.assert_called_once_with(True)
+        window.offline.Show.assert_called_once_with(False)
+
+    def test_connection_badge_prioritizes_usb_and_changes_after_unplugging(self):
+        label = self.setup_methods(None)["connection_label"]
+        status = {"mode": "wifi", "token": "headset", "usb": True, "online": True}
+        self.assertEqual(label(status), "USB 已连接")
+        status.update(usb=False, mode="usb")
+        self.assertEqual(label(status), "Wi-Fi 已连接")
+        status["online"] = False
+        self.assertEqual(label(status), "未连接")
+        self.assertEqual(label({"token": "", "online": True}), "未连接")
+
+    def test_device_wifi_button_uses_adb_and_disconnects_only_this_computer(self):
+        change_wifi = self.setup_methods(None)["change_wifi_connection"]
+        window = Mock(auto_status={"online": True, "usb": True}, pending=None)
+        change_wifi(window, None)
+        window.start.assert_called_once_with("disconnect")
+        window.start.reset_mock()
+        window.auto_status = {"usb": True, "companionState": "missing"}
+        change_wifi(window, None)
+        window.start.assert_called_once_with("on")
+        window.start.reset_mock()
+        window.auto_status = {"enrolled": True, "endpoint": "192.168.1.8:5555"}
+        change_wifi(window, None)
+        window.start.assert_called_once_with("connect")
+        window.start.reset_mock()
+        window.auto_status = {"paired": True}
+        change_wifi(window, None)
+        window.start.assert_not_called()
+
+    def test_wifi_click_during_quiet_refresh_rechecks_target(self):
+        change = self.setup_methods(None)["change_wifi_connection"]
+        for next_token in ("headset", "other"):
+            window = Mock(auto_status={"online": True, "token": "headset", "endpoint": "192.168.1.8:5555"},
+                          pending=Future(), pending_quiet_status=True)
+            change(window, None)
+            window.start.assert_not_called()
+            window.pending = None
+            window.auto_status["token"] = next_token
+            window.quiet_status_action()
+            if next_token == "headset":
+                window.start.assert_called_once_with("disconnect")
+            else:
+                window.start.assert_not_called()
+
+    def test_background_status_keeps_wifi_action_enabled(self):
+        methods = self.setup_methods(None)
+        methods["monotonic"] = lambda: 0
+        window = Mock(pending=None, closing=False, file_drag=False, file_picker_open=False,
+                      cleanup=SimpleNamespace(busy=False), reconnect_prompt_open=False, storage_checked_at=0)
+        methods["start"](window, quiet=True)
+        window.primary.Disable.assert_not_called()
+        window.set_apps_enabled.assert_not_called()
+        self.assertTrue(window.pending_quiet_status)
+        window.pending = None
+        methods["start"](window, "disconnect")
+        window.primary.Disable.assert_called_once()
+        window.set_apps_enabled.assert_called_once_with(False)
+        self.assertFalse(window.pending_quiet_status)
+
+    def test_app_button_repaint_only_when_parent_changes(self):
+        methods = self.setup_methods(None)
+        methods["DeskButton"] = Mock
+        methods["DeskLabel"] = SimpleNamespace
+        window = Mock()
+        for listing in (window.uninstall_list, window.deep_list):
+            listing.view.GetChildren.return_value = [Mock(), SimpleNamespace(Refresh=Mock()), object()]
+            listing.view.Enable.side_effect = [False, True, False]
+        for count in (0, 1, 1):
+            methods["set_apps_enabled"](window, True)
+            for listing in (window.uninstall_list, window.deep_list):
+                for button in listing.view.GetChildren()[:2]:
+                    self.assertEqual(button.Refresh.call_count, count)
+
+    def test_app_click_during_poll_rechecks_headset_and_page(self):
+        defer = self.setup_methods(None)["defer_app_action"]
+        for changed in ("none", "device", "page", "closing"):
+            window = Mock(pending=Future(), pending_quiet_status=True, token="a", closing=False)
+            action = Mock()
+            self.assertTrue(defer(window, "a", action))
+            action.assert_not_called()
+            window.pending = None
+            if changed == "device":
+                window.token = "b"
+            if changed == "page":
+                window.active_app_list.return_value = None
+            window.closing = changed == "closing"
+            window.quiet_status_action()
+            self.assertEqual(action.call_count, int(changed == "none"))
+
+    def test_direct_status_does_not_block_unpair_and_unpair_rechecks_queued_target(self):
+        wx, dialog = self.setup_dialog()
+        methods = self.setup_methods(wx)
+        wx.CallAfter = lambda callback, *args: callback(*args)
+        for headset in ("headset", "other"):
+            peer = {"headsetToken": headset, "host": "192.168.1.8"}
+            window = Mock(closing=False, direct_busy=False, direct_status_pending=False,
+                          auto_status={}, direct_state={"paired": True, "headsetToken": "headset", "host": "192.168.1.8"},
+                          direct_session=SimpleNamespace(pending=None, peer=peer, request=Mock()))
+            window.direct_request.side_effect = lambda op, **kwargs: methods["direct_request"](window, op, **kwargs)
+            window.direct_done.side_effect = lambda op, result: methods["direct_done"](window, op, result)
+            status, mutation = Future(), Future()
+            window.direct_pool.submit.side_effect = [status, mutation]
+            window.direct_request("status")
+            window.direct_request("status")
+            self.assertEqual(window.direct_pool.submit.call_count, 1)
+            self.assertFalse(window.direct_busy)
+            window.direct_forget.Disable.assert_not_called()
+            dialog.ShowModal.return_value = wx.ID_YES
+            methods["forget_direct"](window, None)
+            methods["forget_direct"](window, None)
+            self.assertTrue(window.direct_busy)
+            self.assertEqual(window.direct_pool.submit.call_count, 2)
+            window.direct_forget.Disable.assert_called_once()
+            status.set_result({"ok": True, "data": {"paired": True}})
+            self.assertFalse(window.direct_status_pending)
+            self.assertTrue(window.direct_busy)
+            run = window.direct_pool.submit.call_args.args[0]
+            if headset == "headset":
+                run()
+                window.direct_session.request.assert_called_once_with({"op": "unpair"})
+            else:
+                self.assertFalse(run()["ok"])
+                window.direct_session.request.assert_not_called()
+
+    def test_successful_directory_list_resumes_polling_without_forcing_status_read(self):
+        methods = self.setup_methods(None)
+        window = Mock(token="headset", pending=None, closing=False, file_picker_open=False)
+        methods["load_files"](window, "Download")
+        action, done = window.submit.call_args.args
+        self.assertEqual(window.submit.call_args.kwargs, {"refresh_status": False})
+        future = Future()
+        future.set_result({"items": []})
+        methods["finished"](window, future, done, refresh_status=False)
+        window.start.assert_not_called()
+        window.advance.assert_called_once()
+
+    def test_each_authorized_usb_connection_checks_companion_without_wifi(self):
+        methods = self.setup_methods(None)
+        window = self.setup_window(methods)
+        window.checked_companion_token = None
+        window.auto_status.update(autoAvailable=False, autoOffer=False, autoEnabled=True, companionState="ready")
+        check = methods["maybe_check_companion"]
+        self.assertTrue(check(window))
+        self.assertFalse(check(window))
+        self.assertTrue(window.checking_companion)
+        self.assertFalse(window.companion_check_failed)
+        window.update_direct_pair_label.assert_called_once()
+        window.start.assert_called_once_with("repair-companion", quiet=True, auto_token="headset")
+        window.auto_status["autoToken"] = "different-headset"
+        self.assertTrue(check(window))
+        window.start.assert_called_with("repair-companion", quiet=True, auto_token="different-headset")
+
+    def test_repaired_headset_requests_explicit_confirmation_despite_old_pairing(self):
+        wx, dialog = self.setup_dialog()
+        methods = self.setup_methods(wx)
+        window = self.setup_window(methods)
+        window.auto_status.update(autoOffer=False, autoEnabled=True)
+        window.direct_state["paired"] = True
+        window.prefs.ReadBool.return_value = True
+        dialog.ShowModal.return_value = 0
+        methods["maybe_offer_first_setup"](window)
+        dialog.SetYesNoLabels.assert_called_once_with("重新配对并开启自动重连", "稍后")
+        window.start.assert_called_once_with("auto-later", quiet=True, auto_token="headset")
+        window.direct_request.assert_not_called()
+
+    def test_svg_icons_use_windows_byte_buffer(self):
+        # Exercise the shipped functions without requiring wxPython on the build Mac.
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree.body = [fn for fn in tree.body if isinstance(fn, ast.FunctionDef)
+                     and fn.name in {"connection_icons", "icon_bitmap", "artwork_bitmap"}]
+
+        def from_svg(data, size):
+            self.assertIsInstance(data, bytes)
+            self.assertTrue(ET.fromstring(data).tag.endswith("svg"))
+            return SimpleNamespace(GetBitmap=lambda requested: requested)
+
+        scope = {"__file__": str(source), "Path": Path, "wx": SimpleNamespace(Size=lambda x, y: (x, y),
+                                       BitmapBundle=SimpleNamespace(FromSVG=from_svg))}
+        exec(compile(tree, str(source), "exec"), scope)
+        self.assertEqual(scope["artwork_bitmap"]("ellipsis.circle.svg", 18), (18, 18))
+        self.assertEqual(scope["connection_icons"](18),
+                         dict.fromkeys(("usb", "wifi", "pair", "assistant", "awake"), (18, 18)))
+        self.assertEqual(scope["icon_bitmap"](30, "M0 0L12 12", "#FFFFFF", 90), (30, 30))
+
+    def test_diagnostic_excludes_error_content(self):
+        with TemporaryDirectory() as root, patch.dict(os.environ, LOCALAPPDATA=root):
+            path = Path(root) / "PicoForge" / "startup.log"
+            with patch.object(start, "__file__", str(Path(__file__).resolve().parents[3] / "start.py")):
+                try:
+                    raise TypeError("private-example")
+                except TypeError as error:
+                    message = start.startup_message(error)
+            data = path.read_text(encoding="utf-8")
+            self.assertIn(str(path), message)
+            self.assertIn("TypeError", data)
+            self.assertIn("test_startup.py:", data)
+            self.assertNotIn("private-example", data + message)
+
+    def test_unavailable_log_directory(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertIn("ImportError", start.startup_message(ImportError("private-example")))
+
+
+class ProtectionTreeTests(unittest.TestCase):
+    def setUp(self):
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name in ("CleanupPage", "ProtectionRows")]
+        normalize = __import__("unicodedata").normalize
+        cleanup = SimpleNamespace(normalized=lambda path: normalize("NFC", path).casefold().strip("/"))
+        self.files = Mock()
+        self.scope = {"wx": SimpleNamespace(VListBox=object, NOT_FOUND=-1),
+                      "desk": SimpleNamespace(cleanup=cleanup, files=self.files)}
+        exec(compile(tree, str(source), "exec"), self.scope)
+        self.page = object.__new__(self.scope["CleanupPage"])
+        self.page.token = "headset"
+        self.page.frame = SimpleNamespace(token="headset", closing=False, queue=[], pending=None,
+                                          pending_quiet_status=False, file_drag=False, file_picker_open=False,
+                                          advance=Mock(), toast=Mock(), submit=Mock())
+        self.page.busy = False
+        self.page.data = {"protected": []}
+        self.page.protection_request = None
+        self.page.update_controls = Mock()
+
+    def test_inherits_protection_only_within_its_path_and_preserves_explicit_child_rule(self):
+        rows = object.__new__(self.scope["ProtectionRows"])
+        rows.Refresh = Mock()
+        rows.cleanup = SimpleNamespace(frame=self.page.frame, request_protection=Mock())
+        rows.set_rules(["CAFÉ", "Café/照片.jpg"])
+        self.assertEqual(rows.protection("Cafe\u0301/照片.jpg"), ("inherited", "CAFÉ"))
+        self.assertEqual(rows.protection("caféteria/照片.jpg"), ("unlocked", "caféteria/照片.jpg"))
+        rows.activate("Café/照片.jpg", True)
+        rows.cleanup.request_protection.assert_not_called()
+        rows.set_rules(["Café/照片.jpg"])
+        rows.activate("Cafe\u0301/照片.jpg", True)
+        rows.cleanup.request_protection.assert_called_once_with("unprotect", "Café/照片.jpg")
+
+    def test_quiet_refresh_queues_protection_but_real_work_has_busy_feedback(self):
+        app = self.page.frame
+        app.pending = object()
+        app.pending_quiet_status = True
+        self.page.request_protection("protect", "DCIM")
+        self.assertEqual(self.page.protection_request, ("protect", "DCIM"))
+        app.toast.assert_not_called()
+        app.pending = None
+        self.page.run = Mock(return_value=True)
+        self.assertTrue(self.page.advance_protection())
+        self.page.run.assert_called_once_with("protect", "DCIM")
+        self.assertIsNone(self.page.protection_request)
+        app.pending = object()
+        app.pending_quiet_status = False
+        self.page.request_protection("protect", "Movies")
+        self.assertIsNone(self.page.protection_request)
+        app.toast.assert_called_once_with("头显正在处理任务，请稍后重试。", info=True)
+
+    def test_reads_only_requested_internal_directory_and_drops_disconnected_result(self):
+        self.page.protected = SimpleNamespace(children={}, expanded=set(), update_rows=Mock())
+        self.page.protection_request = ("list", "DCIM")
+        self.assertTrue(self.page.advance_protection())
+        read, done = self.page.frame.submit.call_args.args
+        read()
+        self.files.assert_called_once_with("headset", "list", "DCIM", storage="internal")
+        self.page.frame.token = "other"
+        done({"items": [{"name": "照片.jpg", "dir": False}]}, "")
+        self.assertEqual(self.page.protected.children, {})
+        self.page.protected.update_rows.assert_not_called()
+
+    def test_root_listing_failure_allows_retry_and_distinguishes_empty_storage(self):
+        rows = self.page.protected = SimpleNamespace(children={}, expanded=set(), update_rows=Mock(),
+                                                     reset=Mock(), set_rules=Mock())
+        self.page.update_protection_view = Mock()
+        self.page.protection_request = ("list", "")
+        self.assertTrue(self.page.advance_protection())
+        self.page.frame.submit.call_args.args[1](None, "无法读取目录")
+        self.assertTrue(self.page.protection_root_failed)
+        self.assertNotIn("", rows.children)
+        self.page.reload_protection()
+        rows.reset.assert_called_once()
+        self.assertEqual(self.page.protection_request, ("list", ""))
+        self.assertTrue(self.page.advance_protection())
+        self.page.frame.submit.call_args.args[1]({"items": []}, "")
+        self.assertFalse(self.page.protection_root_failed)
+        self.assertEqual(rows.children[""], [])
+
+
+class DesktopLayoutTests(unittest.TestCase):
+    def methods(self, name, selected):
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)
+        tree.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in selected]
+        scope = {"wx": SimpleNamespace(NOT_FOUND=-1, DefaultPosition=(-1,-1)), "CONTENT_RIGHT":20}
+        exec(compile(tree, str(source), "exec"), scope)
+        return scope
+
+    def test_grid_hit_testing_uses_the_same_columns_and_scroll_offset_as_paint(self):
+        methods = self.methods("FileGrid", {"layout_tiles", "target"})
+        grid = SimpleNamespace(ClientSize=SimpleNamespace(width=800), FromDIP=lambda n:n,
+                               frame=SimpleNamespace(file_items=list(range(9))), SetVirtualSize=Mock(),
+                               CalcUnscrolledPosition=lambda x,y:(x, y+164))
+        methods["layout_tiles"](grid)
+        self.assertEqual(grid.columns, 4)
+        self.assertEqual((grid.preview_top, grid.preview_height, grid.title_top, grid.tile_height), (8, 100, 112, 148))
+        hit = lambda x,y: methods["target"](grid, (x,y))
+        self.assertEqual(hit(5, 5), (4, ""))
+        self.assertEqual(hit(grid.tile_width-38, 116), (4, "操作"))
+        self.assertEqual(hit(grid.tile_width-11, 143), (4, "操作"))
+        self.assertEqual(hit(grid.tile_width-39, 120), (4, ""))
+        self.assertEqual(hit(grid.tile_width-10, 120), (4, ""))
+        self.assertEqual(hit(grid.tile_width-11, 115), (4, ""))
+        self.assertEqual(hit(grid.tile_width-11, 144), (4, ""))
+        self.assertEqual(hit(grid.tile_width+1, 40), (-1, ""))
+        self.assertEqual(hit(grid.stride+2, 40), (5, ""))
+        self.assertEqual(hit(grid.stride+2, 151), (5, ""))
+        self.assertEqual(hit(grid.stride+2, 152), (-1, ""))
+        grid.ClientSize.width = 488
+        methods["layout_tiles"](grid)
+        self.assertEqual(grid.columns, 3)
+        self.assertEqual(hit(5, 5), (3, ""))
+
+    def test_hand_cursor_respects_disabled_state_and_hit_target(self):
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if getattr(node, "name", "") == "bind_hand_cursor"]
+        scope = {"wx": SimpleNamespace(Cursor=lambda value:value, CURSOR_HAND="hand", CURSOR_NO_ENTRY="no-entry",
+                                        EVT_SET_CURSOR="cursor", Point=lambda x,y:(x,y))}
+        exec(compile(tree, str(source), "exec"), scope)
+        geometry = SimpleNamespace(Contains=lambda point: 0 <= point[0] < 8 and 0 <= point[1] < 8)
+        parent = SimpleNamespace(Bind=Mock(), IsTopLevel=lambda:True, ClientToScreen=lambda point:point,
+                                 ScreenToClient=lambda point:point, GetClientRect=lambda:geometry)
+        window = SimpleNamespace(Bind=Mock(), GetParent=lambda:parent, IsTopLevel=lambda:False, IsShown=lambda:True,
+                                 GetScreenRect=lambda:geometry, GetClientRect=lambda:geometry,
+                                 ClientToScreen=lambda point:point, ScreenToClient=lambda point:point, IsEnabled=Mock())
+        parent.GetChildren = lambda:[window]
+        active = lambda point: point == (2, 3)
+        scope["bind_hand_cursor"](window, active)
+        cursor_event, handler = window.Bind.call_args.args
+        self.assertEqual(cursor_event, "cursor")
+        parent_handler = parent.Bind.call_args.args[1]
+        for callback in (handler, parent_handler):
+            for enabled, point, expected in ((True, (2, 3), "hand"), (False, (2, 3), "no-entry"),
+                                             (True, (4, 5), None), (False, (10, 3), None)):
+                window.IsEnabled.return_value = enabled
+                event = Mock(GetX=lambda:point[0], GetY=lambda:point[1])
+                callback(event)
+                if expected:
+                    event.SetCursor.assert_called_once_with(expected)
+                    event.Skip.assert_not_called()
+                else:
+                    event.SetCursor.assert_not_called()
+                    event.Skip.assert_called_once()
+
+    def test_cached_protection_root_is_reused_until_invalidated(self):
+        methods = self.methods("Assistant", {"advance_cleanup"})
+        methods.update(SPACE_PAGE=3, CLEANUP_TAB=0)
+        root = {"": []}
+        cleanup = Mock(ready=lambda:True, needs_state=False, protection_request=None, protection_root_failed=False,
+                       protected=SimpleNamespace(children=root))
+        cleanup.sections.GetSelection.return_value = 2
+        window = Mock(token="A", cleanup_auto_token="A", cleanup=cleanup, queue=[], file_drag=False, file_picker_open=False)
+        window.book.GetSelection.return_value = 3
+        window.space_tabs.GetSelection.return_value = 0
+        methods["advance_cleanup"](window)
+        self.assertIsNone(cleanup.protection_request)
+        root.clear()
+        cleanup.protection_root_failed = True
+        methods["advance_cleanup"](window)
+        self.assertIsNone(cleanup.protection_request)
+        cleanup.protection_root_failed = False
+        methods["advance_cleanup"](window)
+        self.assertEqual(cleanup.protection_request, ("list", ""))
+
+    def test_read_only_apps_do_not_wait_for_another_status_query(self):
+        methods = self.methods("Assistant", {"load_apps"})
+        window = Mock(pending=None, token="a", cleanup=SimpleNamespace(busy=False))
+        methods["load_apps"](window)
+        self.assertFalse(window.submit.call_args.kwargs["refresh_status"])
+        window.submit.call_args.args[1]([], "")
+        self.assertEqual(window.apps_token, "a")
+        window.render_apps.assert_called_once()
+
+    def test_protection_keeps_viewport_until_directory_result(self):
+        update = self.methods("CleanupPage", {"update_protection_view"})["update_protection_view"]
+        page = Mock(protection_root_failed=False)
+        for children, visible in (({}, True), ({"": []}, False), ({"": ["a"]}, True)):
+            page.protected.children = children
+            update(page)
+            page.protected.Show.assert_called_with(visible)
+            page.protection_placeholder.Show.assert_called_with(not visible)
+
+    def test_loading_starts_immediately_and_retries_layout(self):
+        methods = self.methods("Assistant", {"begin_content_loading"})
+        methods["wx"].CallAfter = Mock()
+        window = Mock(closing=False)
+        page = window.file_list.GetParent.return_value
+        window.loading_page.return_value = page
+        methods["begin_content_loading"](window, window.pending, "current")
+        window.file_empty.Hide.assert_called_once()
+        window.show_content_indicator.assert_called_once()
+        methods["wx"].CallAfter.assert_called_once_with(window.show_content_indicator)
+
+    def test_waiting_during_status_poll_shows_spinner_only_for_uncached_apps(self):
+        methods = self.methods("Assistant", {"show_waiting_list"})
+        methods.update(FILES_PAGE=2, SPACE_PAGE=3)
+        window = Mock(token="a", apps_token="a", content_loading_page=None, pending=Future())
+        window.book.GetSelection.return_value = 1
+        methods["show_waiting_list"](window)
+        window.begin_content_loading.assert_not_called()
+        window.apps_token = ""
+        methods["show_waiting_list"](window)
+        window.begin_content_loading.assert_called_once_with(window.pending, "current")
+
+    def test_reentering_application_list_loads_only_after_invalidation(self):
+        methods = self.methods("Assistant", {"refresh_section"})
+        methods.update(SPACE_PAGE=3, CLEANUP_TAB=0)
+        window = Mock(token="A", apps_token="A", pending=None, cleanup=SimpleNamespace(busy=False))
+        window.book.GetSelection.return_value = 1
+        methods["refresh_section"](window)
+        window.render_apps.assert_called_once_with(window.active_app_list.return_value)
+        window.load_apps.assert_not_called()
+        window.apps_token = ""
+        methods["refresh_section"](window)
+        window.load_apps.assert_called_once_with()
+
+    def test_grid_paints_full_rounded_card_and_reserves_title_space_for_menu(self):
+        methods = self.methods("FileGrid", {"layout_tiles", "paint"})
+        dc = Mock(GetCharHeight=lambda:14)
+        rounded = Mock(return_value="background")
+        ellipsize = Mock(return_value="example")
+        methods["wx"].AutoBufferedPaintDC = lambda _:dc
+        methods["wx"].Brush = lambda color:color
+        methods["wx"].Control = SimpleNamespace(Ellipsize=ellipsize)
+        methods["wx"].ELLIPSIZE_MIDDLE = 1
+        methods.update(rounded_bitmap=rounded, draw_text=Mock(), Path=Path, IMAGE_TYPES=(), VIDEO_TYPES=())
+        icon = SimpleNamespace(Width=18, Height=18)
+        grid = Mock(ClientSize=SimpleNamespace(width=340, height=200), FromDIP=lambda n:n,
+                    frame=SimpleNamespace(file_items=[{"name":"example", "dir":False}], file_actions_ready=Mock()),
+                    CalcUnscrolledPosition=lambda x,y:(x,y), icons={"doc":icon}, thumbs={}, more=icon, selection=-1)
+        methods["layout_tiles"](grid)
+        for fill in ("#F5F5F7", "#EFF5FF", "#E1EAFF"):
+            grid.item_fill.return_value = fill
+            methods["paint"](grid, None)
+            rounded.assert_called_with(grid.tile_width, 148, "#FFFFFF", ((0, 0, grid.tile_width, 148, 12, fill),))
+            ellipsize.assert_called_with("example", dc, 1, grid.tile_width - 2 * 10 - 28 - 8)
+            dc.DrawBitmap.assert_called_with(icon, grid.tile_width - 33, 121, True)
+        methods["wx"].TRANSPARENT_PEN = "transparent"
+        methods["action_surface"] = Mock(return_value="#E0EBFF")
+        grid.hovered_item, grid.hovered_action, grid.pressed = 0, "操作", (-1, "")
+        grid.frame.file_actions_ready.return_value = False
+        methods["paint"](grid, None)
+        dc.DrawRoundedRectangle.assert_not_called()
+        grid.frame.file_actions_ready.return_value = True
+        methods["paint"](grid, None)
+        dc.DrawRoundedRectangle.assert_called_once_with(grid.tile_width - 38, 116, 28, 28, 8)
+        dc.SetBrush.assert_called_with("#E0EBFF")
+
+    def test_native_action_list_repaints_hover_and_restores_prior_row(self):
+        methods = self.methods("DeskActionList", {"on_hover", "clear_hover"})
+        methods["wx"].Colour = lambda value:value
+        view = Mock(hovered=-1, available=None)
+        view.IsEnabled.return_value = True
+        view.GetCount.return_value = 2
+        view.GetBackgroundColour.return_value = "#FFFFFF"
+        view.clear_hover = methods["clear_hover"].__get__(view)
+        view.HitTest.side_effect = (0, 1, -1)
+        event = Mock()
+        for _ in range(3):
+            methods["on_hover"](view, event)
+        self.assertEqual([call.args for call in view.SetItemBackgroundColour.call_args_list],
+                         [(0, "#EFF5FF"), (0, "#FFFFFF"), (1, "#EFF5FF"), (1, "#FFFFFF")])
+        self.assertEqual(view.Refresh.call_count, 4)
+        self.assertEqual(view.hovered, -1)
+
+    def test_report_row_actions_require_current_item_and_confirmation(self):
+        act = self.methods("CleanupPage", {"row_action"})["row_action"]
+        item = dict(id="entry", canClean=True, safe=False, kind="文件", reason="待复核", path="Download/a")
+        page = SimpleNamespace(data={"items":[item], "trash":[item]}, confirm=Mock(), run=Mock())
+        act(page, "purge", dict(item))
+        page.confirm.assert_not_called()
+        for action in ("purge", "clean"):
+            act(page, action, item)
+            self.assertEqual(page.confirm.call_args.args[:2], (action, "entry"))
+        page.run.assert_not_called()
+        act(page, "restore", item)
+        page.run.assert_called_once_with("restore", "entry")
+
+    def test_thumbnail_menu_dispatch_and_refresh_guards(self):
+        methods = self.methods("FileInteraction", {"popup_actions", "run"})
+        methods.update(FILES_PAGE=2, MEDIA_TYPES={".png", ".mp4"}, Path=Path,
+                       GLYPHS=MagicMock(), icon_bitmap=Mock())
+        wx = methods["wx"]
+        wx.ID_ANY = -1
+        wx.CallAfter = lambda callback: callback()
+        frame = Mock(closing=False, pending=None, file_ready=True, file_token="A", token="A")
+        frame.file_items = [dict(name="目录", dir=True), dict(name="图片.PNG", dir=False),
+                            dict(name="说明.txt", dir=False)]
+        frame.book.GetSelection.return_value = 2
+        frame.file_context.return_value = ("A", "Download", "internal")
+        view = frame.file_list = Mock(frame=frame)
+        view.run.side_effect = lambda i, label: methods["run"](view, i, label)
+        common = ["复制", "移动", "详情", "删除"]
+        cases = [["打开", "下载为 ZIP"] + common, ["预览", "下载"] + common, ["下载"] + common]
+        handlers = {"打开":frame.load_files, "预览":frame.preview_file, "下载":frame.download_file,
+                    "下载为 ZIP":frame.download_file, "复制":frame.pick_copy_folder,
+                    "移动":frame.pick_move_folder, "详情":frame.show_file_details, "删除":frame.delete_file}
+        def popup(index, choice):
+            # wx.Menu is not a context manager.
+            menu = Mock()
+            wx.Menu = Mock(return_value=menu)
+            menu.Append.side_effect = lambda _, text: Mock(GetId=lambda:cases[index].index(text)+1)
+            view.GetPopupMenuSelectionFromUser.return_value = cases[index].index(choice)+1 if choice else -1
+            methods["popup_actions"](view, index)
+            self.assertEqual([call.args[1] for call in menu.Append.call_args_list], cases[index])
+            menu.Destroy.assert_called_once()
+        for index, labels in enumerate(cases):
+            for label in labels:
+                handler = handlers[label]
+                handler.reset_mock()
+                popup(index, label)
+                handler.assert_called_once()
+                view.SetSelection.assert_called_with(index)
+        view.run.reset_mock()
+        popup(0, None)
+        view.run.assert_not_called()
+        for changed in (False, True):
+            frame.pending_quiet_status = True
+            frame.pending = pending = Future()
+            view.run.reset_mock()
+            popup(1, "详情")
+            view.run.assert_not_called()
+            if changed:
+                frame.file_items[1] = dict(frame.file_items[1])
+            frame.pending = None
+            pending.set_result(None)
+            if changed:
+                view.run.assert_not_called()
+            else:
+                view.run.assert_called_once_with(1, "详情")
+
+    def test_double_click_during_quiet_refresh_opens_only_the_current_directory(self):
+        methods = self.methods("FileInteraction", {"activate", "run"})
+        methods["FILES_PAGE"] = 2
+        for current in (True, False):
+            frame = Mock(pending=Future(), pending_quiet_status=True, closing=False,
+                         file_ready=True, token="headset", file_token="headset")
+            frame.book.GetSelection.return_value = 2
+            frame.file_context.return_value = ("headset", "", "internal")
+            frame.file_items = [{"name": "目录", "dir": True}]
+            frame.child_file_path.side_effect = lambda name: name
+            frame.file_actions_ready.side_effect = lambda: not frame.pending
+            view = frame.file_list = Mock(frame=frame)
+            view.target.return_value = (0, "")
+            view.run.side_effect = lambda i, label: methods["run"](view, i, label)
+            methods["activate"](view, Mock())
+            methods["activate"](view, Mock())
+            frame.load_files.assert_not_called()
+            frame.pending = None
+            if not current:
+                frame.file_items = [{"name": "其他目录", "dir": True}]
+            frame.quiet_status_action()
+            if current:
+                frame.load_files.assert_called_once_with("目录")
+            else:
+                frame.load_files.assert_not_called()

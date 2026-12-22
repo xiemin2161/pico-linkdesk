@@ -11,6 +11,6 @@ jar="$sdk/platforms/android-36/android.jar"
 bt="$sdk/build-tools/36.0.0"
 mkdir -p "$out/port"
 (cd "$out/port" && unzip -qo "$bt/lib/apksigner.jar" 'com/android/apksig/*')
-"${JAVA_HOME:+$JAVA_HOME/bin/}javac" --release 17 -cp "$out/port" -d "$out/port" "$root/tools/deploy/LinkDeskSigner.java"
+"${JAVA_HOME:+$JAVA_HOME/bin/}javac" --release 17 -cp "$out/port" -d "$out/port" "$root/tools/deploy/LinkDeskSigner.java" "$root/tools/deploy/LinkDeskIdentity.java"
 "${JAVA_HOME:+$JAVA_HOME/bin/}jar" cf "$out/linkdesk.jar" -C "$out/port" .
 cp "$bt/NOTICE.txt" "$out/android-notice.txt"

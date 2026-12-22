@@ -1,4 +1,5 @@
 import os
+import shlex
 import unittest
 from unittest.mock import patch, Mock
 
@@ -61,6 +62,14 @@ class Diagnostics(unittest.TestCase):
 
 
 class ConnectionRecovery(unittest.TestCase):
+    def test_mac_nodaemon_and_fork_servers_skip_forward_listeners(self):
+        listeners = "p10\ncadb\nn127.0.0.1:5041\nn127.0.0.1:9876\np11\ncadb\nn127.0.0.1:5037\np12\ncadb\nn127.0.0.1:5123\n"
+        processes = "10 adb -P 5041 nodaemon server\n11 adb -L tcp:5037 fork-server server\n12 adb -P 5123 forward tcp:5123 tcp:5555\n"
+        with patch.object(w,'windows',False), patch.object(w.sys,'platform','darwin'), \
+             patch.object(w.os,'getuid',return_value=501,create=True), \
+             patch.object(w.subprocess,'run',side_effect=[Mock(stdout=listeners),Mock(stdout=processes)]):
+            self.assertEqual(w.local_servers(),[5037,5041])
+
     def test_route_fallback_reuses_another_server(self):
         with patch.object(w, 'via', side_effect=['No route to host','connected']), \
              patch.object(w, 'peers',return_value=[['headset:5555','device']]), \
@@ -119,10 +128,6 @@ class ConnectionRecovery(unittest.TestCase):
             self.assertFalse(stopped())
         with patch.object(desk,'bind',fake_bind), patch.object(packages,'install',fake_install):
             desk.install('known','a.apk',lambda *_:None,lambda:cancel[0])
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class DeepCleaningTests(unittest.TestCase):
@@ -187,3 +192,262 @@ class DeepCleaningTests(unittest.TestCase):
         for token, pkg in [('',self.package),('key','com.example.invalid;foo'),('key','com.unlisted.app')]:
             with self.assertRaises(RuntimeError):
                 desk.deep(token,pkg)
+
+
+class CaptureCleaningTests(unittest.TestCase):
+    screenshot = "Screenshot_2026.12.20-12.34.56.jpeg"
+    recording = "ScreenRecording_2026.12.20-12.34.56.mp4"
+
+    def setUp(self):
+        self.adb = Mock()
+        binding = patch.object(desk, "bind", return_value=("key", "pico", self.adb))
+        binding.start()
+        self.addCleanup(binding.stop)
+
+    @staticmethod
+    def rows(*entries):
+        return "captures\0" + "".join(f"{name}\0{signature}\0" for name, signature in entries)
+
+    def test_cli_preview_and_confirm_select_only_screenshots(self):
+        listing = self.rows((self.screenshot, "one"), (self.recording, "two"),
+                            (f"unrelated\n{self.screenshot}", "three"),
+                            (f"nested/{self.screenshot}", "four"))
+        self.adb.side_effect = [listing, listing, ""]
+        with patch("builtins.print") as printed:
+            plan = desk.main("capture-plan", "key", "screenshots")
+            self.assertEqual(desk.json.loads(printed.call_args.args[0]), plan)
+        self.assertEqual(plan["count"], 1)
+        self.assertEqual(desk.clear_screenshots("key", plan["stamp"]), {"ok": True, "count": 1})
+        delete = self.adb.call_args
+        self.assertEqual(shlex.split(delete.args[1])[-3:], ["DCIM/Screenshots", self.screenshot, "one"])
+        self.assertTrue(delete.kwargs["verify"])
+
+    def test_stale_snapshot_checks_content_metadata_and_names(self):
+        before = self.rows((self.recording, "one"))
+        for changed in (self.rows((self.recording, "two")), self.rows()):
+            with self.subTest(changed=changed):
+                self.adb.reset_mock()
+                self.adb.side_effect = [before, changed]
+                plan = desk.capture_plan("key", "recordings")
+                with self.assertRaisesRegex(RuntimeError, "重新预览"):
+                    desk.clear_recordings("key", plan["stamp"])
+                self.assertEqual(self.adb.call_count, 2)
+
+    def test_recording_filter_and_legacy_clear(self):
+        self.adb.side_effect = [self.rows(("personal.mp4", "one"), (self.recording.upper(), "two")), ""]
+        self.assertEqual(desk.clear_recordings("key")["count"], 1)
+        self.assertEqual(shlex.split(self.adb.call_args.args[1])[-3:],
+                         ["DCIM/ScreenRecording", self.recording.upper(), "two"])
+
+    def test_native_screenshot_formats(self):
+        prefix = self.screenshot.rsplit(".", 1)[0]
+        self.adb.return_value = self.rows(*((f"{prefix}.{suffix}", suffix)
+                                         for suffix in ("jpg", "jpeg", "png", "webp")))
+        self.assertEqual(desk.capture_plan("key", "screenshots")["count"], 3)
+
+    def test_disconnect_makes_no_further_delete_attempts(self):
+        another = "Screenshot_2026.12.20-12.34.57.jpeg"
+        self.adb.side_effect = [self.rows((self.screenshot, "one"), (another, "two")),
+                                ConnectionError("offline")]
+        with self.assertRaisesRegex(RuntimeError, "清理已停止"):
+            desk.clear_screenshots("key")
+        self.assertEqual(self.adb.call_count, 2)
+
+    def test_empty_preview_and_malformed_listing(self):
+        self.adb.side_effect = [self.rows(), "captures\0" + self.screenshot + "\0"]
+        self.assertEqual(desk.capture_plan("key", "recordings")["count"], 0)
+        with self.assertRaisesRegex(RuntimeError, "列表不完整"):
+            desk.clear_screenshots("key")
+        with self.assertRaisesRegex(RuntimeError, "类型无效"):
+            desk.capture_plan("key", "other")
+        self.assertEqual(self.adb.call_count, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class TestAwakeTests(unittest.TestCase):
+    backup_key = "vr_linkdesk_sleep_seconds"
+
+    def setUp(self):
+        self.current = "30"
+        self.backup = None
+        self.accept_function = True
+        self.enable_changes_timeout = True
+        self.save_backup = True
+        self.app_restore = None
+        self.operations = []
+        self.adb = Mock(side_effect=self.invoke)
+        self.restore = Mock(return_value=False)
+        restore_patch = patch.object(desk, "_restore_sleep_menu", self.restore, create=True)
+        restore_patch.start()
+        self.addCleanup(restore_patch.stop)
+
+    def invoke(self, *args, **kwargs):
+        self.assertEqual(args[0], "shell")
+        command = args[1:]
+        if len(command) == 1 and command[0].startswith("dumpsys app_function | "):
+            self.operations.append(("probe", self.current))
+            return "unavailable" if self.current is None else f"{self.current}\nsupported"
+        if command[:1] == ("settings",):
+            verb = command[1]
+            self.assertEqual(command[2:4], ("global", self.backup_key))
+            if verb == "get":
+                self.operations.append(("get", self.backup))
+                return self.backup or "null"
+            self.assertTrue(kwargs["verify"])
+            if verb == "put":
+                value = str(command[4])
+                self.operations.append(("save", value))
+                if self.save_backup:
+                    self.backup = value
+                return ""
+            if verb == "delete":
+                self.operations.append(("delete", self.backup, self.current))
+                self.backup = None
+                return ""
+        if command[:3] == ("cmd", "app_function", "execute-app-function"):
+            self.assertTrue(kwargs["verify"])
+            status = desk.json.loads(shlex.split(command[command.index("--parameters") + 1])[0])["status"]
+            self.operations.append(("function", status))
+            if not self.accept_function:
+                return "{}"
+            if status == "off" and self.enable_changes_timeout:
+                self.current = "-1"
+            if status == "on" and self.app_restore is not None:
+                self.current = self.app_restore
+            return '{"androidAppfunctionsReturnValue":[{"success":[true],"code":[2000]}]}'
+        if command == ("cmd", "power", "wakeup"):
+            self.assertTrue(kwargs["verify"])
+            self.operations.append(("wake",))
+            return ""
+        if command[:2] == ("am", "broadcast"):
+            self.assertEqual(command[-1], "com.picoforge.linkdesk.companion.AWAKE_CHANGED")
+            return ""
+        if command == ("dumpsys", "power"):
+            return "mWakefulness=Awake"
+        self.fail(f"unexpected command {command!r}")
+
+    def call(self, action, kind="pico"):
+        with patch.object(desk, "bind", return_value=("key", kind, self.adb)):
+            return desk.test_awake("key", action)
+
+    def test_enable_saves_and_verifies_before_changing_policy_or_waking(self):
+        self.assertTrue(self.call("on")["enabled"])
+        self.assertEqual(self.backup, "30")
+        order = [("save", "30"), ("get", "30"), ("function", "off"), ("wake",), ("probe", "-1")]
+        indices = [self.operations.index(item) for item in order]
+        self.assertEqual(indices, sorted(indices))
+
+    def test_repeated_enable_preserves_original_timeout(self):
+        self.call("on")
+        self.operations.clear()
+        self.assertTrue(self.call("on")["enabled"])
+        self.assertEqual(self.backup, "30")
+        self.assertFalse(any(item[0] in ("save", "function") for item in self.operations))
+
+    def test_unverified_backup_blocks_enable(self):
+        self.save_backup = False
+        with self.assertRaises(RuntimeError):
+            self.call("on")
+        self.assertEqual(self.current, "30")
+        self.assertNotIn(("function", "off"), self.operations)
+        self.assertNotIn(("wake",), self.operations)
+
+    def test_close_restores_exact_prior_timeout_and_verifies_before_clearing_backup(self):
+        self.call("on")
+        self.operations.clear()
+
+        def select_timeout(adb, original):
+            self.assertIs(adb, self.adb)
+            self.assertEqual(str(original), "30")
+            self.assertIn(("function", "on"), self.operations)
+            self.assertEqual(self.current, "-1")
+            self.current = "30"
+            return True
+
+        self.restore.side_effect = select_timeout
+        result = self.call("off")
+        self.assertFalse(result["enabled"])
+        self.assertIsNone(self.backup)
+        self.assertEqual(self.restore.call_count, 1)
+        self.assertLess(self.operations.index(("probe", "30")),
+                        self.operations.index(("delete", "30", "30")))
+
+    def test_native_restoration_needs_no_menu(self):
+        self.current, self.backup = "-1", "60"
+        self.app_restore = "60"
+        self.assertFalse(self.call("off")["enabled"])
+        self.restore.assert_not_called()
+        self.assertIsNone(self.backup)
+
+    def test_opening_settings_or_unverified_menu_is_not_restoration(self):
+        self.current, self.backup = "-1", "60"
+        self.restore.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "未确认恢复"):
+            self.call("off")
+        self.assertEqual(self.restore.call_count, 1)
+        self.assertEqual(self.backup, "60")
+        self.assertFalse(any(item[0] == "delete" for item in self.operations))
+
+    def test_restore_error_retains_backup(self):
+        self.current, self.backup = "-1", "60"
+        self.restore.side_effect = RuntimeError("设置页不可用")
+        with self.assertRaises(RuntimeError):
+            self.call("off")
+        self.assertEqual(self.restore.call_count, 1)
+        self.assertEqual(self.backup, "60")
+
+    def test_finite_timeout_other_than_original_does_not_clear_backup(self):
+        self.current, self.backup = "-1", "60"
+        self.app_restore = "10"
+        with self.assertRaisesRegex(RuntimeError, "未确认恢复"):
+            self.call("off")
+        self.assertEqual(self.backup, "60")
+        self.restore.assert_called_once_with(self.adb, "60", "10")
+
+    def test_correct_firmware_default_from_verified_menu(self):
+        self.current, self.backup, self.app_restore = "-1", "60", "10"
+        self.restore.side_effect = lambda adb, original, current: setattr(self, "current", original)
+        self.assertFalse(self.call("off")["enabled"])
+        self.assertEqual(self.current, "60")
+        self.assertIsNone(self.backup)
+
+    def test_missing_original_does_not_guess_or_change_timeout(self):
+        self.current = "-1"
+        with self.assertRaisesRegex(RuntimeError, "没有可核验的原息屏时间"):
+            self.call("off")
+        self.assertEqual(self.operations, [("probe", "-1"), ("get", None)])
+        self.restore.assert_not_called()
+
+    def test_finite_manual_change_is_preserved(self):
+        self.current, self.backup = "300", "30"
+        self.assertFalse(self.call("off")["enabled"])
+        self.assertEqual(self.current, "300")
+        self.assertFalse(any(item[0] in ("function", "wake", "save") for item in self.operations))
+        self.restore.assert_not_called()
+
+    def test_status_does_not_modify_the_headset(self):
+        self.assertFalse(self.call("status")["enabled"])
+        self.assertEqual(self.operations, [("probe", "30")])
+
+    def test_unsupported_and_unknown(self):
+        self.assertFalse(self.call("on", "quest")["supported"])
+        self.adb.assert_not_called()
+        self.current = None
+        self.assertFalse(self.call("on")["supported"])
+        self.current = "999"
+        with self.assertRaises(RuntimeError):
+            self.call("on")
+        self.assertEqual(self.operations, [("probe", None), ("probe", "999")])
+
+    def test_rejected_and_unverified_enable_never_report_success(self):
+        self.accept_function = False
+        with self.assertRaises(RuntimeError):
+            self.call("on")
+        self.accept_function = True
+        self.enable_changes_timeout = False
+        with self.assertRaises(RuntimeError):
+            self.call("on")
+        self.assertEqual(self.current, "30")

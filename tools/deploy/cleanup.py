@@ -522,18 +522,20 @@ def run(folder, token, adb, action, arg=""):
         state[action] = arg == "1"
         state["message"] = "设置已更新"
     elif action in ("protect", "unprotect"):
-        path = arg.strip().removeprefix("/sdcard/").strip("/")
+        if arg.startswith("/") and not arg.startswith("/sdcard/"):
+            raise RuntimeError("仅支持内部共享存储路径。")
+        path = arg.removeprefix("/sdcard/").rstrip("/")
         device_files.validate_path(path)
         if not path or "\\" in path or any(ord(ch) < 32 for ch in path):
-            raise RuntimeError("请输入共享存储中的文件夹路径。")
+            raise RuntimeError("此文件或文件夹的路径不支持设置保护。")
         if action == "protect":
-            if path not in rules:
+            if not any(normalized(rule) == normalized(path) for rule in rules):
                 rules.append(path)
             state["items"] = [r for r in state["items"] if not protected(r["path"], rules)
                               and (r["kind"] != "应用缓存" or cache_allowed(r["package"], dict(active=False, size=r["size"]), rules))]
         else:
-            rules.remove(path)
-        state["message"] = "保护目录已更新"
+            rules[:] = [rule for rule in rules if normalized(rule) != normalized(path)]
+        state["message"] = "文件保护已更新"
     elif action in ("restore", "purge"):
         row = select(state["trash"], arg)
         backup = root / (arg + ".backup")

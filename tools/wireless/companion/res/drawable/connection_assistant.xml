@@ -1,0 +1,6 @@
+<!-- Source: images/connection-assistant.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeWidth="1.65" android:strokeColor="#FF363638" android:strokeLineCap="round"
+        android:strokeLineJoin="round" android:pathData="M3 9Q3.5 5.5 7 5.5H17Q20.5 5.5 21 9L22 14Q22.5 18.5 18 18.5Q16 18.5 14 16.5Q12 14.5 10 16.5Q8 18.5 6 18.5Q1.5 18.5 2 14Z"/>
+</vector>

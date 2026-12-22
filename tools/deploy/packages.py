@@ -428,8 +428,11 @@ def _resume_obbs(remote_dir, obbs, adb, emit, cancelled, partial=None):
     return verified
 
 
-def _install(build, obbs, adb, emit, cancelled):
-    remote_dir = f"/sdcard/Android/obb/{build.package}"
+def _install(build, obbs, adb, emit, cancelled, storage_target=None):
+    root = storage_target.get("root", "/sdcard") if isinstance(storage_target, dict) else "/sdcard"
+    if not isinstance(root, str) or not root.startswith("/storage/") and root != "/sdcard":
+        raise RuntimeError("所选安装存储不可用，请刷新存储列表。")
+    remote_dir = f"{root}/Android/obb/{build.package}"
     pending = {}
     total = sum(size for _, _, size, _ in obbs)
     done = 0
@@ -482,7 +485,14 @@ def _install(build, obbs, adb, emit, cancelled):
 
         _check_cancelled(cancelled)
         emit(78, "正在安装 APK")
-        output = adb("install", "-r", str(build.path), timeout=3600, progress=lambda p: emit(
+        install_args = ["install", "-r"]
+        if storage_target:
+            location = storage_target.get("installLocation") if isinstance(storage_target, dict) else None
+            if location not in (1, 2):
+                raise RuntimeError("所选安装存储不可用，请刷新存储列表。")
+            install_args += ["--install-location", str(location)]
+        install_args.append(str(build.path))
+        output = adb(*install_args, timeout=3600, progress=lambda p: emit(
             78 + min(100, max(0, p)) * 17 // 100, "正在安装 APK"
         ))
         if "Success" not in (line.strip() for line in output.splitlines()):
@@ -600,7 +610,7 @@ def _follow_output(source, output, stage, emit, cancelled, *, resuming=False):
     return result._replace(source=source.source)
 
 
-def _prepare(path, archive, stage, adb, vendor, emit, cancelled, original, follow):
+def _prepare(path, archive, stage, adb, vendor, emit, cancelled, original, follow, storage_target=None):
     if not archive and path.is_dir():
         emit(4, "正在扫描文件夹中的 APK 和数据包")
     sources = _zip_sources(archive) if archive else _local_sources(path)
@@ -683,10 +693,10 @@ def _prepare(path, archive, stage, adb, vendor, emit, cancelled, original, follo
         emit(12, f"正在读取 {index}/{len(selected)} · {source.name.name}")
         local = _materialize(source, archive, stage, cancelled)
         obbs.append((source, local, local.stat().st_size, _sha256(local, cancelled)))
-    return _install(build, obbs, adb, emit, cancelled)
+    return _install(build, obbs, adb, emit, cancelled, storage_target)
 
 
-def install(path, adb, vendor, emit, cancelled, *, original=False, follow=False):
+def install(path, adb, vendor, emit, cancelled, *, original=False, follow=False, storage_target=None):
     """Install a single APK or an APK and matching OBBs from one ZIP/folder."""
     _check_cancelled(cancelled)
     if vendor not in ("pico", "quest"):
@@ -699,8 +709,8 @@ def install(path, adb, vendor, emit, cancelled, *, original=False, follow=False)
         if path.is_file() and path.suffix.lower() == ".zip":
             with zipfile.ZipFile(path, allowZip64=True) as archive:
                 with tempfile.TemporaryDirectory(prefix="linkdesk-package-") as stage:
-                    return _prepare(path, archive, Path(stage), adb, vendor, emit, cancelled, original, follow)
+                    return _prepare(path, archive, Path(stage), adb, vendor, emit, cancelled, original, follow, storage_target)
         with tempfile.TemporaryDirectory(prefix="linkdesk-package-") as stage:
-            return _prepare(path, None, Path(stage), adb, vendor, emit, cancelled, original, follow)
+            return _prepare(path, None, Path(stage), adb, vendor, emit, cancelled, original, follow, storage_target)
     except (OSError, ValueError, NotImplementedError, zipfile.BadZipFile) as exc:
         raise RuntimeError("无法读取或解压安装文件") from exc

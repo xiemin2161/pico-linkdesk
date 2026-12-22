@@ -1,0 +1,6 @@
+<!-- Source: images/connection-wifi.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeWidth="1.65" android:strokeColor="#FF363638" android:strokeLineCap="round"
+        android:strokeLineJoin="round" android:pathData="M2 8Q12 -0.5 22 8 M5.3 11.8Q12 6 18.7 11.8 M8.6 15.5Q12 12.6 15.4 15.5 M11.7 19H12.3"/>
+</vector>

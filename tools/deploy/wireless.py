@@ -1,21 +1,36 @@
 """USB enrollment and verified wireless ADB for PICO and Quest headsets."""
 import argparse
+import base64
+from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import re
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 import sys
 import time
+import uuid
 
 windows = os.name == "nt"
 folder = (Path(os.environ["LOCALAPPDATA"]) / "PicoForge" if windows else
           Path(os.environ["FORGE_ROOT"]) / "environment")
 cache = folder / "pico-wireless.local"
+DIRECT_FOLDER = folder / "direct"
 port = "5555"
+AUTO_RETRY_SECONDS = 10
+WINDOWS_DISCOVERY_TTL = 3
+windows_server_snapshot = (float("-inf"), [])
+COMPANION_PACKAGE = "com.picoforge.linkdesk.companion"
+MIN_COMPANION_VERSION = 58_000
+COMPANION_STATUS_TTL = 45
+TLS_SERVICE = "_adb-tls-connect._tcp"
+LEGACY_SERVICE = "_adb._tcp"
 
 
 def windows_servers():
@@ -26,6 +41,9 @@ $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $servers = @{}
 foreach ($process in (Get-CimInstance Win32_Process -Filter "Name='adb.exe'")) {
     $match = [regex]::Match([string]$process.CommandLine, '(?:^|\s)"?-L"?\s+"?tcp:(?:127\.0\.0\.1:|localhost:)?([0-9]{1,5})"?(?:\s|$)')
+    if (-not $match.Success) {
+        $match = [regex]::Match([string]$process.CommandLine, '(?:^|\s)"?-P"?\s+"?([0-9]{1,5})"?\s+nodaemon\s+server(?:\s|$)')
+    }
     if (-not $match.Success) { continue }
     $portNumber = [int]$match.Groups[1].Value
     try {
@@ -51,10 +69,16 @@ if ($servers.Count) {
                    if re.fullmatch(r"[0-9]{1,5}", value) and 0 < int(value) <= 65535})
 
 
-def local_servers():
+def local_servers(*, prefer_recent=False):
     """Inspect only local TCP listeners belonging to this user's adb processes."""
     if windows:
-        return windows_servers()
+        global windows_server_snapshot
+        checked_at, servers = windows_server_snapshot
+        if prefer_recent and time.monotonic() - checked_at < WINDOWS_DISCOVERY_TTL:
+            return list(servers)
+        servers = windows_servers()
+        windows_server_snapshot = (time.monotonic(), list(servers))
+        return servers
     if sys.platform != "darwin":
         return []
     try:
@@ -75,7 +99,7 @@ def local_servers():
                 listeners.setdefault(pid, set()).add(int(value))
     if not listeners:
         return []
-    # adb forward also creates listeners. Only use the daemon's own -L socket.
+    # adb forward also creates listeners. Match the daemon's explicit -L or foreground -P listener.
     try:
         processes = subprocess.run(
             ["/bin/ps", "-ww", "-p", ",".join(listeners), "-o", "pid=,args="],
@@ -85,6 +109,8 @@ def local_servers():
     servers = set()
     for line in processes.stdout.splitlines():
         match = re.search(r"^\s*(\d+)\s+.*? -L tcp:(?:127\.0\.0\.1:|localhost:)?(\d+)(?:\s|$)", line)
+        if not match:
+            match = re.search(r"^\s*(\d+)\s+.*? -P (\d+) nodaemon server(?:\s|$)", line)
         if match and int(match[2]) in listeners.get(match[1], set()):
             servers.add(int(match[2]))
     return sorted(servers)
@@ -116,29 +142,107 @@ def via(server, *args):
 
 def adb(*args):
     exe = Path(__file__).with_name("adb.exe") if windows else "adb"
-    return subprocess.run([str(exe), *args], text=True, timeout=12, check=True,
-                          creationflags=subprocess.CREATE_NO_WINDOW if windows else 0,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+    result = subprocess.run([str(exe), *args], timeout=90 if "install" in args else 12, check=True,
+                            creationflags=subprocess.CREATE_NO_WINDOW if windows else 0,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return result.stdout.decode("utf-8").replace("\r\n", "\n").strip()
 
 
 def shell(target, *args, server=None):
     return via(server, "-s", target, "shell", *args)
 
 
-def product(target, server):
-    model = shell(target, "getprop", "ro.product.model", server=server)
-    brands = {shell(target, "getprop", "ro.product." + key, server=server).casefold()
-              for key in ("manufacturer", "brand")}
+def companion_command(server, device, command, timeout):
+    adb = str(Path(__file__).with_name("adb.exe")) if windows else "adb"
+    return subprocess.run([adb, *(["-P", str(server)] if server else []), "-s", device, "shell", "-T", "sh"],
+                          input=(command + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
+
+
+def certificate_pin(cert):
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text("ascii"))).hexdigest()
+
+
+def computer_name():
+    # A Mac's network hostname can be a reverse-DNS address, not its sharing name.
+    try:
+        if sys.platform == "darwin":
+            raw = subprocess.check_output(["/usr/sbin/scutil", "--get", "ComputerName"],
+                                          encoding="utf-8", stderr=subprocess.DEVNULL, timeout=2)
+        elif windows:
+            raw = os.environ.get("COMPUTERNAME") or socket.gethostname()
+        else:
+            raw = socket.gethostname()
+        value = "".join(c for c in raw if c.isprintable()).strip()[:64]
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            return value
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def wireless_heartbeat(server, device, pin, secret, online):
+    status = "true" if online else "false"
+    timestamp = time.time_ns() // 1_000_000
+    payload = f"VRLinkDeskWirelessHeartbeat/v1\n{pin}\n{timestamp}\n{status}"
+    key = secret.encode("ascii")
+    proof = hmac.new(key, payload.encode("ascii"), hashlib.sha256).hexdigest()
+    name_fields = ""
+    name = computer_name()
+    if name:
+        encoded = base64.urlsafe_b64encode(name.encode("utf-8")).decode("ascii").rstrip("=")
+        name_proof = hmac.new(key, f"{payload}\n{encoded}".encode("ascii"), hashlib.sha256).hexdigest()
+        name_fields = f" --es computerName {encoded} --es nameProof {name_proof}"
+    result = companion_command(server, device, f"am broadcast -n {COMPANION_PACKAGE}/.WirelessHeartbeat "
+                               f"--es pin {pin} --es timestamp {timestamp} --es proof {proof} --ez online {status}{name_fields}",
+                               timeout=4)
+    return not result.returncode and b"Broadcast completed: result=1" in result.stdout.splitlines()
+
+
+def wireless_heartbeat_secret(peer, headset):
+    if not isinstance(peer, dict) or not isinstance(headset, str) or not re.fullmatch(r"[0-9a-f]{64}", headset):
+        return ""
+    # Legacy pairings omitted the headset identity. The receiver must still verify this pairing's signature.
+    if peer.get("headsetToken", "") not in ("", headset):
+        return ""
+    secret = peer.get("token")
+    return secret if isinstance(secret, str) and re.fullmatch(r"[0-9a-f]{64}", secret) else ""
+
+
+def report_wireless_disconnect(headset, links):
+    try:
+        peer = json.loads((DIRECT_FOLDER / "peer.json").read_text("utf-8"))
+        secret = wireless_heartbeat_secret(peer, headset)
+        if not secret:
+            return
+        pin = certificate_pin(DIRECT_FOLDER / "server.pem")
+    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+        return
+    for server, target in links:
+        try:
+            if verify_auto_peer(headset, server, target) and wireless_heartbeat(server, target, pin, secret, False):
+                return
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            continue
+
+
+# Keep every identity check, but pay for a single ADB round trip per check.
+IDENTITY_COMMAND = ("getprop ro.product.model; getprop ro.product.manufacturer; "
+                    "getprop ro.product.brand; getprop ro.serialno; echo END")
+
+
+def identity(target, server=None):
+    fields = shell(target, IDENTITY_COMMAND, server=server).splitlines()
+    if len(fields) != 5 or fields[-1] != "END":
+        raise RuntimeError("无法核验头显身份，请检查连接。")
+    model, manufacturer, brand, serial, _ = (field.strip() for field in fields)
+    brands = {manufacturer.casefold(), brand.casefold()}
     pico = brands.intersection(("pico", "pico interactive", "pico technology", "picoxr", "pico vr"))
     quest = brands.intersection(("oculus", "meta", "meta platforms", "meta platforms, inc.")) and "quest" in model.lower()
     if not model or not (pico or quest):
         raise RuntimeError("未识别到 PICO 或 Quest 头显，请检查型号和授权。")
-    return model
-
-
-def identity(target, server=None):
-    model = product(target, server)
-    serial = shell(target, "getprop", "ro.serialno", server=server)
     if serial.casefold() in ("", "unknown", "null", "0123456789abcdef"):
         raise RuntimeError("无法核验头显序列号。")
     return hashlib.sha256(serial.encode()).hexdigest(), model
@@ -187,25 +291,358 @@ def save(records, token, ip, model):
 
 def advertised(server, token):
     """Only use legacy ADB advertisements whose serial matches our USB record."""
+    for service, _, endpoint, _ in reversed(auto_services(server, token)):
+        if service == LEGACY_SERVICE:
+            return endpoint.partition(":")[0]
+    return ""
+
+
+def auto_path(token):
+    return folder / ("auto-wireless-" + token + ".local")
+
+
+def auto_state(token):
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        return {}
+    try:
+        return json.loads(auto_path(token).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def save_auto(token, *, enabled, enrolled=False, paused=False, retry_at=0, tls_endpoint=""):
+    path = auto_path(token)
+    temporary = path.with_suffix(".tmp-" + str(os.getpid()))
+    temporary.write_text(json.dumps(dict(enabled=enabled, enrolled=enrolled or enabled,
+                                         paused=paused, retryAt=retry_at, tlsEndpoint=tls_endpoint)), encoding="utf-8")
+    temporary.replace(path)
+
+
+@contextmanager
+def auto_lock(token):
+    """Serialize one headset's opt-in, reconnect and stop across status processes."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with auto_path(token).with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def disconnect_lock(token):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(auto_lock(token))
+        except OSError:
+            # A missing local lock must not block an explicit ADB disconnect.
+            pass
+        yield
+
+
+def matching_instance(instance, token):
+    if not re.fullmatch(r"adb-[A-Za-z0-9_-]+", instance):
+        return False
+    label = instance[4:]
+    return any(hashlib.sha256(candidate.encode()).hexdigest() == token
+               for candidate in (label, label.rsplit("-", 1)[0]))
+
+
+def auto_services(server, token):
     try:
         services = via(server, "mdns", "services")
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return []
+    candidates = []
     for row in services.splitlines():
+        # Bonjour appends a collision number while the old port is still cached.
         parts = row.split()
-        if len(parts) != 3 or parts[1].rstrip(".") != "_adb._tcp":
+        if len(parts) == 4 and re.fullmatch(r"\([1-9][0-9]*\)", parts[1]):
+            parts.pop(1)
+        if len(parts) != 3:
             continue
-        instance, _, endpoint = parts
-        serial = instance.removeprefix("adb-").rsplit("-", 1)[0]
-        if not serial or hashlib.sha256(serial.encode()).hexdigest() != token:
+        instance, service, endpoint = parts
+        service = service.rstrip(".")
+        if service not in (TLS_SERVICE, LEGACY_SERVICE) or not matching_instance(instance, token):
             continue
-        host = endpoint.partition(":")[0]
+        host, _, service_port = endpoint.partition(":")
         try:
-            if address(host) == endpoint:
-                return host
+            address(host)
         except (ValueError, RuntimeError):
             continue
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", service_port) or int(service_port) > 65535:
+            continue
+        if service == LEGACY_SERVICE and service_port != port:
+            continue
+        candidates.append((service, server, endpoint, f"{instance}.{service}"))
+    return candidates
+
+
+def verify_auto_peer(token, server, transport):
+    try:
+        digest, model = identity(transport, server)
+        if digest == token and shell(transport, "getprop", "ro.adb.secure", server=server) == "1":
+            return model
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
     return ""
+
+
+def auto_route(token, routes, attempt, tls_endpoint="", *, tls_only=False):
+    """Return only a transport whose identity was verified over authorized ADB."""
+    remembered = []
+    checked = set()
+    if isinstance(tls_endpoint, str):
+        host, _, tls_port = tls_endpoint.partition(":")
+        if host and re.fullmatch(r"[1-9][0-9]{0,4}", tls_port) and int(tls_port) <= 65535:
+            try:
+                address(host)
+            except (ValueError, RuntimeError):
+                pass
+            else:
+                remembered = [(TLS_SERVICE, server, tls_endpoint, "") for server in routes]
+                for _, server, endpoint, _ in remembered:
+                    if any(row[0] == endpoint for row in routes[server]):
+                        checked.add((server, endpoint))
+                        model = verify_auto_peer(token, server, endpoint)
+                        if model:
+                            return server, endpoint, endpoint, model, TLS_SERVICE
+    # Verify live transports before asking ADB to perform network discovery.
+    for server, rows in routes.items():
+        for row in rows:
+            transport = row[0]
+            instance, found, _ = transport.rstrip(".").partition("." + TLS_SERVICE)
+            if found and transport.rstrip(".").endswith("." + TLS_SERVICE) and matching_instance(instance, token):
+                checked.add((server, transport))
+                model = verify_auto_peer(token, server, transport)
+                if model:
+                    return server, transport, transport, model, TLS_SERVICE
+    discovery_servers = routes if attempt else [
+        server for server, rows in routes.items()
+        if any(":" in row[0] or row[0].rstrip(".").endswith("." + LEGACY_SERVICE) for row in rows)]
+    candidates = sorted((candidate for server in discovery_servers for candidate in auto_services(server, token)
+                         if not tls_only or candidate[0] == TLS_SERVICE),
+                        key=lambda candidate: candidate[0] != TLS_SERVICE)
+    for service, server, endpoint, service_name in candidates:
+        for row in routes[server]:
+            transport = row[0]
+            if (server, transport) not in checked and (transport == endpoint or transport.rstrip(".") == service_name):
+                checked.add((server, transport))
+                model = verify_auto_peer(token, server, transport)
+                if model:
+                    return server, transport, endpoint, model, service
+    candidates = remembered + candidates
+    if not attempt or not candidates:
+        return None
+
+    tried = set()
+    for service, server, endpoint, service_name in reversed([x for x in candidates if x[0] == TLS_SERVICE] or candidates):
+        if (server, endpoint) in tried or len(tried) >= 3:
+            continue
+        if any(row[0] == endpoint or row[0].rstrip(".") == service_name for row in routes[server]):
+            continue
+        tried.add((server, endpoint))
+        try:
+            via(server, "connect", endpoint)
+            for delay in (0, .35, .8):
+                if delay:
+                    time.sleep(delay)
+                for row in peers(server):
+                    transport = row[0]
+                    if transport == endpoint or transport.rstrip(".") == service_name:
+                        model = verify_auto_peer(token, server, transport)
+                        if model:
+                            return server, transport, endpoint, model, service
+                        via(server, "disconnect", transport)
+                        return None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def supports_wireless_setup(device, server, model):
+    return (model == "B3110" and shell(device, "getprop", "ro.build.display.id", server=server) == "6.3.1"
+            and shell(device, "getprop", "ro.build.version.sdk", server=server) == "36")
+
+
+def wireless_setup_action(description, action, *args, **kwargs):
+    try:
+        return action(*args, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(description + "超时。请保持 USB 连接并唤醒头显，然后重试。") from None
+    except UnicodeDecodeError:
+        raise RuntimeError(description + "失败，头显返回了无法识别的 UTF-8 数据。") from None
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError(description + "失败。请检查 USB 调试授权和头显状态。") from None
+
+
+def configure_wireless(device, server, token):
+    def cmd(description, *args):
+        return wireless_setup_action(description, shell, device, *args, server=server)
+
+    def check():
+        if (verify_auto_peer(token, server, device) != "B3110"
+                or wireless_setup_action("核验 USB 连接", via, server, "-d", "get-serialno") != device):
+            raise RuntimeError("USB 头显已变化，已停止设置。")
+
+    def access_point():
+        info = cmd("读取头显当前 Wi-Fi", "cmd", "wifi", "status")
+        name = re.search(r'Wifi is connected to "(.+)"', info)
+        masked = re.search(r'\bBSSID: ([0-9a-fA-F:*]+)', info)
+        if not name or not masked or not re.fullmatch(r'(?:[0-9a-fA-F*]{2}:){5}[0-9a-fA-F*]{2}', masked[1]):
+            raise RuntimeError("无法核对当前 Wi-Fi，请连接可信网络后重试。")
+        return name[1], masked[1].lower()
+
+    network = access_point()
+    bssid = network[1]
+    if "*" in bssid:
+        cmd("扫描头显 Wi-Fi 接入点", "cmd", "wifi", "start-scan")
+        time.sleep(5)
+        points = set()
+        for line in cmd("读取头显 Wi-Fi 扫描结果", "cmd", "wifi", "list-scan-results").splitlines():
+            match = re.fullmatch(r"\s*((?:[a-f0-9]{2}:){5}[a-f0-9]{2})\s+\d+\s+\S+\s+\S+\s+(.+?)\s+\[.*", line, re.I)
+            if match and match[2] == network[0] and re.fullmatch(bssid.replace("*", "."), match[1].lower()):
+                points.add(match[1])
+        if len(points) != 1:
+            raise RuntimeError("无法唯一确认当前 Wi-Fi 接入点，请检查网络后重新设置。")
+        bssid = points.pop()
+    check()
+    if bssid in ("00:00:00:00:00:00", "02:00:00:00:00:00", "ff:ff:ff:ff:ff:ff") or access_point() != network:
+        raise RuntimeError("无法唯一确认当前 Wi-Fi 接入点，请检查网络后重新设置。")
+    cmd("授予头显助手无线调试设置权限", "pm", "grant", COMPANION_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS")
+    if "android.permission.WRITE_SECURE_SETTINGS: granted=true" not in cmd(
+        "核验头显助手无线调试设置权限", "dumpsys", "package", COMPANION_PACKAGE
+    ):
+        raise RuntimeError("系统未授予头显助手无线调试设置权限。")
+    if access_point() != network or not re.search(r"Parcel\(\s*00000000\s*", cmd(
+        "核验当前 Wi-Fi 的无线调试授权", "service", "call", "adb", "4", "i32", "1", "s16", bssid
+    )):
+        raise RuntimeError("当前 Wi-Fi 未获无线调试授权，请重新设置。")
+    check()
+
+
+def companion_apk(setup):
+    return Path(__file__).with_name("LinkDeskSpatial.apk" if setup else "LinkDeskCompanion.apk")
+
+
+@lru_cache(maxsize=2)
+def companion_certificate(apk):
+    runtime = apk.parent
+    java = runtime / "jre/bin" / ("java.exe" if windows else "java")
+    digest = subprocess.run(
+        [str(java), "-cp", str(runtime / "linkdesk.jar"), "LinkDeskSigner", "--certificate", str(apk)],
+        capture_output=True, text=True, timeout=12, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if windows else 0).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise RuntimeError("无法验证桌面内置头显助手的签名。")
+    return base64.b64encode(bytes.fromhex(digest)).decode("ascii")
+
+
+def inspect_companion(device, server, setup):
+    try:
+        packages = shell(device, "pm", "list", "packages", COMPANION_PACKAGE, server=server)
+        names = [line.removeprefix("package:").strip() for line in packages.splitlines()]
+        if packages and any(not line.startswith("package:") for line in packages.splitlines()):
+            return "unknown"
+        if COMPANION_PACKAGE not in names:
+            return "missing"
+        helper = Path(__file__).with_name("catalog.dex")
+        if not helper.is_file():
+            return "unknown"
+        remote = "/data/local/tmp/linkdesk-" + uuid.uuid4().hex + ".dex"
+        try:
+            via(server, "-s", device, "push", str(helper), remote)
+            shell(device, "chmod", "444", remote, server=server)
+            output = shell(device, "CLASSPATH=" + remote, "app_process", "/system/bin",
+                           "AppCatalog", "--companion", server=server)
+        finally:
+            try:
+                shell(device, "rm", "-f", remote, server=server)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        line = next(line for line in output.splitlines() if line.startswith("LINKDESK_COMPANION "))
+        payload = line.removeprefix("LINKDESK_COMPANION ")
+        if payload == "missing":
+            return "missing"
+        info = json.loads(payload)
+        if type(info["version"]) is not int or info["certificate"] != companion_certificate(companion_apk(setup)):
+            return "unknown"
+        if info["version"] < MIN_COMPANION_VERSION:
+            return "update"
+        return "ready" if info["spatial" if setup else "main"] is True else "unknown"
+    except (KeyError, TypeError, StopIteration, ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def companion_state(device, server, token, setup, *, refresh=False):
+    if not companion_apk(setup).is_file():
+        return "unknown"
+    path = folder / ("companion-state-" + token + ".local")
+    if not refresh:
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if (cached["spatial"] == setup and 0 <= time.time() - cached["time"] < COMPANION_STATUS_TTL
+                    and cached["state"] in ("ready", "update", "missing", "unknown")):
+                return cached["state"]
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+    state = inspect_companion(device, server, setup)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp-" + uuid.uuid4().hex)
+        temporary.write_text(json.dumps(dict(spatial=setup, time=time.time(), state=state)), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        pass
+    return state
+
+
+def ensure_companion(device, server, token, setup, *, only_missing=False):
+    if identity(device, server)[0] != token or shell(device, "getprop", "ro.adb.secure", server=server) != "1":
+        raise RuntimeError("USB 头显身份或调试授权已变化，请重新核验。")
+    apk = companion_apk(setup)
+    if not apk.is_file():
+        raise RuntimeError("安装包缺少 LinkDesk 头显助手，请重新安装桌面端。")
+    state = companion_state(device, server, token, setup, refresh=True)
+    if state == "unknown":
+        raise RuntimeError("无法核验头显助手的签名、版本或入口，请检查头显上的助手来源。")
+    install = state == "missing" or (state == "update" and not only_missing)
+    if install:
+        if identity(device, server)[0] != token:
+            raise RuntimeError("USB 头显已变化，已停止安装头显助手。")
+        installed = via(server, "-s", device, "install", "-r", str(apk))
+        if "Success" not in installed.splitlines():
+            raise RuntimeError("LinkDesk 头显助手安装失败。")
+        try:
+            (folder / ("companion-state-" + token + ".local")).unlink(missing_ok=True)
+        except OSError:
+            pass
+    if identity(device, server)[0] != token:
+        raise RuntimeError("USB 头显已变化，未启动头显助手。")
+    return "installed" if install else state
+
+
+def install_companion(device, server, token, setup=False):
+    wireless_setup_action("准备头显助手", ensure_companion, device, server, token, setup)
+    if setup and (
+        wireless_setup_action("读取头显无线调试状态", shell, device, "settings", "get", "global",
+                              "adb_wifi_enabled", server=server) != "1"
+        or "android.permission.WRITE_SECURE_SETTINGS: granted=true" not in
+        wireless_setup_action("核验头显助手无线调试设置权限", shell, device, "dumpsys", "package",
+                              COMPANION_PACKAGE, server=server)
+    ):
+        configure_wireless(device, server, token)
+    # PICO OS 6.3.1 resolves the launcher with pm but rejects the implicit am start.
+    try:
+        result = shell(device, "am", "start", "-W", "-n",
+                       COMPANION_PACKAGE + ("/.SpatialActivity" if setup else "/.MainActivity"), server=server)
+    except subprocess.SubprocessError:
+        raise RuntimeError("头显助手已安装，但无法启动。请在头显中打开助手后重新设置。") from None
+    if "Status: ok" not in result.splitlines():
+        raise RuntimeError("无法启动 LinkDesk 头显助手，请在头显中打开后重试。")
 
 
 def network_server():
@@ -261,11 +698,14 @@ def connect_route(preferred, routes, endpoint):
                 time.sleep(delay)
                 if any(row[0] == endpoint for row in peers(server)):
                     return server
-        raise RuntimeError("ADB 无法访问局域网，请在系统隐私设置中允许本应用访问本地网络。")
+        raise RuntimeError("头显地址可达，但 ADB 未连接。请检查「隐私与安全性 → 本地网络」中的 VR LinkDesk 和 ADB 权限。")
     raise RuntimeError("未能连接。请唤醒头显并检查同一局域网，重启后请插 USB 重新开启。")
 
 
 def connection_mode():
+    # Unified desktop clients no longer expose the old per-transport tabs.
+    if os.environ.get("LINKDESK_AUTO_TRANSPORT") == "1":
+        return "auto"
     try:
         value = (folder / "connection-mode.local").read_text(encoding="utf-8").strip()
     except FileNotFoundError:
@@ -279,18 +719,18 @@ def prefer_connection(value):
     temporary = path.with_suffix(".tmp-" + str(os.getpid()))
     temporary.write_text(value, encoding="utf-8")
     temporary.replace(path)
-    return "已选择 USB 连接。" if value == "usb" else "已选择无线连接。"
+    return {"usb": "已选择 USB 连接。", "wifi": "已选择无线连接。", "auto": "已选择自动连接。"}[value]
 
 
-def run(mode, ip=None):
+def run(mode, ip=None, *, wifi_target=False):
     if mode in ("prefer-usb", "prefer-wifi"):
         return prefer_connection(mode.removeprefix("prefer-"))
-    preferred = connection_mode() if mode in ("status", "target") else "auto"
+    preferred = "wifi" if wifi_target else connection_mode() if mode in ("status", "target") else "auto"
     wifi_only = preferred == "wifi"
     # Refresh routes on every invocation. A USB transport and its Wi-Fi
     # counterpart can belong to different servers, even within one session.
     routes = {}
-    for server in local_servers():
+    for server in local_servers(prefer_recent=mode in ("status", "target")):
         rows = server_devices(server)
         if rows is not None:
             routes[server] = rows
@@ -306,7 +746,7 @@ def run(mode, ip=None):
         marked = [p[0] for p in rows if any(s.startswith("usb:") for s in p)]
         if any((windows or p[0] not in marked) and ":" not in p[0]
                and not p[0].startswith("emulator-")
-               and not p[0].endswith("._adb-tls-connect._tcp") for p in rows):
+               and not p[0].rstrip(".").endswith(("." + TLS_SERVICE, "." + LEGACY_SERVICE)) for p in rows):
             try:
                 serial = via(server, "-d", "get-serialno")
             except subprocess.CalledProcessError:
@@ -319,7 +759,7 @@ def run(mode, ip=None):
     if len(usb) > 1:
         raise RuntimeError("请只保留目标 USB 头显。")
     usb_server, device = usb[0] if usb else (None, None)
-    if preferred == "usb" and mode == "target":
+    if mode == "usb-target" or (mode == "target" and preferred != "wifi" and (device or preferred == "usb")):
         if not device:
             raise RuntimeError("请连接 USB 线并在头显中允许 USB 调试。")
         token, model = identity(device, usb_server)
@@ -334,7 +774,7 @@ def run(mode, ip=None):
     live_ip = ""
     if device:
         known, model = identity(device, usb_server)
-        if mode in ("on", "status", "connect") or wifi_only:
+        if mode in ("on", "status", "connect", "auto-on") or wifi_only:
             try:
                 fields = shell(device, "ip", "-4", "-o", "addr", "show", "wlan0", server=usb_server).split()
                 if "inet" in fields:
@@ -342,10 +782,68 @@ def run(mode, ip=None):
                     address(candidate)
                     live_ip = candidate
             except (IndexError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):
-                if preferred == "auto":
+                if mode in ("on", "connect") and preferred == "auto":
                     raise
     else:
         model = records.get(known, ["", ""])[1]
+    if mode == "repair-companion":
+        if not device or ip != known:
+            raise RuntimeError("USB 头显已变化，请重新授权后再检查助手。")
+        with auto_lock(known):
+            setup = supports_wireless_setup(device, usb_server, model)
+            state = ensure_companion(device, usb_server, known, setup, only_missing=True)
+        return {"installed": "已补装 VR LinkDesk 头显助手。",
+                "ready": "已确认头显助手可用。",
+                "update": "头显助手已安装。配对时可升级到支持多台电脑的版本。"}[state]
+    if mode in ("auto-on", "auto-later"):
+        if not device or ip != known:
+            raise RuntimeError("USB 头显已变化，请刷新后重新选择。")
+        with auto_lock(known):
+            if mode == "auto-later":
+                if not auto_state(known):
+                    save_auto(known, enabled=False)
+                return "已记录选择。"
+            if not live_ip:
+                raise RuntimeError("请通过 USB 连接头显，并将头显接入可信 Wi-Fi。")
+            setup = supports_wireless_setup(device, usb_server, model)
+            install_companion(device, usb_server, known, setup)
+            if setup:
+                for _ in range(12):
+                    time.sleep(.5)
+                    if wireless_setup_action("核验头显无线调试是否开启", shell, device, "settings", "get",
+                                             "global", "adb_wifi_enabled", server=usb_server) == "1":
+                        break
+                else:
+                    raise RuntimeError("请在 VR LinkDesk 头显助手中打开自动开启无线调试，再重新设置。")
+            save(records, known, live_ip, model)
+            tls_endpoint = auto_state(known).get("tlsEndpoint", "")
+            route = auto_route(known, routes, True, tls_endpoint, tls_only=True) if setup else None
+            if route and route[4] == TLS_SERVICE and ":" in route[2]:
+                tls_endpoint = route[2]
+            save_auto(known, enabled=True, tls_endpoint=tls_endpoint)
+            if connection_mode() == "usb":
+                prefer_connection("auto")
+        if setup:
+            if route:
+                return "无线连接已验证。如需配对，请保持 USB 连接，直到在头显中确认。"
+            return "无线调试已开启，正在等待可验证的无线连接。请保持 USB 连接。"
+        return "已启用自动连接。请按头显助手指引完成系统无线调试授权。"
+
+    automatic = auto_state(known)
+    enabled = automatic.get("enabled", False)
+    if (mode in ("auto-off", "disconnect", "off") and re.fullmatch(r"[0-9a-f]{64}", known)
+            and (automatic or auto_path(known).with_suffix(".lock").is_file())):
+        with auto_lock(known):
+            automatic = auto_state(known)
+            if automatic.get("enrolled"):
+                save_auto(known, enabled=False, enrolled=True,
+                          paused=mode != "auto-off" or automatic.get("paused", False),
+                          tls_endpoint=automatic.get("tlsEndpoint", ""))
+                if mode != "auto-off":
+                    routes = {server: peers(server) for server in routes}
+    if mode == "auto-off":
+        return "已关闭自动连接。"
+
     enrolled = known in records
     host = ip or live_ip or records.get(known, [""])[0]
     try:
@@ -374,37 +872,83 @@ def run(mode, ip=None):
     matches = [server for server, rows in routes.items() if any(p[0] == endpoint for p in rows)]
     online = bool(matches)
     wifi_server = matches[0] if online else (usb_server if device else next(iter(routes)))
+    transport = endpoint
+    automatic_route = None
+    manual_routes = []
+    if automatic.get("enrolled") and enrolled:
+        if mode in ("disconnect", "off"):
+            for server, rows in routes.items():
+                found = auto_route(known, {server: rows}, False, automatic.get("tlsEndpoint", ""))
+                if found:
+                    manual_routes.append(found)
+                elif server in matches:
+                    verified = verify_auto_peer(known, server, endpoint)
+                    if verified:
+                        manual_routes.append((server, endpoint, endpoint, verified, LEGACY_SERVICE))
+            automatic_route = next(iter(manual_routes), None)
+        elif ((mode in ("status", "target") and preferred != "usb" and not automatic.get("paused")
+               and (not device or not online)) or (mode in ("connect", "on") and not ip and not online)):
+            with auto_lock(known):
+                automatic = auto_state(known)
+                enabled = automatic.get("enabled", False)
+                now = time.time()
+                manual = mode in ("connect", "on")
+                paused = automatic.get("paused", False)
+                retry_at = automatic.get("retryAt", 0)
+                previous_endpoint = automatic.get("tlsEndpoint", "")
+                tls_endpoint = previous_endpoint
+                attempt = manual or (enabled and not paused and mode == "status" and now >= retry_at)
+                if manual or not paused:
+                    automatic_route = auto_route(known, routes, attempt, tls_endpoint)
+                if automatic_route:
+                    _, _, resolved, _, service = automatic_route
+                    if service == TLS_SERVICE and ":" in resolved:
+                        tls_endpoint = resolved
+                resumed = manual and paused and automatic_route is not None
+                if (attempt and not manual) or tls_endpoint != previous_endpoint or resumed:
+                    save_auto(known, enabled=enabled, enrolled=True, paused=paused and not automatic_route,
+                              retry_at=now + AUTO_RETRY_SECONDS if attempt else retry_at, tls_endpoint=tls_endpoint)
+        if automatic_route:
+            wifi_server, transport, endpoint, model, _ = automatic_route
+            host = endpoint.split(":")[0] if ":" in endpoint else host
+            online = True
     if mode == "connect" and enrolled and not ip and not device and not online:
         for server in routes:
             found = advertised(server, known)
             if found:
                 host, endpoint, wifi_server = found, address(found), server
                 break
+        transport = endpoint
     if mode == "on":
         if not device or not live_ip:
             raise RuntimeError("请连接 USB、允许调试并接入可信 Wi-Fi。")
         if shell(device, "getprop", "ro.adb.secure", server=usb_server) != "1":
             raise RuntimeError("头显未启用 ADB 身份验证。")
+        if automatic.get("enrolled") and not online and supports_wireless_setup(device, usb_server, model):
+            raise RuntimeError("暂未发现可验证的无线调试服务。请保持 USB 连接，在头显助手中开启无线调试后刷新。")
     elif not enrolled and mode not in ("status", "target"):
         raise RuntimeError("请先用 USB 登记这台头显。")
-    if online and (enrolled or mode == "on"):
+    if online and not automatic_route and (enrolled or mode == "on"):
         try:
             token, remote = identity(endpoint, wifi_server)
             if token != known:
                 raise RuntimeError("无线地址指向其他设备，已停止。")
             model = remote
         except (OSError, RuntimeError, subprocess.SubprocessError):
-            if preferred == "auto" or mode != "status":
+            if mode != "status" or (preferred == "auto" and not automatic.get("enrolled")):
                 raise
             online = False
+    if automatic_route and mode in ("connect", "on"):
+        save(records, known, host, model)
+        return "无线连接已验证，可以拔下 USB 线。"
     if mode == "target":
         if wifi_only:
             if not (online and enrolled):
                 raise RuntimeError("请先连接并验证头显的无线连接。")
-            return known, model, wifi_server, endpoint
+            return known, model, wifi_server, transport
         if not device and not (online and enrolled):
             raise RuntimeError("请先连接并授权目标头显。")
-        return (known, model, usb_server if device else wifi_server, device or endpoint)
+        return (known, model, usb_server if device else wifi_server, device or transport)
     if mode == "status":
         try:
             listening = bool(device and shell(device, "getprop", "service.adb.tcp.port", server=usb_server) == port)
@@ -418,20 +962,38 @@ def run(mode, ip=None):
             if online and enrolled and not device and not ip and records[known][0] != host:
                 save(records, known, host, model)
         name, image = display(model)
-        hint = ("仅有上次记录。若重启后无线调试已关闭，请插 USB 重新开启。"
+        supported = supports_wireless_setup(device, usb_server, model) if device else model == "B3110"
+        package_state = companion_state(device, usb_server, known, supported) if device else "unknown"
+        hint = ("自动连接等待头显发布已授权的无线调试服务。"
+                if enabled and not device and not online and preferred != "usb" else
+                "仅有上次记录。若重启后无线调试已关闭，请插 USB 重新开启。"
                 if enrolled and not device and not online else "")
 
         ready = (bool(device) and not wifi_only) or (preferred != "usb" and online and enrolled)
         return dict(token=known if ready else "", hint=hint, mode=preferred,
                     vendor="quest" if "quest" in model.lower() else "pico", usb=bool(device), online=online and enrolled, listening=listening,
                     endpoint=endpoint, live=bool(live_ip), enrolled=enrolled,
-                    model=name, image=image, updated=cache.stat().st_mtime if cache.exists() else 0)
-    if mode == "disconnect":
+                    model=name, image=image, updated=cache.stat().st_mtime if cache.exists() else 0,
+                    companionState=package_state, communityAvailable=supported,
+                    autoEnabled=enabled, autoActive=enabled and preferred != "usb",
+                    autoAvailable=bool(device and live_ip), autoToken=known if device else "",
+                    autoOffer=bool(device and live_ip and not automatic))
+    has_tls = any(route[4] == TLS_SERVICE for route in manual_routes)
+    if mode == "disconnect" or (mode == "off" and has_tls):
         if online:
-            via(wifi_server, "disconnect", endpoint)
-            if any(p[0] == endpoint for p in peers(wifi_server)):
-                raise RuntimeError("无线连接尚未断开。")
+            links = [(server, target) for server, target, _, _, _ in manual_routes] or [(wifi_server, transport)]
+            with disconnect_lock(known):
+                report_wireless_disconnect(known, links)
+                for server, target in links:
+                    via(server, "disconnect", target)
+            for server, target in links:
+                if any(p[0] == target for p in peers(server)):
+                    raise RuntimeError("无线连接尚未断开。")
+        if mode == "off":
+            return "本机已断开。请在头显开发者设置中关闭无线调试。"
         return "本机已断开，头显仍允许无线调试。"
+    if mode == "off" and automatic.get("enrolled") and not online and not device:
+        return "已停止自动连接。请在头显开发者设置中关闭无线调试。"
     if mode == "off" and device:
         target = device
     else:
@@ -451,8 +1013,11 @@ def run(mode, ip=None):
                 raise
         target = endpoint
     if mode == "off":
-        via(usb_server if device else wifi_server, "-s", target, "usb")
-        time.sleep(2)
+        with disconnect_lock(known):
+            if online:
+                report_wireless_disconnect(known, [(wifi_server, transport)])
+            via(usb_server if device else wifi_server, "-s", target, "usb")
+            time.sleep(2)
         if device:
             if shell(device, "getprop", "service.adb.tcp.port", server=usb_server) not in ("-1", "0"):
                 raise RuntimeError("尚未确认端口关闭。")
@@ -464,12 +1029,13 @@ def run(mode, ip=None):
 
 def main():
     parser = argparse.ArgumentParser(description="PICO 无线调试")
-    parser.add_argument("mode", choices=["on", "off", "connect", "disconnect", "status", "prefer-usb", "prefer-wifi"])
+    parser.add_argument("mode", choices=["on", "off", "connect", "disconnect", "status", "prefer-usb", "prefer-wifi",
+                                         "auto-on", "auto-off", "auto-later", "repair-companion"])
     parser.add_argument("ip", nargs="?")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    if args.ip and args.mode != "connect":
-        parser.error("仅 connect 可指定地址")
+    if args.ip and args.mode not in ("connect", "auto-on", "auto-later", "repair-companion"):
+        parser.error("仅 connect 可指定地址，其他操作仅在 USB 设置时可指定头显凭据")
     result = run(args.mode, args.ip)
     if args.mode == "status":
         if args.json:

@@ -17,8 +17,10 @@ VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "FileDescription" "VR LinkDesk安装向导"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "VR LinkDesk"
+!define MUI_ICON "${PAYLOAD}/runtime/LinkDesk.ico"
+!define MUI_UNICON "${PAYLOAD}/runtime/LinkDesk.ico"
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 VR LinkDesk"
-!define MUI_WELCOMEPAGE_TEXT "通过 USB 或 Wi-Fi 管理 PICO 和 Quest 头显，拖入 APK 或 ZIP 进行安装。$\r$\n$\r$\n通过应用内更新时，安装成功后会自动打开新版。手动安装前请先退出旧版。"
+!define MUI_WELCOMEPAGE_TEXT "通过 USB 或 Wi-Fi 管理 PICO 和 Quest 头显，拖入 APK 或 ZIP 进行安装。$\r$\n$\r$\n如果旧版仍在运行，安装向导会先确认是否退出旧版并继续升级。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
@@ -70,6 +72,34 @@ FunctionEnd
 Var KeepAdb
 Var KeepAdbApi
 Var KeepAdbUsbApi
+
+Function RequireClosedApp
+  ClearErrors
+  File /oname=close_running.exe "${CLOSEHELPER}"
+  ${If} ${Errors}
+    Goto close_check_failed
+  ${EndIf}
+  StrCpy $0 "interactive"
+  IfSilent 0 +2
+  StrCpy $0 "silent"
+  DetailPrint "正在检查运行中的 VR LinkDesk。"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\close_running.exe" "$INSTDIR" "$HWNDPARENT" "$0"' $1
+  ${If} ${Errors}
+    Goto close_check_failed
+  ${EndIf}
+  ${If} $1 == 0
+    Return
+  ${ElseIf} $1 == 1
+    DetailPrint "已取消升级。当前版本尚未改动。"
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+close_check_failed:
+  MessageBox MB_OK|MB_ICONEXCLAMATION "未确认 VR LinkDesk 已退出。请完成或停止当前任务，关闭旧版后重试。当前版本尚未改动。" /SD IDOK
+  SetErrorLevel 2
+  Abort
+FunctionEnd
 
 !macro CheckWritable FILE
   Push "${FILE}"
@@ -145,10 +175,22 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro AppShortcut PATH
+  ClearErrors
+  CreateShortcut "${PATH}" "$INSTDIR\VR LinkDesk.exe" "" "$INSTDIR\runtime\LinkDesk.ico"
+  ${IfNot} ${Errors}
+    ExecWait '"$INSTDIR\VR LinkDesk.exe" --register-shortcut "${PATH}"' $0
+    ${If} $0 != 0
+      DetailPrint "无法注册 VR LinkDesk 快捷方式的任务栏标识。"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 Section "VR LinkDesk（必选）"
   SectionIn RO
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
+  Call RequireClosedApp
   ClearErrors
   File "${PAYLOAD}/runtime/adb.exe"
   File "${PAYLOAD}/runtime/AdbWinApi.dll"
@@ -182,8 +224,9 @@ Section "VR LinkDesk（必选）"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   StrCpy $0 "Uninstall.exe"
   IfErrors install_failed
-  CreateShortcut "$SMPROGRAMS\VR LinkDesk.lnk" "$INSTDIR\VR LinkDesk.exe"
+  !insertmacro AppShortcut "$SMPROGRAMS\VR LinkDesk.lnk"
   WriteRegStr HKCU "${KEY}" "DisplayName" "${APP}"
+  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\runtime\LinkDesk.ico"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -197,9 +240,10 @@ install_failed:
 install_done:
 SectionEnd
 Section "创建桌面快捷方式"
-  CreateShortcut "$DESKTOP\VR LinkDesk.lnk" "$INSTDIR\VR LinkDesk.exe"
+  !insertmacro AppShortcut "$DESKTOP\VR LinkDesk.lnk"
 SectionEnd
 Section "Uninstall"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PicoForge.VRLinkDesk"
   Delete "$SMPROGRAMS\VR LinkDesk.lnk"
   Delete "$DESKTOP\VR LinkDesk.lnk"
   !include "${MANIFEST}"

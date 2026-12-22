@@ -286,6 +286,101 @@ public final class AppCatalog {
     }
 
 
+    private static byte[] clipBytes(java.io.InputStream stream, int limit) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        byte[] buffer = new byte[16384];
+        int n;
+        while ((n = stream.read(buffer)) != -1) {
+            if (bytes.size() + n > limit) throw new java.io.IOException();
+            bytes.write(buffer, 0, n);
+        }
+        if (bytes.size() == 0) throw new java.io.IOException();
+        return bytes.toByteArray();
+    }
+
+    private static String clipboard(Context shell, String mode) throws Exception {
+        android.content.ClipboardManager manager = shell.getSystemService(android.content.ClipboardManager.class);
+        android.content.ContentResolver resolver = shell.getContentResolver();
+        boolean image = mode.endsWith("-image");
+        int limit = image ? 8388608 : 240000;
+        if (mode.startsWith("get-")) {
+            android.content.ClipData clip = manager.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return null;
+            android.content.ClipData.Item item = clip.getItemAt(0);
+            byte[] data;
+            if (image) {
+                android.net.Uri uri = item.getUri();
+                if (uri == null || !"content".equals(uri.getScheme())
+                        || !clip.getDescription().hasMimeType("image/*")) return null;
+                try (java.io.InputStream stream = resolver.openInputStream(uri)) {
+                    data = clipBytes(stream, limit);
+                }
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(data, 0, data.length, options);
+                if (options.outWidth <= 0 || options.outHeight <= 0
+                        || (long)options.outWidth * options.outHeight > 32000000) return null;
+            } else {
+                if (item.getText() == null) return null;
+                data = item.getText().toString().getBytes("UTF-8");
+                if (data.length == 0 || data.length > limit) return null;
+            }
+            return Base64.encodeToString(data, Base64.NO_WRAP);
+        }
+        byte[] data = clipBytes(System.in, limit);
+        if (!image) {
+            String text = new String(data, "UTF-8");
+            manager.setPrimaryClip(android.content.ClipData.newPlainText("LinkDesk", text));
+            android.content.ClipData result = manager.getPrimaryClip();
+            return result != null && text.contentEquals(result.getItemAt(0).getText()) ? "OK" : null;
+        }
+        android.content.ContentValues values = new android.content.ContentValues();
+        values.put("_display_name", "LinkDesk-" + java.util.UUID.randomUUID() + ".png");
+        values.put("mime_type", "image/png");
+        android.net.Uri uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+        if (uri == null) return null;
+        boolean sent = false;
+        try {
+            try (java.io.OutputStream output = resolver.openOutputStream(uri)) {
+                output.write(data);
+            }
+            manager.setPrimaryClip(android.content.ClipData.newUri(resolver, "LinkDesk", uri));
+            android.content.ClipData result = manager.getPrimaryClip();
+            sent = result != null && uri.equals(result.getItemAt(0).getUri());
+            return sent ? "OK" : null;
+        } finally {
+            if (!sent) resolver.delete(uri, null, null);
+        }
+    }
+
+    private static void companionInfo(PackageManager pm) throws Exception {
+        String name = "com.picoforge.linkdesk.companion";
+        android.content.pm.PackageInfo info;
+        try {
+            info = pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_ACTIVITIES);
+        } catch (PackageManager.NameNotFoundException error) {
+            System.out.println("LINKDESK_COMPANION missing");
+            return;
+        }
+        android.content.pm.Signature[] signers = info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
+        if (signers == null || signers.length != 1) return;
+        byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray());
+        boolean spatial = false;
+        boolean main = false;
+        if (info.applicationInfo != null && info.applicationInfo.enabled && info.activities != null) {
+            for (android.content.pm.ActivityInfo activity : info.activities) {
+                if (!activity.enabled || !activity.exported
+                        || pm.getComponentEnabledSetting(new android.content.ComponentName(name, activity.name))
+                                >= PackageManager.COMPONENT_ENABLED_STATE_DISABLED) continue;
+                spatial |= (name + ".SpatialActivity").equals(activity.name);
+                main |= (name + ".MainActivity").equals(activity.name);
+            }
+        }
+        String pin = Base64.encodeToString(digest, Base64.NO_WRAP);
+        System.out.println("LINKDESK_COMPANION " + new JSONObject().put("version", info.getLongVersionCode())
+            .put("certificate", pin).put("spatial", spatial).put("main", main));
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 1 && args[0].equals("--inventory")) {
             inventory(new File("/sdcard").getCanonicalFile(), "", 0,
@@ -301,6 +396,17 @@ public final class AppCatalog {
             return;
         }
         Context context = (Context)thread.getMethod("getSystemContext").invoke(instance);
+        if (args.length == 1 && args[0].equals("--companion")) {
+            companionInfo(context.getPackageManager());
+            return;
+        }
+        if (args.length == 2 && args[0].equals("--clip")) {
+            try {
+                String reply = clipboard(context.createPackageContext("com.android.shell", 0), args[1]);
+                if (reply != null) System.out.println("LINKDESK_CLIP " + reply);
+            } catch (Exception ignored) { /* Never print clipboard contents or URIs. */ }
+            return;
+        }
         Configuration config = new Configuration(context.getResources().getConfiguration());
         config.setLocale(Locale.SIMPLIFIED_CHINESE);
         PackageManager pm = context.createConfigurationContext(config).getPackageManager();
