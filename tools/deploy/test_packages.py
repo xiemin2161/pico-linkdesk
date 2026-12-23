@@ -16,12 +16,16 @@ PACKAGE = "org.example.game"
 OBB = f"main.12.{PACKAGE}.obb"
 
 
-def apk(platform_marker=None, utf8=True, package=PACKAGE, version=None):
+def apk(platform_marker=None, utf8=True, package=PACKAGE, version=None, label=None):
     strings = ["manifest", "package", package]
     if platform_marker:
         strings.extend(("meta-data", "name", packages.ANDROID_NS, platform_marker))
     if version is not None:
+        version_indices = len(strings), len(strings) + 1
         strings.extend((packages.ANDROID_NS, "versionCode"))
+    if label:
+        label_indices = tuple(range(len(strings), len(strings) + 4))
+        strings.extend(("application", packages.ANDROID_NS, "label", label))
     offsets = []
     encoded = bytearray()
     for value in strings:
@@ -53,10 +57,12 @@ def apk(platform_marker=None, utf8=True, package=PACKAGE, version=None):
     if version is not None:
         struct.pack_into("<I", root, 4, 76)
         struct.pack_into("<H", root, 28, 2)
-        root.extend(struct.pack("<IIIHBBI", len(strings)-2, len(strings)-1, none, 8, 0, 16, version))
+        root.extend(struct.pack("<IIIHBBI", *version_indices, none, 8, 0, 16, version))
     xml = pool + root
     if platform_marker:
         xml += element(3, 5, 4, 6) + end(3)
+    if label:
+        xml += element(*label_indices) + end(label_indices[0])
     xml += end(0)
     manifest = struct.pack("<HHI", 3, 8, 8 + len(xml)) + xml
     data = io.BytesIO()
@@ -106,6 +112,14 @@ class PackageTests(unittest.TestCase):
     def run_install(self, path, vendor="pico"):
         return packages.install(path, self.adb, vendor,
                                 lambda *event: self.events.append(event), lambda: self.cancel)
+
+    def test_install_describes_verified_package_and_literal_apk_label(self):
+        path = self.folder / "not-the-app-name.apk"
+        path.write_bytes(apk(label="空间导览"))
+        metadata = []
+        self.assertEqual(packages.install(path, self.adb, "pico", lambda *_: None, lambda: False,
+                                          describe=lambda *data: metadata.append(data)), PACKAGE)
+        self.assertEqual(metadata, [(PACKAGE, "空间导览")])
 
     def test_extracted_folder_with_mac_metadata(self):
         root = self.folder / "解压后的应用 1.0"

@@ -499,8 +499,9 @@ private fun ComputerCard(app: SpatialApplication, computer: ComputerRow, enabled
             }
         }
         val connect = computer.status == "已断开"
-        ConnectionRow(R.drawable.connection_assistant, "头显助手连接", if (connect || computer.status == "等待连接") "未连接" else computer.status) {
-            ActionButton(if (connect) "连接助手" else "断开助手",
+        val waiting = computer.status == "等待连接"
+        ConnectionRow(R.drawable.connection_assistant, "头显助手连接", if (connect) "未连接" else if (waiting) "等待重连" else computer.status) {
+            ActionButton(if (connect) "连接助手" else if (waiting) "停止重试" else "断开助手",
                 if (connect) R.drawable.line_link else R.drawable.link_broken, true) { app.toggleDirect(peer) }
         }
     }

@@ -142,9 +142,9 @@ class CleanupTests(unittest.TestCase):
     def test_protection_does_not_replay_scan_warning(self):
         warning = "系统缓存权限受限，仅检查可写的影音缓存"
         c.write(self.root / "review.json", dict(warning=warning, cacheStatus=warning))
-        for action in ("protect", "unprotect"):
+        for action, expected in (("protect", "锁定成功"), ("unprotect", "解锁成功")):
             result = self.invoke(action, "Download/example.apk")
-            self.assertEqual(result["message"], "文件保护已更新")
+            self.assertEqual(result["message"], expected)
             self.assertEqual(result["warning"], "")
             state = self.invoke("state")
             self.assertEqual(state["warning"], "")

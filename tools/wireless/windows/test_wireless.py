@@ -6,12 +6,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
-with patch.dict(os.environ, {"FORGE_ROOT": str(ROOT)}):
+with patch.dict(os.environ, {"FORGE_ROOT": str(ROOT)}), \
+     patch.object(sys, "path", [str(ROOT / "tools/deploy"), *sys.path]):
     spec = importlib.util.spec_from_file_location("wireless_backend", ROOT / "tools/deploy/wireless.py")
     wireless = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(wireless)
@@ -22,11 +24,29 @@ ENDPOINT = IP + ":5555"
 
 
 class WirelessTests(unittest.TestCase):
+    def test_passive_usb_removal_is_a_completed_check(self):
+        for online in (True, False):
+            steps = wireless.connection_log(False, "未检测到 USB 头显。", online)
+            self.assertEqual([s["code"] for s in steps], [
+                "USB_ABSENT", "WIFI_CONNECTED" if online else "WIFI_DISCONNECTED", "CONNECTION_CHECKED"])
+            self.assertTrue(all(s["state"] == "succeeded" and not s["action"] for s in steps))
+        self.assertEqual(wireless.usb_diagnostic("未检测到 USB 头显。")[0], "USB_NOT_FOUND")
+        self.assertEqual(wireless.connection_log(True, "", False)[0]["code"], "USB_CONNECTED")
+
+    def test_passive_usb_errors_keep_remediation_even_when_wifi_works(self):
+        for hint, code in [("尚未授权", "USB_UNAUTHORIZED"), ("当前离线", "USB_OFFLINE"),
+                           (wireless.MULTIPLE_USB_HEADSETS, "MULTIPLE_USB_HEADSETS"),
+                           ("无法确认是否只有一台", "USB_SELECTION_UNCERTAIN"), ("查询失败", "USB_QUERY_FAILED")]:
+            first, wifi, last = wireless.connection_log(False, hint, True)
+            self.assertEqual((first["code"], wifi["code"], last["state"]), (code, "WIFI_CONNECTED", "failed"))
+            self.assertTrue(first["action"])
+
     def setUp(self):
         self.records = {}
         self.usb = False
         self.online = False
         self.usb_marker = True
+        self.usb_state = "device"
         self.mixed_markers = False
         self.usb_count = 1
         self.serial = "test-serial"
@@ -53,7 +73,7 @@ class WirelessTests(unittest.TestCase):
             if self.usb:
                 for i in range(self.usb_count):
                     marker = " usb:1" if self.usb_marker and (not self.mixed_markers or i == 0) else ""
-                    devices.append(f"usb-device{i} device{marker} model:PICO_4")
+                    devices.append(f"usb-device{i} {self.usb_state}{marker} model:PICO_4")
             if self.online:
                 devices.append(f"{self.network_target} device model:PICO_4")
             return "\n".join(devices)
@@ -71,6 +91,11 @@ class WirelessTests(unittest.TestCase):
         if args[0] == "disconnect":
             self.online = False
             return "disconnected"
+        if args[2:] == ("shell", "settings", "get", "global", "adb_wifi_enabled"):
+            return getattr(self, "wifi_setting", "0")
+        if args[2:] == ("shell", "settings", "put", "global", "adb_wifi_enabled", "0"):
+            self.wifi_setting = "0"
+            return ""
         if args[2] == "install":
             return "Success"
         if args[2] == "tcpip":
@@ -87,6 +112,8 @@ class WirelessTests(unittest.TestCase):
                  "service.adb.tcp.port": self.tcp_port}
         if command == (wireless.IDENTITY_COMMAND,):
             return "\n".join([props[part.split()[1]] for part in command[0].split("; ")[:-1]] + ["END"])
+        if command == (wireless.SPACE_PRO_IDENTITY_COMMAND,):
+            return "\n".join(("BEGIN", self.model, self.manufacturer, self.manufacturer, "1", "END"))
         if command[:1] == ("getprop",):
             return props[command[1]]
         if command[:2] == ("am", "start"):
@@ -161,7 +188,8 @@ class WirelessTests(unittest.TestCase):
 
     def test_wireless_setup_uses_the_complete_connected_bssid_without_scan(self):
         with patch.object(wireless, "verify_auto_peer", return_value="B3110"), \
-             patch.object(wireless, "via", return_value="usb-device0"), \
+             patch.object(wireless, "peers", return_value=[["usb-device0", "device", "usb:1"]]), \
+             patch.object(wireless, "via") as via, \
              patch.object(wireless, "shell", side_effect=lambda device, *args, **kwargs: {
                  ("cmd", "wifi", "status"): 'Wifi is connected to "Test Wifi"\nBSSID: aa:bb:cc:dd:ee:ff',
                  ("pm", "grant", wireless.COMPANION_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS"): "",
@@ -170,6 +198,7 @@ class WirelessTests(unittest.TestCase):
              }[args]), patch.object(wireless.time, "sleep") as sleep:
             wireless.configure_wireless("usb-device0", None, TOKEN)
             sleep.assert_not_called()
+            via.assert_not_called()
 
     def test_wireless_setup_reports_masked_bssid_scan_timeout_explicitly(self):
         with patch.object(wireless, "shell", side_effect=[
@@ -195,8 +224,8 @@ class WirelessTests(unittest.TestCase):
                 }
 
                 def run(argv, **kwargs):
-                    if argv[1:] == ["-d", "get-serialno"]:
-                        return Mock(stdout=b"usb-device0")
+                    if argv[1:] == ["devices", "-l"]:
+                        return Mock(stdout=b"List of devices attached\r\nusb-device0 device usb:1\r\n")
                     command = tuple(argv[4:])
                     commands.append(command)
                     payload = outputs[command]
@@ -217,7 +246,7 @@ class WirelessTests(unittest.TestCase):
 
     def test_wireless_setup_does_not_grant_trust_to_a_changed_access_point(self):
         with patch.object(wireless, "verify_auto_peer", return_value="B3110"), \
-             patch.object(wireless, "via", return_value="usb-device0"), \
+             patch.object(wireless, "peers", return_value=[["usb-device0", "device", "usb:1"]]), \
              patch.object(wireless, "shell", side_effect=[
                  'Wifi is connected to "Test Wifi"\nBSSID: aa:bb:cc:dd:ee:ff',
                  'Wifi is connected to "Test Wifi"\nBSSID: aa:bb:cc:dd:ee:fe',
@@ -230,11 +259,12 @@ class WirelessTests(unittest.TestCase):
         package = "package:" + wireless.COMPANION_PACKAGE
         for version, pin, spatial, expected in (
             (57_002, "trusted", True, "update"),
-            (58_000, "trusted", True, "ready"),
-            (59_000, "trusted", True, "ready"),
+            (72_001, "trusted", True, "update"),
+            (76_000, "trusted", True, "update"),
+            (76_001, "trusted", True, "ready"),
             (48_001, "trusted", False, "update"),
-            (49_000, "untrusted", True, "unknown"),
-            (58_000, "trusted", False, "unknown"),
+            (76_000, "untrusted", True, "unknown"),
+            (76_001, "trusted", False, "unknown"),
         ):
             with self.subTest(expected=expected, version=version, spatial=spatial), \
                  patch.object(wireless, "shell", side_effect=[
@@ -595,6 +625,14 @@ class WirelessTests(unittest.TestCase):
         self.assertFalse(self.online)
         self.assertEqual(self.tcp_port, "5555")
 
+    def test_off_changes_headset_setting_without_local_disconnect(self):
+        self.enrolled()
+        self.usb = True
+        self.wifi_setting = "1"
+        self.run_mode("off")
+        self.assertEqual(self.wifi_setting, "0")
+        self.assertFalse(any(cmd[0] == "disconnect" for cmd in self.commands))
+
     def test_off_checks_usb_listener_is_closed(self):
         self.enrolled()
         self.usb = True
@@ -679,7 +717,28 @@ class WirelessTests(unittest.TestCase):
         self.usb_count = 2
         with self.assertRaisesRegex(RuntimeError, "USB"):
             self.run_mode("on")
+        self.assertNotIn(("-d", "get-serialno"), self.commands)
         self.assertEqual(self.records, {})
+
+    def test_usb_status_provides_diagnostic_without_selecting_inactive_device(self):
+        self.assertIn("未检测到 USB", self.run_mode("status", windows=True)["usbHint"])
+        self.usb = True
+        for state, message in (("unauthorized", "尚未授权"), ("offline", "当前离线")):
+            with self.subTest(state=state):
+                self.usb_state = state
+                status = self.run_mode("status", windows=True)
+                self.assertFalse(status["usb"])
+                self.assertIn(message, status["usbHint"])
+        self.usb_state = "device"
+        self.usb_count = 2
+        emitted = []
+        with patch.object(wireless.events, "_listener", emitted.append), \
+             wireless.events.tracked("连接与配对", "刷新状态"):
+            status = self.run_mode("status", windows=True)
+        self.assertFalse(status["usb"])
+        self.assertIn("多台 USB", status["usbHint"])
+        self.assertIn("MULTIPLE_USB_HEADSETS", [event["code"] for event in emitted])
+        self.assertFalse(any("shell" in command for command in self.commands))
 
     def test_non_pico_device_is_rejected(self):
         self.usb = True

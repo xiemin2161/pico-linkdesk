@@ -110,7 +110,7 @@ def check_latest(current):
     return select_update(release, current)
 
 
-def download(update):
+def download(update, *, progress=None):
     directory = None
     installer = None
     verified = False
@@ -123,9 +123,15 @@ def download(update):
             if response.status != 200:
                 raise UpdateError("未能下载完整的 Windows 安装包。")
             with installer.open("xb") as output:
+                if progress is not None:
+                    progress(0, update.size)
                 for data in response_chunks(response, update.size, 240):
                     output.write(data)
                     digest.update(data)
+                    if progress is not None:
+                        progress(output.tell(), update.size)
+                if progress is not None:
+                    progress(0, None)
                 if output.tell() != update.size or digest.hexdigest() != update.digest:
                     raise UpdateError("安装包大小或 SHA-256 校验不一致，请重新检测更新。")
         verified = True

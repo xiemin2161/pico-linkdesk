@@ -31,7 +31,7 @@ PICO_MARKERS = {
     "pvr.app.type",
 }
 Source = namedtuple("Source", "name path member")
-Build = namedtuple("Build", "source path package split targets version")
+Build = namedtuple("Build", "source path package split targets version label", defaults=("",))
 
 
 def _check_cancelled(cancelled):
@@ -96,6 +96,7 @@ def _manifest(data):
     offset = header
     string = None
     package = None
+    label = ""
     split = None
     depth = 0
     targets = set()
@@ -121,6 +122,8 @@ def _manifest(data):
             fields = set()
             if depth == 0 and package is None and tag == "manifest" and string(namespace) is None:
                 fields = {(None, "package"), (None, "split"), (ANDROID_NS, "versionCode"), (ANDROID_NS, "versionCodeMajor")}
+            elif depth == 1 and tag == "application":
+                fields = {(ANDROID_NS, "label")}
             elif tag in ("uses-feature", "meta-data", "category"):
                 fields = {(ANDROID_NS, "name")}
             for i in range(count if fields else 0):
@@ -146,6 +149,9 @@ def _manifest(data):
                     package = value
                 elif field == (None, "split"):
                     split = value
+                elif field == (ANDROID_NS, "label"):
+                    if value_type == 3 and value and not value.startswith("@"):
+                        label = value
                 elif value in QUEST_MARKERS:
                     targets.add("quest")
                 elif value in PICO_MARKERS:
@@ -158,7 +164,7 @@ def _manifest(data):
         offset = chunk_end
     if depth or not package or not re.fullmatch(PACKAGE_NAME, package):
         raise ValueError
-    return package, split, targets, (None if version is None else (major << 32) | version)
+    return package, split, targets, (None if version is None else (major << 32) | version), label
 
 
 def _inspect_apk(path, source, *, manifest_only=False):
@@ -167,11 +173,11 @@ def _inspect_apk(path, source, *, manifest_only=False):
             info = apk.getinfo("AndroidManifest.xml")
             if info.file_size > MAX_MANIFEST_SIZE:
                 raise ValueError
-            package, split, targets, version = _manifest(apk.read(info))
+            package, split, targets, version, label = _manifest(apk.read(info))
     except (KeyError, ValueError, struct.error, zipfile.BadZipFile, RuntimeError) as exc:
         raise RuntimeError(f"无法读取 APK 的应用清单（{source.name.name}）") from exc
 
-    return Build(source, path, package, split, targets if manifest_only else targets or _named_targets(source.name), version)
+    return Build(source, path, package, split, targets if manifest_only else targets or _named_targets(source.name), version, label)
 
 
 def _named_targets(path):
@@ -610,7 +616,8 @@ def _follow_output(source, output, stage, emit, cancelled, *, resuming=False):
     return result._replace(source=source.source)
 
 
-def _prepare(path, archive, stage, adb, vendor, emit, cancelled, original, follow, storage_target=None):
+def _prepare(path, archive, stage, adb, vendor, emit, cancelled, original, follow,
+             storage_target=None, describe=None):
     if not archive and path.is_dir():
         emit(4, "正在扫描文件夹中的 APK 和数据包")
     sources = _zip_sources(archive) if archive else _local_sources(path)
@@ -640,6 +647,8 @@ def _prepare(path, archive, stage, adb, vendor, emit, cancelled, original, follo
     if vendor == "pico" and len(builds) == 1 and builds[0].targets == {"quest"}:
         source_vendor = "quest"
     build = _select_build(builds, source_vendor)
+    if describe is not None:
+        describe(build.package, build.label)
     if pair and source_vendor != "quest" and pair != path:
         pair = None
     if isinstance(follow, str):
@@ -696,7 +705,7 @@ def _prepare(path, archive, stage, adb, vendor, emit, cancelled, original, follo
     return _install(build, obbs, adb, emit, cancelled, storage_target)
 
 
-def install(path, adb, vendor, emit, cancelled, *, original=False, follow=False, storage_target=None):
+def install(path, adb, vendor, emit, cancelled, *, original=False, follow=False, storage_target=None, describe=None):
     """Install a single APK or an APK and matching OBBs from one ZIP/folder."""
     _check_cancelled(cancelled)
     if vendor not in ("pico", "quest"):
@@ -709,8 +718,8 @@ def install(path, adb, vendor, emit, cancelled, *, original=False, follow=False,
         if path.is_file() and path.suffix.lower() == ".zip":
             with zipfile.ZipFile(path, allowZip64=True) as archive:
                 with tempfile.TemporaryDirectory(prefix="linkdesk-package-") as stage:
-                    return _prepare(path, archive, Path(stage), adb, vendor, emit, cancelled, original, follow, storage_target)
+                    return _prepare(path, archive, Path(stage), adb, vendor, emit, cancelled, original, follow, storage_target, describe)
         with tempfile.TemporaryDirectory(prefix="linkdesk-package-") as stage:
-            return _prepare(path, None, Path(stage), adb, vendor, emit, cancelled, original, follow, storage_target)
+            return _prepare(path, None, Path(stage), adb, vendor, emit, cancelled, original, follow, storage_target, describe)
     except (OSError, ValueError, NotImplementedError, zipfile.BadZipFile) as exc:
         raise RuntimeError("无法读取或解压安装文件") from exc

@@ -536,7 +536,7 @@ def run(folder, token, adb, action, arg=""):
                               and (r["kind"] != "应用缓存" or cache_allowed(r["package"], dict(active=False, size=r["size"]), rules))]
         else:
             rules[:] = [rule for rule in rules if normalized(rule) != normalized(path)]
-        state["message"] = "文件保护已更新"
+        state["message"] = "锁定成功" if action == "protect" else "解锁成功"
     elif action in ("restore", "purge"):
         row = select(state["trash"], arg)
         backup = root / (arg + ".backup")

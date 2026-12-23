@@ -11,10 +11,12 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wireless as w
+import task_events as events
 import device_files
 import cleanup
 from packages import AwaitOutput
@@ -324,6 +326,28 @@ def cache_blocked(package, row, context):
     return ""
 
 
+def record_application(adb, token, package):
+    task = events.current()
+    if task is None or task.category != "应用管理":
+        return
+    task.set_application(package)
+    if task.application and task.application["name"] != package and task.application["name"] and task.application["icon"]:
+        return
+    try:
+        def bounded(*args, **kwargs):
+            return adb(*args, **(kwargs | {"timeout": 8}))
+        text = cleanup.run_catalog(bounded, w.folder, token, package)
+        for line in text.splitlines():
+            if line.startswith("{"):
+                row = json.loads(line)
+                if row.get("package") == package:
+                    task.set_application(package, row.get("name"), row.get("icon"))
+                    break
+    except (OSError, RuntimeError, ValueError, AttributeError, subprocess.SubprocessError):
+        # Metadata is optional. Even restricted catalogs must leave device operations usable.
+        pass
+
+
 def deep(token, package):
     """Open a verified system page only. Never submit an action on the headset."""
     if not token or not cleanup.PACKAGE.fullmatch(package):
@@ -335,6 +359,8 @@ def deep(token, package):
     row = next((json.loads(line) for line in raw.splitlines() if line.startswith("{")), {})
     if row.get("package") != package or type(row.get("cacheSize")) is not int or row["cacheSize"] <= 0:
         raise RuntimeError("未能确认可用缓存，请刷新列表。")
+    if task := events.current():
+        task.set_application(package, row.get("name"), row.get("icon"))
     blocked = cache_blocked(package, row, cache_context(adb, token))
     if blocked:
         raise RuntimeError(blocked)
@@ -423,6 +449,7 @@ def _diagnose(token, package):
     adb = bind(token)[2]
     if package not in user_apps(adb):
         raise RuntimeError("当前设备未列出该应用，请刷新应用列表。")
+    record_application(adb, token, package)
     entry = "未找到桌面或 VR 入口"
     for category, title in (("android.intent.category.LAUNCHER", "有桌面入口"),
                             ("com.picovr.intent.category.VR", "有 VR 入口"),
@@ -456,8 +483,10 @@ def uninstall(token, package):
     adb = bind(token)[2]
     if package not in user_apps(adb):
         raise RuntimeError("只能卸载当前头显上列出的第三方应用。")
-    if "Success" not in adb("uninstall", package):
-        raise RuntimeError("未能确认卸载成功。")
+    record_application(adb, token, package)
+    with events.phase("卸载应用", "APP_UNINSTALL", "正在卸载已核验的应用。", "请刷新应用列表并检查头显连接。"):
+        if "Success" not in adb("uninstall", package):
+            raise RuntimeError("未能确认卸载成功。")
     cleanup.remember_uninstall(w.folder, token, package)
     return {"ok":True}
 
@@ -494,9 +523,22 @@ def thumbs(token, path, *names):
 
 
 def clean(token, action, arg=""):
-    adb = bind(token)[2]
+    # These operations only access the per-headset review.json. cleanup.home
+    # validates the device key, and no transport is passed to local operations.
+    if w.windows and action in ("state", "protect", "unprotect"):
+        adb = None
+    else:
+        with events.phase("核验清理目标", "CLEAN_TARGET", "正在核验空间管理操作的目标头显。", "请检查头显连接。"):
+            adb = bind(token)[2]
     try:
-        return cleanup.run(w.folder, token, adb, action, arg)
+        with events.phase("处理空间任务", "CLEAN_APPLY", "正在执行空间管理操作。",
+                          "请检查空间扫描结果与头显存储状态。"):
+            result = cleanup.run(w.folder, token, adb, action, arg)
+        if result.get("unverified") and (task := events.current()):
+            task.finish("failed", "CLEAN_UNVERIFIED", "无法完整核验空间操作结果。", "请重新扫描头显空间。")
+        if action == "auto" and (result.get("cleanedCount", 0) or result.get("cleanedApps", 0)):
+            events.Task("空间管理", "自动清理头显空间").finish(code="CLEAN_AUTO_DONE", message="已核验自动清理结果。")
+        return result
     except (RuntimeError, OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
         if isinstance(exc, RuntimeError):
             raise
@@ -662,9 +704,12 @@ def _storage_for(adb, target):
 def files(token, action, path, local="", storage="internal"):
     if not token:
         raise RuntimeError("请先选择头显。")
-    adb = bind(token)[2]
-    selected = _storage_for(adb, storage)
-    return device_files.run(adb, action, path, local, selected["root"])
+    with events.phase("核验文件目标", "FILE_TARGET", "正在核验目标头显和存储。",
+                      "请检查连接及选中的存储介质。"):
+        adb = bind(token)[2]
+        selected = _storage_for(adb, storage)
+    with events.phase("处理文件", "FILE_APPLY", "正在处理头显文件。", "请检查文件、连接和可用空间。"):
+        return device_files.run(adb, action, path, local, selected["root"])
 
 
 def clipboard_read(token):
@@ -707,20 +752,31 @@ _APP_FUNCTION_SCREENSHOT = (
 _APP_FUNCTION_SCREENSHOT_DIR = "/sdcard/DCIM/Screenshots"
 
 
-def _app_function_screenshot(adb, *, preserve=False):
+def _app_function_screenshot(adb, *, preserve=False, temporary=False):
     """Capture the headset user view on PICO ROMs that protect SurfaceFlinger."""
     # The ROM only publishes the screenshot artifact after its display is awake.
     # Match the PICO CLI preflight without exposing any captured content.
-    adb("shell", "cmd", "power", "wakeup", verify=True, timeout=10)
-    time.sleep(.3)
-    before = set(str(adb("shell", "ls", "-1", _APP_FUNCTION_SCREENSHOT_DIR,
-                         verify=True, timeout=10)).splitlines())
+    if not temporary:
+        adb("shell", "cmd", "power", "wakeup", verify=True, timeout=10)
+        time.sleep(.3)
+    limit = 5 if temporary else 15
+    metadata_timeout = 5 if temporary else 10
+
+    def listing():
+        if temporary:
+            result = adb("shell", f"if [ -d {_APP_FUNCTION_SCREENSHOT_DIR} ]; then "
+                         f"ls -1 {_APP_FUNCTION_SCREENSHOT_DIR}; fi", verify=True, timeout=metadata_timeout)
+        else:
+            result = adb("shell", "ls", "-1", _APP_FUNCTION_SCREENSHOT_DIR, verify=True, timeout=metadata_timeout)
+        return set(str(result).splitlines())
+
+    before = listing()
     created = set()
     retained = None
     try:
         raw = adb("shell", "cmd", "app_function", "execute-app-function",
                   "--package", "com.pico.assistant", "--function", _APP_FUNCTION_SCREENSHOT,
-                  "--parameters", "{}", "--timeout-duration", "15", verify=True, timeout=20)
+                  "--parameters", "{}", "--timeout-duration", str(limit), verify=True, timeout=limit + 5)
         try:
             response = json.loads(str(raw))
             result = response["androidAppfunctionsReturnValue"][0]
@@ -732,51 +788,56 @@ def _app_function_screenshot(adb, *, preserve=False):
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise RuntimeError("头显未返回可用画面。") from exc
 
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + limit
         while time.monotonic() < deadline:
-            listing = set(str(adb("shell", "ls", "-1", _APP_FUNCTION_SCREENSHOT_DIR,
-                                  verify=True, timeout=10)).splitlines())
-            candidates = sorted(name for name in listing - before
+            candidates = sorted(name for name in listing() - before
                                 if re.fullmatch(r"Screenshot_[0-9.\-]+\.jpe?g", name, re.IGNORECASE))
             created.update(candidates)
+            if temporary and len(created) > 1:
+                raise RuntimeError("头显同时保存了多张截图，请重试实时画面。")
             if candidates:
                 remote = _APP_FUNCTION_SCREENSHOT_DIR + "/" + candidates[-1]
                 try:
                     size = int(str(adb("shell", "stat", "-c", "%s", remote,
-                                       verify=True, timeout=10)).strip())
+                                       verify=True, timeout=metadata_timeout)).strip())
                 except (TypeError, ValueError, RuntimeError, OSError, subprocess.SubprocessError):
                     size = 0
                 if size > 0:
-                    image = adb("exec-out", "cat", remote, verify=True, timeout=15)
+                    image = adb("exec-out", "cat", remote, verify=True, timeout=limit)
                     if isinstance(image, (bytes, bytearray)) and image.startswith(b"\xff\xd8"):
-                        retained = remote
-                        return bytes(image), remote
-                    raise RuntimeError("头显返回的画面格式无效。")
+                        if not temporary or (len(image) == size and image.endswith(b"\xff\xd9")):
+                            retained = remote
+                            return bytes(image), "" if temporary else remote
+                    if not temporary:
+                        raise RuntimeError("头显返回的画面格式无效。")
             time.sleep(.2)
         raise RuntimeError("头显未返回画面文件。")
     finally:
         try:
-            listing = set(str(adb("shell", "ls", "-1", _APP_FUNCTION_SCREENSHOT_DIR,
-                                  verify=True, timeout=10)).splitlines())
-            created.update(name for name in listing - before
+            created.update(name for name in listing() - before
                            if re.fullmatch(r"Screenshot_[0-9.\-]+\.jpe?g", name, re.IGNORECASE))
         except (RuntimeError, OSError, subprocess.SubprocessError):
             pass
-        for name in created:
+        for name in created if not temporary or len(created) == 1 else ():
             remote = _APP_FUNCTION_SCREENSHOT_DIR + "/" + name
-            if preserve or remote == retained:
+            if preserve or (not temporary and remote == retained):
                 continue
             try:
-                adb("shell", "rm", "-f", remote, timeout=10)
+                adb("shell", "rm", "-f", remote, timeout=metadata_timeout)
             except (RuntimeError, OSError, subprocess.SubprocessError):
                 pass
 
 
+def _screenshot_lock(key):
+    return w.file_lock(w.folder / ("screenshot-" + key + ".lock"))
+
+
 def qr(token, *, preserve=False):
-    adb = bind(token)[2]
+    key, _, adb = bind(token)
     cleanup_path = ""
     try:
-        image, cleanup_path = _app_function_screenshot(adb, preserve=True) if preserve else _app_function_screenshot(adb)
+        with _screenshot_lock(key):
+            image, cleanup_path = _app_function_screenshot(adb, preserve=preserve)
     except (RuntimeError, OSError, subprocess.SubprocessError):
         try:
             # Older firmware has no App Function. Keep the legacy PNG route as a fallback.
@@ -790,6 +851,102 @@ def qr(token, *, preserve=False):
 
 def capture(token):
     return qr(token, preserve=True)
+
+
+def _preview_png(image):
+    return (isinstance(image, bytes) and image.startswith(b"\x89PNG\r\n\x1a\n")
+            and image.endswith(b"IEND\xaeB`\x82"))
+
+
+def _black_preview_png(image):
+    # An opaque black RGB/RGBA image has zero RGB residuals for every PNG row filter.
+    # Limit the check to small files so colorful frames never need a second full decode.
+    if len(image) < 33 or len(image) > 32768 or image[24:26] not in (b"\x08\x02", b"\x08\x06") or image[28] != 0:
+        return False
+    width = int.from_bytes(image[16:20], "big")
+    height = int.from_bytes(image[20:24], "big")
+    channels = 4 if image[25] == 6 else 3
+    stride = 1 + width * channels
+    if width < 1 or height < 1 or stride * height > 30 * 1024 * 1024:
+        return False
+    offset = 8
+    idat = bytearray()
+    while offset + 12 <= len(image):
+        length = int.from_bytes(image[offset:offset+4], "big")
+        if length > len(image) - offset - 12:
+            return False
+        if image[offset+4:offset+8] == b"IDAT":
+            idat.extend(image[offset+8:offset+8+length])
+        offset += length + 12
+    try:
+        data = zlib.decompressobj().decompress(idat, stride * height + 1)
+    except zlib.error:
+        return False
+    return len(data) == stride * height and all(
+        not data[row+1+channel:row+stride:channels].strip(b"\0")
+        for row in range(0, len(data), stride) for channel in range(3))
+
+
+def _spatial_preview(adb, use_stdout=True):
+    if use_stdout:
+        try:
+            image = adb("exec-out", "screencap", "--spatial", "--size", "640x360", "-p", verify=True, timeout=5)
+            # Some PICO ROMs append this status line to the PNG on stdout.
+            suffix = b"Spatial capture succeeded, raw image written to stdout.\n"
+            if isinstance(image, bytes) and image.endswith(suffix):
+                image = image[:-len(suffix)]
+            if _preview_png(image):
+                return image, True
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            pass
+    path = "/data/local/tmp/linkdesk-preview-" + uuid.uuid4().hex + ".png"
+    try:
+        adb("shell", "screencap", "--spatial", "--size", "1280x720", "-p", path, verify=True, timeout=5)
+        return adb("exec-out", "cat", path, verify=True, timeout=5), False
+    finally:
+        try:
+            adb("shell", "rm", "-f", path, timeout=5)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            pass
+
+
+def live_frames(token, stop):
+    native_in_progress = False
+    spatial_stdout = True
+    key, kind, adb = bind(token, lambda: stop.is_set() and not native_in_progress)
+    mode = "spatial" if kind == "pico" else "standard"
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            if mode == "native":
+                with _screenshot_lock(key):
+                    if stop.is_set():
+                        return
+                    # Complete the ROM capture and remove its gallery artifact before closing.
+                    native_in_progress = True
+                    try:
+                        image, _ = _app_function_screenshot(adb, temporary=True)
+                    finally:
+                        native_in_progress = False
+            else:
+                if mode == "spatial":
+                    image, spatial_stdout = _spatial_preview(adb, spatial_stdout)
+                else:
+                    image = adb("exec-out", "screencap", "-p", verify=True, timeout=5)
+                if not _preview_png(image) or (kind == "pico" and _black_preview_png(image)):
+                    raise RuntimeError("头显未返回可用画面。")
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            if stop.is_set():
+                return
+            if mode != "standard":
+                mode = "native" if mode == "spatial" else "standard"
+                continue
+            raise RuntimeError("无法读取实时画面，请检查头显连接并保持唤醒。") from None
+        if stop.is_set():
+            return
+        yield image
+        interval = 1.25 if mode == "native" else .1
+        stop.wait(max(0, interval - (time.monotonic() - started)))
 
 
 def _pico_record(adb, root):
@@ -837,7 +994,10 @@ def recording(token, session, action):
     _, kind, adb = bind(token)
     root = "/data/local/tmp/linkdesk-" + session
     if action == "stop":
-        adb("shell", f"for i in 1 2 3 4 5; do [ -d {root} ] && break; sleep 1; done; touch {root}/stop", verify=True, timeout=10)
+        with events.phase("请求停止录制", "RECORD_STOP", "正在向已核验的头显请求停止录制。",
+                          "请检查头显连接后重试。"):
+            adb("shell", f"for i in 1 2 3 4 5; do [ -d {root} ] && break; sleep 1; done; touch {root}/stop",
+                verify=True, timeout=10)
         return {"ok": True}
     # The shell only signals its own child. A lost connection cannot redirect a stop.
     command = (f"mkdir -m 700 {root} && cd {root} || exit 1; "
@@ -845,11 +1005,13 @@ def recording(token, session, action):
                "while kill -0 $pid 2>/dev/null; do "
                "if [ -f stop ]; then kill -INT $pid; break; fi; sleep 1; done; wait $pid")
     native = kind == "pico" and adb("shell", "dumpsys app_function | grep SystemControlStartScreenRecordingImpl >/dev/null && echo yes || true", verify=True, timeout=10) == "yes"
-    if native:
-        remote = _pico_record(adb, root)
-    else:
-        adb("shell", command, verify=True, timeout=200)
-        remote = root + "/clip.mp4"
+    with events.phase("录制头显画面", "RECORD_CAPTURE", "正在录制头显画面。", "请检查头显连接和录制状态。"):
+        if native:
+            remote = _pico_record(adb, root)
+        else:
+            adb("shell", command, verify=True, timeout=200)
+            remote = root + "/clip.mp4"
+    events.step("保存录屏", "running", "RECORD_SAVE", "正在传输和核验录屏文件。")
     size = int(adb("shell", "stat", "-c", "%s", remote, verify=True, timeout=10))
     folder = Path.home() / ("Videos" if w.windows else "Movies") / "VR LinkDesk"
     folder.mkdir(parents=True, exist_ok=True)
@@ -863,6 +1025,7 @@ def recording(token, session, action):
     import os
     os.link(partial, path)
     partial.unlink()
+    events.step("保存录屏", "succeeded", "RECORD_SAVED", "已核验完整录屏并保存到本机。")
     try:
         adb("shell", "rm", "-f", root + "/stop", *([] if native else [remote]), verify=True, timeout=10)
         adb("shell", "rmdir", root, verify=True, timeout=10)
@@ -883,11 +1046,21 @@ def qr_cleanup(token, path):
 def install(token, path, emit, cancelled, *, original=False, resume=None, storage="internal"):
     import packages
     committing = False
+    phase = None
 
     def report(percent, message):
-        nonlocal committing
+        nonlocal committing, phase
         if percent >= 78:
             committing = True
+        next_phase = ("确认安装", "PACKAGE_VERIFY", "正在核对头显安装结果。") if percent >= 95 else (
+            ("安装 APK", "PACKAGE_APK", "正在安装 APK。") if percent >= 78 else
+            ("传输与校验", "PACKAGE_TRANSFER", "正在传输和校验安装数据。") if percent >= 14 else
+            ("准备安装包", "PACKAGE_PREPARE", "正在检查安装包和配套数据。"))
+        if phase != next_phase and percent < 100:
+            if phase:
+                events.step(phase[0], "succeeded", phase[1] + "_DONE", "该阶段已完成。")
+            phase = next_phase
+            events.step(phase[0], "running", phase[1], phase[2])
         emit(percent, message)
 
     _, vendor, adb = bind(token, lambda: not committing and cancelled())
@@ -895,11 +1068,48 @@ def install(token, path, emit, cancelled, *, original=False, resume=None, storag
     kwargs = dict(original=original, follow=resume or True)
     if selected["id"] != "internal":
         kwargs["storage_target"] = selected
-    return packages.install(path, adb, vendor, report, cancelled, **kwargs)
+    if task := events.current():
+        kwargs["describe"] = task.set_application
+    try:
+        result = packages.install(path, adb, vendor, report, cancelled, **kwargs)
+    except AwaitOutput:
+        if task := events.current():
+            task.finish("cancelled", "PACKAGE_CONVERSION_REQUIRED", "需要转换安装包。",
+                        "完成转换后重新添加安装包。")
+        raise
+    except Exception:
+        if task := events.current():
+            if cancelled():
+                task.finish("cancelled", "PACKAGE_CANCELLED", "安装已取消。")
+            elif phase:
+                task.emit(phase[0], "failed", phase[1] + "_FAILED", "该安装阶段未完成。",
+                          "请检查头显连接、安装包及存储空间。", terminal=True)
+        raise
+    if phase:
+        events.step(phase[0], "succeeded", phase[1] + "_DONE", "该阶段已完成。")
+    if task and isinstance(result, str):
+        record_application(adb, token, result)
+    return result
+
+
+DESK_TASKS = {
+    "uninstall": ("应用管理", "卸载头显应用"), "diagnose": ("应用管理", "检查应用"), "deep": ("应用管理", "深度检查应用"),
+    "clipboard-read": ("其他", "读取头显剪贴板"), "clipboard-write": ("其他", "写入头显剪贴板"),
+    "capture": ("截图、录屏与投屏", "头显截图"), "recording": ("截图、录屏与投屏", "头显录制"),
+    "qr": ("截图、录屏与投屏", "读取头显二维码"), "clear-screenshots": ("截图、录屏与投屏", "清理截图"),
+    "clear-recordings": ("截图、录屏与投屏", "清理录屏"), "test-awake": ("其他", "设置头显常亮"),
+}
 
 
 def main(op, *args):
-    if op in ("install", "install-original"):
+    if op == "live":
+        stop = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        for image in live_frames(*args, stop):
+            sys.stdout.buffer.write(len(image).to_bytes(4, "big"))
+            sys.stdout.buffer.write(image)
+            sys.stdout.buffer.flush()
+    elif op in ("install", "install-original"):
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         def report(percent, message):
@@ -912,8 +1122,8 @@ def main(op, *args):
             if (len(args) == 3 and isinstance(args[2], str)
                     and (args[2] == "internal" or args[2].startswith(("tf-", "otg-")))):
                 resume, storage = None, args[2]
-            install(*args[:2], report, stop.is_set, original=op == "install-original",
-                    resume=resume, storage=storage)
+            events.execute("应用管理", "安装头显应用", install, *args[:2], report, stop.is_set,
+                           original=op == "install-original", resume=resume, storage=storage)
         except AwaitOutput as pending:
             if stop.is_set():
                 raise RuntimeError("安装已取消")
@@ -927,7 +1137,12 @@ def main(op, *args):
                     "capture":capture,"recording":recording,"qr":qr,"qr-cleanup":qr_cleanup,
                     "capture-plan":capture_plan,"clear-screenshots":clear_screenshots,
                     "clear-recordings":clear_recordings,"directories":directories}
-        result = handlers[op](*args)
+        task = DESK_TASKS.get(op)
+        if op == "files" and len(args) > 1 and args[1] not in ("list", "tree"):
+            task = ("文件管理", "操作头显文件")
+        elif op == "clean" and len(args) > 1 and args[1] not in ("state", "auto"):
+            task = ("空间管理", "管理头显空间")
+        result = events.execute(*task, handlers[op], *args) if task else handlers[op](*args)
         print(json.dumps(result, ensure_ascii=False))
         return result
 

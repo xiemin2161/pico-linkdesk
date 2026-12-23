@@ -13,23 +13,27 @@ VR LinkDesk 是用于 Mac 和 Windows 的 PICO / Quest 头显管理工具，提�
 
 [自动无线调试](#首次配对与无线调试) · [读取头显二维码与双向剪贴板](#二维码剪贴板与录屏)
 
-## 下载 0.72.1
+## 下载 0.83.3
 
 | 平台 | 安装包 |
 | --- | --- |
-| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.72.1.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.72.1/VR-LinkDesk-macOS-arm64-0.72.1.dmg) |
-| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.72.1-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.72.1/VR-LinkDesk-Windows-x64-0.72.1-Setup.exe) |
-| PICO 空间版头显助手 | [VR-LinkDesk-PICO-arm64-0.72.1.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.72.1/VR-LinkDesk-PICO-arm64-0.72.1.apk) |
+| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.83.3.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.3/VR-LinkDesk-macOS-arm64-0.83.3.dmg) |
+| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.83.3-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.3/VR-LinkDesk-Windows-x64-0.83.3-Setup.exe) |
+| PICO 空间版头显助手 | [VR-LinkDesk-PICO-arm64-0.83.3.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.3/VR-LinkDesk-PICO-arm64-0.83.3.apk) |
 
-也可查看 [0.72.1 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.72.1)。电脑端通过 USB 连接后会检查内置头显助手，缺少时自动安装；APK 通常不用手动下载。
+也可查看 [0.83.3 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.83.3)。电脑端通过 USB 连接后会检查内置头显助手，缺少时自动安装；APK 通常不用手动下载。
 
 SHA-256：
 
-- Mac DMG：136328518a63323c85bdd5e9d1affe83a5d79ccdee426aa1ef69ed4798919930
-- Windows 安装包：503b4e756120d19bd6b29d0cca54070f118f8df9034555966d8eb7f650380e8e
-- PICO 助手 APK：244a627030e7b5cdc6d5044e333e89402286071490209248b8aba561c8add8ad
+- Mac DMG：9c4e1ba654979966470e0861c0e56c07c1795edf76af4711f4f8df869d674c1d
+- Windows 安装包：416421469a0da9c7976621af26194ab8669df3021ea0bc2aa9a13beabbc8d05a
+- PICO 助手 APK：ba9327c41028144cfc15df865f106664effc4af60951c5b5f588c29be5a7c424
 
-0.72.1 Mac DMG 使用 Apple Development 签名，不是 Developer ID 签名，也未经 Apple 公证。Gatekeeper 可能阻止它在未信任该开发证书的 Mac 上启动；此包用于获授权的开发验证环境。请保持 macOS 安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+0.83.3 Mac DMG 使用 Apple Development 签名，不是 Developer ID 签名，也未经 Apple 公证。Gatekeeper 可能阻止它在未信任该开发证书的 Mac 上启动；此包用于获授权的开发验证环境。请保持 macOS 安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+
+[查看完整更新日志](CHANGELOG.md) · [下载 SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.3/SHA256SUMS.txt)
+
+以下 Windows 设备页使用模拟设备数据。Mac 截图取自 0.72.1，部分布局和名称已有调整。
 
 ## 首次配对与无线调试
 
@@ -42,6 +46,10 @@ SHA-256：
 自动开启无线调试适用于 PICO Space Pro OS 6.3.1。头显助手不会自行随头显开机启动。其他头显的无线调试方式取决于型号和系统。无线 ADB 流量未加密，请只在可信局域网使用，不要将调试端口暴露到公网。更多步骤见[使用与排障](docs/使用与排障.md)。
 
 ## 设备连接
+
+启动后默认打开「我的设备」。顶部显示头显型号、连接方式、电量和存储空间，「应用管理」也会显示同一组信息。点击 Mac 菜单栏或右键点击 Windows 托盘中的头显图标即可查看设备摘要。USB 或 Wi-Fi 任一接通时图标为绿色，均未连接时为红色。
+
+![Windows 无线调试详情](docs/screenshots/0.83.3/windows-device.png)
 
 「我的设备」分别显示 USB 调试、电脑与头显配对、Wi-Fi 无线调试和头显助手连接状态。USB 与 Wi-Fi 同时可用时优先使用 USB；拔线后可切换到已核验的 Wi-Fi 连接。多台电脑可分别配对，头显助手中可以查看并管理每台电脑的状态。
 
@@ -81,17 +89,19 @@ SHA-256：
 
 ## 二维码、剪贴板与录屏
 
+Mac 版可通过 PICO 网页投屏查看实时画面。使用已认证的头显助手地址或手动输入投屏地址后，可在电脑上保存 PNG 截图和 MP4 录屏。退出实时画面时会先保存录屏，再尝试结束投屏。
+
 「其他功能」中的二维码入口会读取并显示头显当前画面里的二维码。请先在头显上打开并展示二维码，再在电脑端开始读取；电脑端不会从本地图片生成二维码。
 
 双向剪贴板可在头显和电脑之间传递文本。Mac 还支持发送图片到头显，头显会保留图片副本。该页也能查看头显截图和录屏；录屏时长上限为 3 分钟。清除电脑文件会将本工具文件移入废纸篓，清除头显截图或录屏则会永久删除匹配到的 PICO 系统文件，请在确认前核对位置和数量。
 
 ![Mac 二维码与剪贴板入口](docs/screenshots/0.72.1/mac-clipboard.png)
 
-## 任务记录与设置
+## 操作日志与设置
 
-任务记录用于查看应用安装等操作的处理结果。Mac 可在设置中选择是否在本机保留最近 100 条记录。
+在「操作日志」中，可按分类和「全部结果」「成功」「失败」组合筛选。右上角的「清空日志」会清除所有分类中已结束的本机记录，即使当前只查看某一类。进行中的任务和确认期间新增的记录会保留。
 
-设置提供版本检查、开机启动、关闭窗口后的运行方式以及平台相关的权限和依赖信息。0.72.1 将无线连接操作留在「我的设备」的 Wi-Fi 行，展开后可查看并复制无线地址、查看地址来源、设置自动重连。连接状态下的「断开连接」只断开本机 Wi-Fi；「关闭无线调试」会关闭自动重连，系统配对的头显仍需在头显开发者设置中关闭无线调试。
+设置提供版本检查、开机启动、关闭窗口后的运行方式以及平台相关的权限和依赖信息。无线连接操作位于「我的设备」的 Wi-Fi 行，展开后可查看并复制无线地址、查看地址来源、设置自动重连。连接状态下的「断开连接」只断开本机 Wi-Fi；「关闭无线调试」会关闭自动重连，系统配对的头显仍需在头显开发者设置中关闭无线调试。
 
 ![Mac 设置页](docs/screenshots/0.72.1/mac-settings.png)
 

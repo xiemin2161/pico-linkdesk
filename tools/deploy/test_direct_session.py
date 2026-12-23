@@ -71,6 +71,31 @@ class PairingTests(unittest.TestCase):
                     d.launch(None,"usb","a","192.168.1.1","pin","token")
                 run.assert_not_called()
 
+    def test_unpair_disconnects_only_bound_wifi_and_pauses_enabled_preference(self):
+        token = "a" * 64
+        target = "192.168.1.8:39212"
+        other = "192.168.1.9:5555"
+        rows = {5037: [["USB123", "device"], [other, "device"]], 5040: [[target, "device"]]}
+        with patch.object(d, "CONFIG") as config, patch.object(d.w, "auto_lock", return_value=nullcontext()), patch.object(
+                d.w, "auto_state", return_value=dict(enrolled=True, enabled=True, tlsEndpoint=target)), patch.object(
+                d.w, "save_auto") as save, patch.object(d.w, "local_servers", return_value=[5037]), patch.object(
+                d.w, "recorded_network_server", return_value=5040), patch.object(
+                d.w, "server_devices", side_effect=rows.get), patch.object(d.w, "identity",
+                side_effect=lambda serial, port: (token if serial == target else "b"*64, "PICO")) as identify, patch.object(
+                d.w, "via") as adb:
+            config.read_text.return_value = json.dumps(dict(headsetToken=token))
+            session = d.Session()
+            with self.assertRaisesRegex(RuntimeError, "仍在连接"):
+                session.handle("unpair")
+            config.unlink.assert_not_called()
+            adb.assert_called_once_with(5040, "disconnect", target)
+            save.assert_called_once_with(token, enabled=True, enrolled=True, paused=True, tls_endpoint=target)
+            self.assertEqual(identify.call_count, 2)
+            adb.side_effect = lambda server, op, serial: rows.pop(server)
+            session.handle("unpair")
+            config.unlink.assert_called_once()
+            self.assertEqual(len(rows[5037]), 2)
+
     def test_unpair_stops_listener(self):
         with patch.object(d,"CONFIG") as config, patch.object(d,"identity", return_value=("cert","key","pin")), patch.object(d,"Bridge") as bridge:
             config.read_text.return_value='{"host":"192.168.1.2","token":"test"}'
@@ -103,6 +128,95 @@ class PairingTests(unittest.TestCase):
             session.deadline = 0
             self.assertTrue(session.handle("status")["paired"])
             self.assertEqual(original, d.CONFIG.read_bytes())
+
+    def test_usb_receipt_confirms_same_attempt_without_marking_lan_online(self):
+        import tempfile
+        from pathlib import Path
+        headset = "a" * 64
+        pin = "b" * 64
+        emitted = []
+        with tempfile.TemporaryDirectory(dir=os.getenv("LINKDESK_TEST_WORK")) as directory, \
+             patch.object(d.events, "_listener", emitted.append), \
+             patch.object(d, "HOME", Path(directory)), patch.object(d, "CONFIG", Path(directory) / "peer.json"), \
+             patch.object(d, "verified_usb", return_value=(5037, "usb", "192.168.1.2")), \
+             patch.object(d, "identity", return_value=("cert", "key", pin)), \
+             patch.object(d, "Bridge", return_value=Mock()) as bridge, patch.object(d, "launch"), \
+             patch.object(d.w, "run", return_value=(headset, "B3110", 5037, "usb")) as run, \
+             patch.object(d.w, "verify_auto_peer", return_value="B3110") as verify, \
+             patch.object(d.w, "confirm_pairing", side_effect=[False, True]) as receipt:
+            bridge.return_value.status.return_value = {"online": False}
+            session = d.Session()
+            session.handle("pair", token=headset)
+            original = dict(session.pending)
+            self.assertTrue(session.handle("status", usbToken="d" * 64)["awaitingConfirmation"])
+            run.assert_not_called()
+            self.assertTrue(session.handle("status", usbToken=headset)["awaitingConfirmation"])
+            self.assertFalse(d.CONFIG.exists())
+            receipt.assert_called_once_with(5037, "usb", pin, original["token"])
+            session.handle("status", usbToken=headset)
+            self.assertEqual(receipt.call_count, 1)
+            session.pairing_usb_retry_at = 0
+            state = session.handle("status", usbToken=headset)
+            self.assertTrue(state["paired"])
+            self.assertFalse(state["awaitingConfirmation"])
+            self.assertFalse(state["online"])
+            self.assertIn("助手直连尚未建立", state["pairingHint"])
+            self.assertEqual(json.loads(d.CONFIG.read_bytes()), original)
+            verify.assert_called_with(headset, 5037, "usb")
+            with self.assertRaisesRegex(RuntimeError, "助手未连接"):
+                session.handle("list")
+            bridge.return_value.status.return_value = {"online": True}
+            self.assertTrue(session.handle("status")["online"])
+            bridge.return_value.list.assert_not_called()
+            paired = [event for event in emitted if event["task"] == "电脑与头显配对"]
+            stages = {event["stage"]: event for event in paired}
+            self.assertEqual(stages["启动助手服务"]["code"], "PAIR_LISTENER_READY")
+            self.assertEqual(stages["等待头显同意"]["code"], "PAIR_USB_CONFIRMED")
+            self.assertEqual(stages["等待头显同意"]["state"], "succeeded")
+            self.assertEqual(sum(event["terminal"] for event in paired), 1)
+
+    def test_usb_receipt_is_not_requested_for_changed_untrusted_or_expired_device(self):
+        headset = "a" * 64
+        with patch.object(d, "CONFIG") as config, patch.object(d.w, "run") as route, \
+             patch.object(d.w, "verify_auto_peer", return_value="") as verify, \
+             patch.object(d.w, "confirm_pairing") as receipt:
+            config.is_file.return_value = False
+            session = d.Session()
+            session.pending = dict(headsetToken=headset, token="b" * 64, host="192.168.1.2")
+            session.bridge = Mock()
+            session.bridge.status.return_value = {"online": False}
+            session.deadline = d.time.monotonic() + 180
+            route.return_value = ("c" * 64, "B3110", 5037, "different")
+            self.assertTrue(session.handle("status", usbToken=headset)["awaitingConfirmation"])
+            verify.assert_not_called()
+            session.pairing_usb_retry_at = 0
+            route.return_value = (headset, "B3110", 5037, "usb")
+            self.assertTrue(session.handle("status", usbToken=headset)["awaitingConfirmation"])
+            verify.assert_called_once_with(headset, 5037, "usb")
+            session.deadline = 0
+            self.assertIn("未收到本次配对确认", session.handle("status", usbToken=headset)["pairingHint"])
+            receipt.assert_not_called()
+            config.unlink.assert_not_called()
+
+    def test_usb_receipt_uses_separate_confirmation_action_with_no_raw_token(self):
+        import hashlib
+        import hmac
+        import subprocess
+        pin, secret = "a" * 64, "b" * 64
+        nonce = "01" * 32
+        proof = hmac.new(secret.encode(), f"VRLinkDeskPairingConfirmation/v1\n{pin}\n{nonce}".encode(),
+                         hashlib.sha256).hexdigest()
+        with patch.object(d.w.os, "urandom", return_value=b"\x01" * 32), \
+             patch.object(d.w, "companion_command", return_value=subprocess.CompletedProcess([], 0,
+                          b"Broadcast completed: result=1\r\n")) as command:
+            self.assertTrue(d.w.confirm_pairing(5037, "usb", pin, secret))
+            server, target, args = command.call_args.args
+            self.assertEqual((server, target), (5037, "usb"))
+            self.assertIn(f".PAIRING_CONFIRMATION -n {d.w.COMPANION_PACKAGE}/.WirelessHeartbeat", args)
+            self.assertIn(f"--es pin {pin} --es nonce {nonce} --es proof {proof}", args)
+            self.assertNotIn(secret, args)
+            command.return_value.stdout = b"Broadcast completed: result=0\n"
+            self.assertFalse(d.w.confirm_pairing(5037, "usb", pin, secret))
 
 
 class WirelessHeartbeatTests(unittest.TestCase):

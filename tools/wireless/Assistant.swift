@@ -50,16 +50,22 @@ private enum NetworkSettings {
     }
 }
 
+struct ConnectionLogStep: Decodable {
+    let stage, state, code, message, action: String
+}
+
 struct Link: Decodable {
+    var connectionLog: [ConnectionLogStep]?
     var usb = false, online = false, listening = false, endpoint = "", live = false, enrolled = false, updated = 0.0
     var model = "", image = ""
-    var token: String?, vendor: String?, hint: String?, mode: String?
+    var token: String?, vendor: String?, hint: String?, usbHint: String?, mode: String?
     var autoEnabled: Bool?, autoAvailable: Bool?, autoOffer: Bool?, autoActive: Bool?
     var communityAvailable: Bool?
     var autoToken: String?
     var companionState: String?
     var target: String? { (online || usb) && token?.isEmpty == false ? token : nil }
     var usbConnected: Bool { usb && target != nil }
+    var usbHelp: String { usb ? "USB 调试已授权。" : usbHint ?? "使用 USB 数据线连接头显。" }
     var wifiConnected: Bool { online && target != nil }
     var canConnect: Bool { usb ? live : enrolled && !endpoint.isEmpty }
     var title: String {
@@ -150,8 +156,139 @@ struct Job: Identifiable {
     }
 }
 
+struct RecordedApplication: Codable, Equatable {
+    let package: String
+    var name: String
+    var icon: String
+
+    var valid: Bool {
+        guard package.utf8.count <= 255,
+              package.range(of:#"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$"#,options:.regularExpression) != nil,
+              name.count <= 120, !name.unicodeScalars.contains(where:{ CharacterSet.controlCharacters.contains($0) }),
+              icon.utf8.count <= 65536 else { return false }
+        if icon.isEmpty { return true }
+        guard let bytes = Data(base64Encoded:icon), bytes.count >= 33,
+              Array(bytes.prefix(8)) == [137,80,78,71,13,10,26,10],
+              Array(bytes[8..<12]) == [0,0,0,13],
+              Array(bytes[12..<16]) == [73,72,68,82] else { return false }
+        let width = bytes[16..<20].reduce(0) { ($0 << 8) | Int($1) }
+        let height = bytes[20..<24].reduce(0) { ($0 << 8) | Int($1) }
+        return (1...128).contains(width) && (1...128).contains(height)
+    }
+
+    func fillingMissing(from other: RecordedApplication?) -> RecordedApplication {
+        guard let other, other.package == package else { return self }
+        return RecordedApplication(package:package,name:name.isEmpty ? other.name : name,icon:icon.isEmpty ? other.icon : icon)
+    }
+}
+
+struct TaskRecordEvent: Codable {
+    let id, taskId, category, task, stage, state, code, message, action: String
+    let at, startedAt: Double
+    let elapsedMs: Int
+    let terminal: Bool
+    var application: RecordedApplication? = nil
+
+    var safe: Bool {
+        let categories = ["连接与配对", "应用管理", "文件管理", "空间管理", "截图与录制", "截图、录屏与投屏", "更新与设置", "其他"]
+        let fields = [task, stage, message, action]
+        let sensitive = #"(?i)(https?://|(?:[a-z]:\\\\)|/(?:Users|Volumes|home|data|sdcard)/|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[a-f0-9]{48,}\b)"#
+        return id.range(of:#"^[0-9a-f]{32}$"#,options:.regularExpression) != nil &&
+            taskId.range(of:#"^[0-9a-f]{32}$"#,options:.regularExpression) != nil &&
+            categories.contains(category) && ["running","succeeded","failed","cancelled"].contains(state) &&
+            code.range(of:#"^[A-Z0-9_]{1,64}$"#,options:.regularExpression) != nil &&
+            fields.allSatisfy { $0.count <= 240 && $0.range(of:sensitive,options:.regularExpression) == nil } &&
+            at.isFinite && startedAt.isFinite && at >= startedAt && elapsedMs >= 0 &&
+            (application?.valid ?? true)
+    }
+}
+
 struct Record: Codable, Identifiable {
-    let id: UUID, date: Date, name: String, result: String
+    let id: UUID, date: Date, name: String
+    var result: String
+    var category: String? = nil
+    var taskId: String? = nil
+    var events: [TaskRecordEvent]? = nil
+    var application: RecordedApplication? = nil
+    var logOutcome: String {
+        if let last = events?.last { return last.terminal ? last.state : "running" }
+        if result.contains("取消") { return "cancelled" }
+        if result.contains("失败") || result.contains("错误") || result.contains("未完成") { return "failed" }
+        return ["成功","完成","已卸载"].contains(where:result.contains) ? "succeeded" : "failed"
+    }
+
+    var recordCategory: String { category == "截图与录制" ? "截图、录屏与投屏" : category ?? "应用管理" }
+}
+
+struct NativeTaskRecord {
+    let id = UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
+    let startedAt = Date().timeIntervalSince1970
+    let category, title: String
+}
+
+enum AudioInputPolicy {
+    static func enabled(explicit:Bool?, lockedUID:String?, monitoring:Bool, protection:Bool, reconnect:Bool) -> Bool {
+        explicit ?? ((lockedUID?.isEmpty == false) || monitoring || protection || reconnect)
+    }
+}
+
+enum TaskRecordStore {
+    static func backfill(_ history:inout [Record], from snapshots:[RecordedApplication]) -> Bool {
+        var known: [String:RecordedApplication] = [:]
+        for app in snapshots + history.compactMap(\.application) where app.valid {
+            if let previous = known[app.package] { known[app.package] = previous.fillingMissing(from:app) }
+            else { known[app.package] = app }
+        }
+        var changed = false
+        for index in history.indices where history[index].recordCategory == "应用管理" {
+            let package = history[index].application?.package ?? history[index].name
+            guard let knownApp = known[package] else { continue }
+            let merged = history[index].application?.fillingMissing(from:knownApp) ?? knownApp
+            if history[index].application != merged { history[index].application = merged; changed = true }
+        }
+        return changed
+    }
+
+    static func merge(_ incoming:[TaskRecordEvent], into history:inout [Record]) -> Bool {
+        var changed = false
+        for event in incoming.sorted(by:{ $0.at < $1.at }) where event.safe {
+            if let index = history.firstIndex(where:{ $0.taskId == event.taskId }) {
+                var record = history.remove(at:index)
+                var events = record.events ?? []
+                guard !events.contains(where:{ $0.id == event.id }) else { history.insert(record,at:index); continue }
+                events.append(event)
+                events.sort { $0.at < $1.at }
+                record.events = Array(events.suffix(80))
+                if let newest = events.reversed().compactMap(\.application).first {
+                    let earlier = events.reversed().compactMap(\.application).dropFirst()
+                    record.application = earlier.reduce(newest) { $0.fillingMissing(from:$1) }.fillingMissing(from:record.application)
+                }
+                record.result = events.last?.message ?? event.message
+                history.insert(record,at:0)
+            } else {
+                var record = Record(id:UUID(),date:Date(timeIntervalSince1970:event.startedAt),name:event.task,result:event.message)
+                record.category = event.category
+                record.taskId = event.taskId
+                record.events = [event]
+                record.application = event.application
+                history.insert(record,at:0)
+            }
+            changed = true
+        }
+        if changed { history = Array(history.prefix(100)); _ = backfill(&history,from:[]) }
+        return changed
+    }
+}
+
+enum TaskEventInbox {
+    static let directory: URL? = {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("VRLinkDesk-events-" + UUID().uuidString, isDirectory:true)
+        do {
+            try FileManager.default.createDirectory(at:url,withIntermediateDirectories:false,
+                attributes:[.posixPermissions:0o700])
+            return url
+        } catch { return nil }
+    }()
 }
 
 struct CleanupItem: Decodable, Identifiable {
@@ -360,14 +497,17 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
     private let limit: Int64
     private let output: FileHandle?
     private let completion: CheckedContinuation<Data,Error>
+    private let progress: (@Sendable (Int64,Int64?) -> Void)?
     private var received: Int64 = 0
+    private var expected: Int64?
     private var data = Data()
     private var failure: Error?
 
-    init(hosts:Set<String>, limit:Int64, output:FileHandle?, completion:CheckedContinuation<Data,Error>) {
+    init(hosts:Set<String>, limit:Int64, output:FileHandle?, progress:(@Sendable (Int64,Int64?) -> Void)?, completion:CheckedContinuation<Data,Error>) {
         self.hosts = hosts
         self.limit = limit
         self.output = output
+        self.progress = progress
         self.completion = completion
     }
 
@@ -377,13 +517,13 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
         return hosts.contains(host)
     }
 
-    static func fetch(_ url:URL, hosts:Set<String>, limit:Int64, output:FileHandle? = nil) async throws -> Data {
+    static func fetch(_ url:URL, hosts:Set<String>, limit:Int64, output:FileHandle? = nil, progress:(@Sendable (Int64,Int64?) -> Void)? = nil) async throws -> Data {
         guard allowed(url,hosts:hosts) else { throw UpdateError("更新下载地址无效。") }
         return try await withCheckedThrowingContinuation { continuation in
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = 30
             configuration.timeoutIntervalForResource = 420
-            let delegate = UpdateTransfer(hosts:hosts,limit:limit,output:output,completion:continuation)
+            let delegate = UpdateTransfer(hosts:hosts,limit:limit,output:output,progress:progress,completion:continuation)
             let session = URLSession(configuration:configuration,delegate:delegate,delegateQueue:nil)
             var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData)
             request.setValue("VR-LinkDesk",forHTTPHeaderField:"User-Agent")
@@ -408,6 +548,8 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
             completionHandler(.cancel)
             return
         }
+        expected = response.expectedContentLength > 0 ? response.expectedContentLength : nil
+        progress?(received,expected)
         completionHandler(.allow)
     }
 
@@ -417,6 +559,7 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
             guard received <= limit else { throw UpdateError("更新下载超出大小限制。") }
             if let output { try output.write(contentsOf:chunk) }
             else { data.append(chunk) }
+            progress?(received,expected)
         } catch {
             failure = error
             dataTask.cancel()
@@ -603,7 +746,7 @@ private struct LinkDeskUpdate {
         try helper.run()
     }
 
-    func install() async throws -> ManualInstall? {
+    func install(progress:@escaping @Sendable (Int64,Int64?) -> Void = { _,_ in }) async throws -> ManualInstall? {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent("vr-linkdesk-\(UUID().uuidString)",isDirectory:true)
         try files.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
@@ -620,12 +763,13 @@ private struct LinkDeskUpdate {
         }
         let output = try FileHandle(forWritingTo:image)
         do {
-            _ = try await UpdateTransfer.fetch(url,hosts:Self.assetHosts,limit:size,output:output)
+            _ = try await UpdateTransfer.fetch(url,hosts:Self.assetHosts,limit:size,output:output,progress:progress)
             try output.close()
         } catch {
             try? output.close()
             throw error
         }
+        progress(0,nil)
         try validateImage(image)
         var disk: String?
         defer {
@@ -805,13 +949,17 @@ final class Model: ObservableObject {
             return
         }
         converterUpdateBusy = true
+        let record = beginRecordedTask("更新与设置","检查 overport 更新")
+        recordTaskStep(record,stage:"检查版本",state:"running",code:"CONVERTER_CHECKING",message:"正在检查更新。")
         Task { @MainActor in
             defer { converterUpdateBusy = false }
             do {
                 converterUpdate = try await LinkDeskUpdate.latest(current:current,converter:true)
                 converterVersionAtCheck = current
+                recordTaskStep(record,stage:"检查版本",state:"succeeded",code:"CONVERTER_CHECKED",message:converterUpdate == nil ? "当前已是最新版本。" : "发现可用更新。",terminal:true)
                 toast(converterUpdate.map { "发现 overport 新版本 \($0.version)" } ?? "overport 当前已是最新版本")
             } catch {
+                recordTaskStep(record,stage:"检查版本",state:"failed",code:"CONVERTER_CHECK_FAILED",message:"无法完成更新检查。",action:"请检查网络后重试。",terminal:true)
                 toast((error as? UpdateError)?.reason ?? "无法检查 overport 更新，请稍后重试。",error:true)
             }
         }
@@ -821,6 +969,8 @@ final class Model: ObservableObject {
         guard !converterUpdateBusy, let current = converterVersion, current == converterVersionAtCheck,
               let update = converterUpdate else { return }
         converterUpdateBusy = true
+        let record = beginRecordedTask("更新与设置","更新 overport")
+        recordTaskStep(record,stage:"下载并验证",state:"running",code:"CONVERTER_INSTALLING",message:"正在下载、验证并准备安装。")
         toast("正在下载并验证 overport \(update.version)。",info:true)
         Task { @MainActor in
             defer { converterUpdateBusy = false }
@@ -831,12 +981,15 @@ final class Model: ObservableObject {
                 switch result {
                 case .installed(let backup):
                     converterUpdate = nil
+                    recordTaskStep(record,stage:"安装更新",state:"succeeded",code:"CONVERTER_INSTALLED",message:"更新已安装。",terminal:true)
                     toast("overport 已更新至 \(update.version)。回退副本保存在 \(backup.deletingLastPathComponent().path)。")
                 case .manual(let app,let reason):
                     NSWorkspace.shared.activateFileViewerSelecting([app])
+                    recordTaskStep(record,stage:"安装更新",state:"succeeded",code:"CONVERTER_MANUAL_REQUIRED",message:"更新已准备好，等待手动安装。",action:"请按提示手动安装。",terminal:true)
                     toast("\(reason)已在访达定位校验过 SHA-256、应用标识和版本的新版。请保留旧版后手动更新。",info:true)
                 }
             } catch {
+                recordTaskStep(record,stage:"下载并安装",state:"failed",code:"CONVERTER_INSTALL_FAILED",message:"更新未能完成。",action:"请检查网络和安装权限后重试。",terminal:true)
                 toast((error as? UpdateError)?.reason ?? "无法下载或验证 overport 更新，请稍后重试。",error:true)
             }
         }
@@ -844,32 +997,62 @@ final class Model: ObservableObject {
 
     @Published private(set) var checkingUpdate = false
     @Published private(set) var installingUpdate = false
+    @Published private(set) var updateProgress: Double?
+    private var updateProgressID: UUID?
     @Published private(set) var updateVersion: String?
     @Published private(set) var installedUpdateVersion: String?
     @Published private(set) var recoveringMicrophone = false
     @Published private(set) var restartingWand = false
-    @Published private(set) var protectionDetail = "等待检测 PICO 互联静音"
-    private func recordProtection(_ message:String) {
-        protectionDetail = Date().formatted(date:.omitted,time:.standard) + "  " + message
-        Logger(subsystem:"com.picoforge.wireless",category:"microphone").notice("收音保护：\(message,privacy:.public)")
+    @Published private(set) var audioInputEnabled = AudioInputPolicy.enabled(
+        explicit:UserDefaults.standard.object(forKey:"audioInputEnabled") as? Bool,
+        lockedUID:UserDefaults.standard.string(forKey:"lockedInputUID"),
+        monitoring:UserDefaults.standard.bool(forKey:"monitorInputLevel"),
+        protection:UserDefaults.standard.bool(forKey:"protectInput"),
+        reconnect:UserDefaults.standard.bool(forKey:"reconnectWandInStandby"))
+    @Published private var savedProtection = UserDefaults.standard.bool(forKey:"protectInput")
+    @Published private var savedWandReconnect = UserDefaults.standard.bool(forKey:"reconnectWandInStandby")
+    var protectionOn:Bool {
+        get { audioInputEnabled && savedProtection }
+        set {
+            guard audioInputEnabled else { return }
+            savedProtection = newValue
+            UserDefaults.standard.set(newValue,forKey:"protectInput")
+            syncProtection()
+        }
     }
+    var reconnectWandInStandby:Bool {
+        get { protectionOn && savedWandReconnect }
+        set {
+            guard protectionOn else { return }
+            savedWandReconnect = newValue
+            UserDefaults.standard.set(newValue,forKey:"reconnectWandInStandby")
+            syncProtection()
+        }
+    }
+    private let protection = InputProtection()
     private var lastWandAttempt = Date.distantPast
-    @Published var microphoneDevices: [MicrophoneDevice] = MicrophoneRecovery.devices()
-    @Published var selectedMicrophoneID: String = UserDefaults.standard.string(forKey:"selectedMicrophoneID") ?? ""
+    private func syncProtection() {
+        let active = audioInputEnabled && protectionOn
+        protection.watch(active ? selectedInput : nil, enabled:active,
+                         reconnect:active && reconnectWandInStandby)
+    }
+    @Published var microphoneDevices: [MicrophoneDevice] = []
+    @Published var selectedMicrophoneID: String = UserDefaults.standard.string(forKey:"selectedMicrophoneID") ?? "" {
+        didSet { if oldValue != selectedMicrophoneID { syncProtection() } }
+    }
     @Published var microphoneVolume: Double = 0
-    @Published var protectionOn = UserDefaults.standard.bool(forKey:"protectInput")
-    @Published var reconnectWandInStandby = UserDefaults.standard.bool(forKey:"reconnectWandInStandby")
     @Published var inputMuted:Bool?
     @Published var volumeSupported = false
     @Published private(set) var lockedInputUID = UserDefaults.standard.string(forKey:"lockedInputUID")
-    var inputLocked:Bool { lockedInputUID != nil }
+    @Published private(set) var inputLockAnimationSerial = 0
+    var inputLocked:Bool { audioInputEnabled && lockedInputUID != nil }
     private var lockMonitor:Timer?
     private var lockWarning:String?
     private var lastSwitch = Date.distantPast
-    private let protection = InputProtection()
     private var volumeAdjustmentReport:AudioChangeReport?
     let inputLevelMeter = LiveMeter()
-    @Published private(set) var levelMonitoring = UserDefaults.standard.bool(forKey:"monitorInputLevel")
+    @Published private var savedLevelMonitoring = UserDefaults.standard.bool(forKey:"monitorInputLevel")
+    var levelMonitoring:Bool { audioInputEnabled && savedLevelMonitoring }
     @Published private(set) var levelMonitorStatus = "监测已关闭"
     private var levelMonitorTimer:Timer?
     private var levelMonitorDeviceID:String?
@@ -878,7 +1061,7 @@ final class Model: ObservableObject {
     private var levelHealth = InputLevelHealth()
 
     func lockInput(_ enabled:Bool) {
-        guard !recoveringMicrophone else { return }
+        guard audioInputEnabled, !recoveringMicrophone else { return }
         if enabled {
             guard let device = selectedInput else { toast("请先选择已连接的输入设备",error:true); return }
             lockedInputUID = device.key
@@ -886,6 +1069,7 @@ final class Model: ObservableObject {
             lockedInputUID = nil
         }
         UserDefaults.standard.set(lockedInputUID,forKey:"lockedInputUID")
+        inputLockAnimationSerial += 1
         configureInputLock()
     }
 
@@ -893,7 +1077,7 @@ final class Model: ObservableObject {
         lockMonitor?.invalidate()
         lockWarning = nil
         lastSwitch = .distantPast
-        guard inputLocked else { return }
+        guard audioInputEnabled, inputLocked else { return }
         enforceInputLock()
         lockMonitor = Timer.scheduledTimer(withTimeInterval:2,repeats:true) { [weak self] _ in
             self?.enforceInputLock()
@@ -901,7 +1085,7 @@ final class Model: ObservableObject {
     }
 
     private func enforceInputLock() {
-        guard let key = lockedInputUID else { return }
+        guard audioInputEnabled, let key = lockedInputUID else { return }
         func warn(_ reason:String) {
             if lockWarning != reason { toast(reason,error:true); lockWarning = reason }
         }
@@ -916,28 +1100,26 @@ final class Model: ObservableObject {
         catch { warn("暂时无法切回锁定的麦克风，正在重试") }
     }
     private var audioObserver:AudioObjectPropertyListenerBlock?
+    private var defaultInputObserver:AudioObjectPropertyListenerBlock?
     var selectedInput:MicrophoneDevice? { microphoneDevices.first { $0.key == selectedMicrophoneID } }
 
-    func startProtection() {
-        guard audioObserver == nil else { return }
+    func startAudioInput() {
+        guard audioInputEnabled, audioObserver == nil else { return }
         AudioSystemNotifications.configure { [weak self] message in self?.toast(message,info:true) }
-        if levelMonitoring { startLevelMonitorTimer() }
         protection.stateChanged = { [weak self] device,value in
-            guard let self, self.selectedInput == device else { return }
+            guard let self, self.audioInputEnabled, self.selectedInput == device else { return }
             self.inputMuted = value
         }
+        protection.notify = { [weak self] message,failed in
+            guard let self, self.audioInputEnabled, self.protectionOn else { return }
+            self.toast(message,error:failed,info:!failed)
+        }
         protection.interrupted = { [weak self] device,pid,valid,report in
-            guard let self, self.selectedInput == device, self.protectionOn else { return }
-            guard Date().timeIntervalSince(self.lastWandAttempt) > 10 else {
-                self.recordProtection("已解除静音，刚刚尝试过重连，未重复操作")
-                return
-            }
+            guard let self, self.audioInputEnabled, self.protectionOn, self.reconnectWandInStandby,
+                  self.selectedInput == device, valid(), Date().timeIntervalSince(self.lastWandAttempt) > 10 else { return }
             self.restoreWand(previous:pid,valid:valid,report:report)
         }
-        protection.notify = { [weak self] message,failed in
-            self?.recordProtection(message)
-            self?.toast(message,error:failed)
-        }
+        if levelMonitoring { startLevelMonitorTimer() }
         refreshMicrophoneDevices()
         if inputLocked { configureInputLock() }
         let block:AudioObjectPropertyListenerBlock = { [weak self] _,_ in self?.refreshMicrophoneDevices() }
@@ -945,16 +1127,37 @@ final class Model: ObservableObject {
         var prop = AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDevices,mScope:kAudioObjectPropertyScopeGlobal,mElement:0)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),&prop,.main,block)
         prop.mSelector = kAudioHardwarePropertyDefaultInputDevice
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),&prop,.main) { [weak self] _,_ in
+        let defaultBlock:AudioObjectPropertyListenerBlock = { [weak self] _,_ in
             self?.enforceInputLock()
         }
+        defaultInputObserver = defaultBlock
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),&prop,.main,defaultBlock)
     }
 
-    func syncProtection() {
-        UserDefaults.standard.set(protectionOn,forKey:"protectInput")
-        protection.watch(selectedInput, enabled:protectionOn)
-        refreshMicrophoneMetrics()
+    func setAudioInputEnabled(_ enabled:Bool) {
+        guard enabled != audioInputEnabled, !recoveringMicrophone else { return }
+        audioInputEnabled = enabled
+        UserDefaults.standard.set(enabled,forKey:"audioInputEnabled")
+        if enabled { startAudioInput(); return }
+        syncProtection()
+        lockMonitor?.invalidate(); lockMonitor = nil
+        levelMonitorTimer?.invalidate(); levelMonitorTimer = nil
+        AudioSystemNotifications.disable()
+        var prop = AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDevices,mScope:kAudioObjectPropertyScopeGlobal,mElement:0)
+        if let audioObserver { AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),&prop,.main,audioObserver) }
+        audioObserver = nil
+        prop.mSelector = kAudioHardwarePropertyDefaultInputDevice
+        if let defaultInputObserver { AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),&prop,.main,defaultInputObserver) }
+        defaultInputObserver = nil
+        volumeAdjustmentReport = nil
+        monitorAnnouncedDeviceID = nil
+        levelHealthDeviceID = nil
+        pollInputLevel()
+        microphoneDevices = []
+        inputMuted = nil
+        volumeSupported = false
     }
+
     private var availableUpdate: LinkDeskUpdate?
     private var checkedOnStart = false
     var canInstallUpdate: Bool { !working && jobs.isEmpty && !loadingApps && !polling && !readingInfo && busy.isEmpty && queued == nil }
@@ -962,6 +1165,7 @@ final class Model: ObservableObject {
     private(set) var updateAnimationStart = Date()
 
     func refreshMicrophoneDevices() {
+        guard audioInputEnabled else { return }
         let devices = MicrophoneRecovery.devices()
         microphoneDevices = devices
         if let lockedInputUID {
@@ -972,18 +1176,19 @@ final class Model: ObservableObject {
             UserDefaults.standard.set(selectedMicrophoneID,forKey:"selectedMicrophoneID")
         }
         syncProtection()
+        refreshMicrophoneMetrics()
     }
 
     func unmuteInput() {
-        guard let device = selectedInput else { return }
+        guard audioInputEnabled, let device = selectedInput else { return }
         let wasMuted = MicrophoneRecovery.muted(device.id) == true
         let accepted = MicrophoneRecovery.unmute(device)
         DispatchQueue.main.asyncAfter(deadline:.now()+0.15) { [weak self] in
+            guard let self, self.audioInputEnabled, self.selectedInput == device else { return }
             if wasMuted && accepted && MicrophoneRecovery.uid(device.id) == device.key &&
                 MicrophoneRecovery.muted(device.id) == false {
                 AudioChangeReport().record("mute:\(device.id)","\(device.name) 输入静音",from:"开",to:"关")
             }
-            guard let self, self.selectedInput == device else { return }
             self.refreshMicrophoneMetrics()
             if !accepted || self.inputMuted != false {
                 self.toast("未能解除静音，请检查输入设备",error:true)
@@ -994,6 +1199,7 @@ final class Model: ObservableObject {
     }
 
     func refreshMicrophoneMetrics(includeVolume:Bool = true) {
+        guard audioInputEnabled else { return }
         guard let device = selectedInput else { inputMuted = nil; volumeSupported = false; return }
         let level = MicrophoneRecovery.volume(device.id)
         volumeSupported = level != nil
@@ -1002,7 +1208,7 @@ final class Model: ObservableObject {
     }
 
     func setMicrophoneVolume(_ value: Double) {
-        guard let device = selectedInput, MicrophoneRecovery.uid(device.id) == device.key,
+        guard audioInputEnabled, let device = selectedInput, MicrophoneRecovery.uid(device.id) == device.key,
               MicrophoneRecovery.setVolume(id:device.id,value:Float32(value),
                                             report:volumeAdjustmentReport ?? AudioChangeReport()) else {
             toast("无法设置输入音量",error:true)
@@ -1020,14 +1226,15 @@ final class Model: ObservableObject {
     }
 
     func setLevelMonitoring(_ enabled:Bool) {
-        levelMonitoring = enabled
+        guard audioInputEnabled else { return }
+        savedLevelMonitoring = enabled
         UserDefaults.standard.set(enabled,forKey:"monitorInputLevel")
         if enabled {
             startLevelMonitorTimer()
             if AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
                 AVCaptureDevice.requestAccess(for:.audio) { granted in
                     DispatchQueue.main.async {
-                        guard self.levelMonitoring else { return }
+                        guard self.audioInputEnabled, self.levelMonitoring else { return }
                         self.pollInputLevel()
                         if !granted { self.toast("请在系统设置中允许 VR LinkDesk 访问麦克风。",info:true) }
                     }
@@ -1045,6 +1252,7 @@ final class Model: ObservableObject {
     }
 
     private func startLevelMonitorTimer() {
+        guard audioInputEnabled else { return }
         if levelMonitorTimer == nil {
             let timer = Timer(timeInterval:1,repeats:true) { [weak self] _ in self?.pollInputLevel() }
             RunLoop.main.add(timer,forMode:.common)
@@ -1062,11 +1270,11 @@ final class Model: ObservableObject {
             levelMonitorDeviceID = uid
             inputLevelMeter.monitor(uid)
         }
-        guard levelMonitoring, AVCaptureDevice.authorizationStatus(for:.audio) == .authorized,
+        guard audioInputEnabled, levelMonitoring, AVCaptureDevice.authorizationStatus(for:.audio) == .authorized,
               !recoveringMicrophone else {
             monitor(nil)
             levelHealth = InputLevelHealth()
-            setStatus(!levelMonitoring ? "监测已关闭" :
+            setStatus(!audioInputEnabled || !levelMonitoring ? "监测已关闭" :
                       recoveringMicrophone ? "操作期间暂停监测" : "需要麦克风权限")
             return
         }
@@ -1106,10 +1314,11 @@ final class Model: ObservableObject {
                   inputLevelMeter.lastReading == nil ? "正在启动电平监测" : "正在监测输入电平"))
     }
 
-    @Published private(set) var accessibilityAllowed = WandRecovery.authorized()
+    @Published private(set) var accessibilityAllowed = false
     private var permissionChecked = false
 
     func checkAccessibility(startup:Bool = false) {
+        guard audioInputEnabled else { return }
         let allowed = WandRecovery.authorized()
         if accessibilityAllowed != allowed { accessibilityAllowed = allowed }
         guard startup, !permissionChecked else { return }
@@ -1159,16 +1368,15 @@ final class Model: ObservableObject {
         }
     }
 
-    func restoreWand(previous:pid_t? = nil, valid: @escaping () -> Bool = { true },report:AudioChangeReport = AudioChangeReport()) {
-        guard !recoveringMicrophone, !restartingWand else { return }
+    func restoreWand(previous:pid_t? = nil, valid:@escaping () -> Bool = { true }, report:AudioChangeReport = AudioChangeReport()) {
+        guard audioInputEnabled, !recoveringMicrophone, !restartingWand else { return }
         guard let selected = selectedInput, MicrophoneRecovery.uid(selected.id) == selected.key,
-              MicrophoneRecovery.muted(selected.id) == false, (MicrophoneRecovery.volume(selected.id) ?? 0)>0 else {
+              MicrophoneRecovery.muted(selected.id) == false, (MicrophoneRecovery.volume(selected.id) ?? 0) > 0 else {
             toast("请确认所选设备未静音且输入音量大于零",error:true)
             return
         }
         checkAccessibility()
-        if !accessibilityAllowed {
-            recordProtection("未获得辅助功能权限，无法重连魔杖")
+        guard accessibilityAllowed else {
             toast("请在辅助功能中允许 VR LinkDesk 后重试",info:true)
             return
         }
@@ -1176,14 +1384,13 @@ final class Model: ObservableObject {
         restartingWand = true
         recoveringMicrophone = true
         pollInputLevel()
-        let allowStandby = previous != nil && reconnectWandInStandby
-        if previous == nil { toast("正在重连魔杖收音…",info:true) }
+        toast("正在重连魔杖收音…",info:true)
         DispatchQueue.global(qos:.userInitiated).async {
             let result = Result {
-                try WandRecovery.restart(selected,previous:previous,allowStandby:allowStandby,report:report) {
+                try WandRecovery.restart(selected,previous:previous,allowStandby:previous != nil,report:report) {
                     DispatchQueue.main.sync {
-                        self.selectedInput == selected && valid() && (previous == nil || self.protectionOn) &&
-                            (!allowStandby || self.reconnectWandInStandby)
+                        self.audioInputEnabled && self.selectedInput == selected && valid() &&
+                            (previous == nil || (self.protectionOn && self.reconnectWandInStandby))
                     }
                 }
             }
@@ -1193,15 +1400,10 @@ final class Model: ObservableObject {
                 self.pollInputLevel()
                 self.refreshMicrophoneMetrics()
                 switch result {
-                case .success(.forwarding):
-                    self.recordProtection("魔杖转发已重连，等待语音验证")
-                    self.toast("已重连魔杖转发，请讲话验证收音")
-                case .success(.standby):
-                    self.recordProtection("魔杖接收已重连，当前待机")
-                    self.toast("已重连魔杖接收，请按魔杖语音键",info:true)
-                case .success(.skipped): self.recordProtection("未确认原接收仍开启或符合重连条件，未操作魔杖")
+                case .success(.forwarding): self.toast("已重连魔杖转发，请讲话验证收音")
+                case .success(.standby): self.toast("已重连魔杖接收，请按魔杖语音键",info:true)
+                case .success(.skipped): self.toast("未确认魔杖接收状态，未执行重连。",info:true)
                 case .failure(let error):
-                    self.recordProtection(error.localizedDescription)
                     if report.hasChanges { report.record("wand-recovery","",to:error.localizedDescription) }
                     self.toast(error.localizedDescription,error:true)
                 }
@@ -1210,7 +1412,7 @@ final class Model: ObservableObject {
     }
 
     func recoverMicrophone() {
-        guard !recoveringMicrophone else { return }
+        guard audioInputEnabled, !recoveringMicrophone else { return }
         guard let device = microphoneDevices.first(where: { $0.key == selectedMicrophoneID }) else {
             toast("麦克风恢复失败，请先选择输入设备。",error:true)
             return
@@ -1248,6 +1450,8 @@ final class Model: ObservableObject {
         }
         updateAnimationStart = Date()
         checkingUpdate = true
+        let record = manual ? beginRecordedTask("更新与设置","检查应用更新") : nil
+        if let record { recordTaskStep(record,stage:"检查版本",state:"running",code:"UPDATE_CHECKING",message:"正在检查应用更新。") }
         Task { @MainActor in
             defer { checkingUpdate = false }
             do {
@@ -1256,8 +1460,10 @@ final class Model: ObservableObject {
                 let update = try await result
                 availableUpdate = update
                 updateVersion = update?.version
+                if let record { recordTaskStep(record,stage:"检查版本",state:"succeeded",code:"UPDATE_CHECKED",message:update == nil ? "当前已是最新版本。" : "发现可用更新。",terminal:true) }
                 if manual { toast(update.map { "发现新版本 v\($0.version)" } ?? "当前已是最新版本") }
             } catch {
+                if let record { recordTaskStep(record,stage:"检查版本",state:"failed",code:"UPDATE_CHECK_FAILED",message:"无法完成更新检查。",action:"请检查网络后重试。",terminal:true) }
                 if manual { toast((error as? UpdateError)?.reason ?? "无法检查 GitHub 更新，请稍后重试。",error:true) }
             }
         }
@@ -1267,12 +1473,26 @@ final class Model: ObservableObject {
         guard canInstallUpdate, !checkingUpdate, let update = availableUpdate else { return }
         updateAnimationStart = Date()
         installingUpdate = true
+        updateProgress = nil
+        let progressID = UUID()
+        updateProgressID = progressID
+        let reportProgress: @MainActor @Sendable (Int64,Int64?) -> Void = { [weak self] received,total in
+            guard let self, self.updateProgressID == progressID, self.installingUpdate else { return }
+            self.updateProgress = total.map { min(1,max(0,Double(received) / Double($0))) }
+        }
+        let record = beginRecordedTask("更新与设置","更新应用")
+        recordTaskStep(record,stage:"下载并验证",state:"running",code:"UPDATE_INSTALLING",message:"正在下载、验证并准备安装。")
         toast("正在下载并验证 v\(update.version)。", info:true)
         Task { @MainActor in
-            defer { installingUpdate = false }
+            defer { installingUpdate = false; updateProgress = nil; updateProgressID = nil }
             do {
-                let manual = try await Task.detached(priority:.utility) { try await update.install() }.value
+                let manual = try await Task.detached(priority:.utility) {
+                    try await update.install { received,total in
+                        DispatchQueue.main.async { reportProgress(received,total) }
+                    }
+                }.value
                 if let manual {
+                    recordTaskStep(record,stage:"安装更新",state:"succeeded",code:"UPDATE_MANUAL_REQUIRED",message:"安装包已准备好，等待手动安装。",action:"请退出应用后按提示安装。",terminal:true)
                     NSWorkspace.shared.activateFileViewerSelecting([manual.image])
                     toast("\(manual.reason)请退出 VR LinkDesk，在访达双击安装包，再将新版拖入「应用程序」。",error:true)
                 } else {
@@ -1281,21 +1501,21 @@ final class Model: ObservableObject {
                     updateVersion = nil
                     do {
                         try LinkDeskUpdate.scheduleRelaunch()
+                        recordTaskStep(record,stage:"安装更新",state:"succeeded",code:"UPDATE_INSTALLED",message:"更新已安装，正在重新启动。",terminal:true)
                         NSApp.terminate(nil)
                     } catch {
+                        recordTaskStep(record,stage:"重新启动",state:"failed",code:"UPDATE_RELAUNCH_FAILED",message:"更新已安装，但无法自动重启。",action:"请从应用程序重新打开。",terminal:true)
                         toast("新版已安装，但无法自动重启。请退出后从「应用程序」打开新版。",error:true)
                     }
                 }
             } catch {
+                recordTaskStep(record,stage:"下载并安装",state:"failed",code:"UPDATE_INSTALL_FAILED",message:"更新未能完成。",action:"请检查网络和安装权限后重试。",terminal:true)
                 toast((error as? UpdateError)?.reason ?? "无法下载或安装更新，请稍后重试。",error:true)
             }
         }
     }
 
     @Published var report:CleanupReport?
-    @Published var protectionAnimationSerial = 0
-    var protectionAnimationPath = ""
-    var protectionAnimationLocked = false
     @Published var cleaning = ""
     @Published var cleanupFailure = ""
     @Published var didClean = false
@@ -1338,12 +1558,6 @@ final class Model: ObservableObject {
                 switch result {
                 case .success(let value):
                     self.report = value
-                    if ["protect", "unprotect"].contains(action), let path = arg,
-                       (value.protected.contains { StorageProtectionTree.samePath($0,path) }) == (action == "protect") {
-                        self.protectionAnimationPath = path
-                        self.protectionAnimationLocked = action == "protect"
-                        self.protectionAnimationSerial += 1
-                    }
                     if removing {
                         let apps = value.cleanedApps ?? 0
                         guard let count = value.cleanedCount, let size = value.cleanedBytes,
@@ -1375,11 +1589,31 @@ final class Model: ObservableObject {
     @Published var selectedStorageID = "internal"
     @Published var apps: [InstalledApp] = []
     private var appsLoadedFor: String?
+    @Published private(set) var appsAttemptedFor: String?
     fileprivate var directorySnapshot: (target:String, storage:String, path:String, items:[RemoteFile], thumbnails:[Data:NSImage])?
     @Published fileprivate var protectedListings: [Data:[RemoteFile]] = [:]
     @Published fileprivate var expandedFolders: Set<Data> = []
 
+    @Published fileprivate var rootRead: UUID?
+
+    func preloadRoot(_ target:String) {
+        guard rootRead == nil, directorySnapshot == nil, protectedListings[Data()] == nil else { return }
+        let request = UUID()
+        rootRead = request
+        DispatchQueue.global(qos:.utility).async {
+            let items = try? RemoteFile.listing(target:target,directory:"",storage:"internal")
+            DispatchQueue.main.async {
+                guard self.rootRead == request else { return }
+                defer { self.rootRead = nil }
+                guard self.link.target == target, let items else { return }
+                self.protectedListings[Data()] = items
+                self.directorySnapshot = (target, "internal", "", items, [:])
+            }
+        }
+    }
+
     func invalidateDirectories() {
+        rootRead = nil
         directorySnapshot = nil
         protectedListings.removeAll()
         expandedFolders.removeAll()
@@ -1399,6 +1633,21 @@ final class Model: ObservableObject {
     @Published var removing = false
     @Published var cancelling = false
     @Published var history = (try? JSONDecoder().decode([Record].self,from:UserDefaults.standard.data(forKey:"history") ?? Data())) ?? []
+    var clearableLogIDs: Set<UUID> {
+        Set(history.filter { $0.events?.last?.terminal != false }.map { $0.id })
+    }
+
+    func clearLogs(_ ids:Set<UUID>) {
+        history.removeAll { ids.contains($0.id) && $0.events?.last?.terminal != false }
+        if history.isEmpty || !(UserDefaults.standard.object(forKey:"keepHistory") as? Bool ?? true) {
+            UserDefaults.standard.removeObject(forKey:"history")
+        } else {
+            UserDefaults.standard.set(try? JSONEncoder().encode(history),forKey:"history")
+        }
+        toast("已清空已结束的操作日志。")
+    }
+
+    private var knownApplicationSnapshots: [String:RecordedApplication] = [:]
     var showingApps = false
     private var readingInfo = false
     private var running: Process?
@@ -1409,6 +1658,66 @@ final class Model: ObservableObject {
         history.insert(Record(id:UUID(),date:Date(),name:name,result:result),at:0)
         history = Array(history.prefix(100))
         UserDefaults.standard.set(try? JSONEncoder().encode(history),forKey:"history")
+    }
+
+    func beginRecordedTask(_ category:String, _ title:String) -> NativeTaskRecord {
+        let task = NativeTaskRecord(category:category,title:title)
+        recordTaskStep(task,stage:"开始",state:"running",code:"TASK_STARTED",message:"正在执行。")
+        return task
+    }
+
+    func recordTaskStep(_ task:NativeTaskRecord, stage:String, state:String, code:String,
+                        message:String, action:String = "", terminal:Bool = false) {
+        let now = Date().timeIntervalSince1970
+        let event = TaskRecordEvent(id:UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased(),
+            taskId:task.id, category:task.category, task:task.title, stage:stage, state:state,
+            code:code, message:message, action:action, at:now, startedAt:task.startedAt,
+            elapsedMs:max(0,Int((now - task.startedAt) * 1000)), terminal:terminal)
+        if event.safe { acceptTaskEvents([event]) }
+    }
+
+    func consumeTaskEvents() {
+        guard let directory = TaskEventInbox.directory,
+              let files = try? FileManager.default.contentsOfDirectory(at:directory,
+                    includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey]) else { return }
+        var incoming: [TaskRecordEvent] = []
+        for file in files where file.pathExtension == "json" {
+            guard file.deletingPathExtension().lastPathComponent.range(of:#"^[0-9a-f]{32}$"#,
+                    options:.regularExpression) != nil,
+                  let attrs = try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
+                  attrs.isRegularFile == true, attrs.isSymbolicLink != true else { continue }
+            if let data = try? Data(contentsOf:file), data.count <= 80 * 1024,
+               let event = try? JSONDecoder().decode(TaskRecordEvent.self,from:data), event.safe,
+               event.id == file.deletingPathExtension().lastPathComponent {
+                incoming.append(event)
+            }
+            try? FileManager.default.removeItem(at:file)
+        }
+        acceptTaskEvents(incoming)
+    }
+
+    private func acceptTaskEvents(_ incoming:[TaskRecordEvent]) {
+        guard UserDefaults.standard.object(forKey:"keepHistory") as? Bool ?? true else { return }
+        let changed = TaskRecordStore.merge(incoming,into:&history)
+        let filled = TaskRecordStore.backfill(&history,from:Array(knownApplicationSnapshots.values))
+        if changed || filled {
+            UserDefaults.standard.set(try? JSONEncoder().encode(history),forKey:"history")
+        }
+    }
+
+    private func rememberApplications(_ entries:[InstalledApp]) {
+        guard UserDefaults.standard.object(forKey:"keepHistory") as? Bool ?? true else { return }
+        let snapshots = entries.compactMap { app -> RecordedApplication? in
+            var snapshot = RecordedApplication(package:app.package,name:app.name,icon:app.icon)
+            if !snapshot.valid { snapshot.icon = "" }
+            return snapshot.valid ? snapshot : nil
+        }
+        for app in snapshots {
+            knownApplicationSnapshots[app.package] = app.fillingMissing(from:knownApplicationSnapshots[app.package])
+        }
+        if TaskRecordStore.backfill(&history,from:snapshots) {
+            UserDefaults.standard.set(try? JSONEncoder().encode(history),forKey:"history")
+        }
     }
 
     func readInfo() {
@@ -1449,6 +1758,7 @@ final class Model: ObservableObject {
             DispatchQueue.main.async {
                 self.loadingApps = false
                 guard self.link.target == target else { self.loadApps(); return }
+                self.appsAttemptedFor = target
                 switch result {
                 case .success(let packages):
                     if recheckCache, let checks = self.cacheChecks[target] {
@@ -1461,6 +1771,7 @@ final class Model: ObservableObject {
                     }
                     self.appsLoadedFor = target
                     self.apps = packages.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+                    self.rememberApplications(packages)
                 case .failure(let error): self.appsLoadedFor = nil; self.apps = []; self.toast(error.localizedDescription,error:true)
                 }
             }
@@ -1507,7 +1818,6 @@ final class Model: ObservableObject {
                 guard self.link.target == target else { self.loadApps(); return }
                 switch result {
                 case .success(let message):
-                    self.record(package,message)
                     self.toast(message)
                 case .failure(let error): self.toast(error.localizedDescription,error:true)
                 }
@@ -1519,6 +1829,7 @@ final class Model: ObservableObject {
         guard link.target == target, apps.contains(where:{ $0.package == package }), !working, busy.isEmpty, queued == nil else {
             toast("设备或任务状态已改变，请刷新后重试。",error:true); return
         }
+        rememberApplications(apps.filter { $0.package == package })
         removing = true
         notice = ""
         DispatchQueue.global().async {
@@ -1529,9 +1840,8 @@ final class Model: ObservableObject {
                 switch result {
                 case .success:
                     self.cacheChecks[target]?[package] = nil
-                    self.record(package,"卸载成功")
                     self.toast("卸载成功")
-                case .failure(let error): self.record(package,"卸载失败"); self.toast(error.localizedDescription,error:true)
+                case .failure(let error): self.toast(error.localizedDescription,error:true)
                 }
                 self.loadApps()
                 self.perform(quiet:true)
@@ -1577,7 +1887,7 @@ final class Model: ObservableObject {
             if let running, running.isRunning { running.terminate() }
         } else {
             jobs.removeAll { $0.id == job.id }
-            record(job.url.lastPathComponent,"已取消")
+            record("安装头显应用","已取消")
         }
     }
 
@@ -1598,9 +1908,9 @@ final class Model: ObservableObject {
             guard let self, let i = self.jobs.firstIndex(where:{$0.id == id}),
                   let file = self.jobs[i].waitingFor else { return }
             if (self.jobs[i].deadline ?? .distantPast) <= Date() {
-                let job = self.jobs.remove(at:i)
+                self.jobs.remove(at:i)
                 let message = "30 分钟内未收到转换结果，请转换后重新拖入"
-                self.record(job.url.lastPathComponent,message)
+                self.record("安装头显应用",message)
                 self.toast(message,error:true)
             } else if FileManager.default.fileExists(atPath:file.path) {
                 self.jobs[i].waitingFor = nil
@@ -1663,7 +1973,6 @@ final class Model: ObservableObject {
                     self.running = nil
                     let message = "请先在 overport 完成 Quest 转 PICO，再拖入转换后的 APK 或文件夹安装。"
                     self.jobs.removeFirst()
-                    self.record(job.url.lastPathComponent,message)
                     self.toast(message,error:true)
                     self.next()
                     return
@@ -1675,11 +1984,12 @@ final class Model: ObservableObject {
     }
 
     private func finish(_ job:Job, _ message:String, failed:Bool) {
+        let wasStarted = running != nil
         running = nil
         cancelling = false
         jobs.removeFirst()
         appsLoadedFor = nil
-        record(job.url.lastPathComponent,message)
+        if !wasStarted { record("安装头显应用","无法启动安装工具。") }
         toast(job.url.lastPathComponent + " · " + message,error:failed)
         if jobs.isEmpty {
             perform(quiet:true)
@@ -1699,9 +2009,11 @@ final class Model: ObservableObject {
     var autoSetupRestoresPairing = false
     @Published var directPairingToken: String?
     @Published private(set) var checkedCompanionToken: String?
+    @Published private(set) var failedCompanionToken: String?
     @Published private var repairedHeadsets = Set(UserDefaults.standard.stringArray(forKey:"repairedHeadsets") ?? [])
     private(set) var shownAutoOffers = Set<String>()
     private var polling = false
+    private var lastLinkObservation = ""
     private var queued: (op: String, token: String?, completed: ((Link) -> Void)?)?
     private var expiry: DispatchWorkItem?
     func toast(_ text: String, error: Bool = false, info: Bool = false) {
@@ -1714,6 +2026,18 @@ final class Model: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + (error ? 8 : 4), execute: task)
     }
 
+    private func observeConnection(_ current:Link) {
+        guard let steps = current.connectionLog, !steps.isEmpty else { return }
+        let fingerprint = steps.map { $0.code }.joined(separator:":")
+        guard fingerprint != lastLinkObservation else { return }
+        lastLinkObservation = fingerprint
+        let task = beginRecordedTask("连接与配对","设备连接状态")
+        for (index, step) in steps.enumerated() {
+            recordTaskStep(task,stage:step.stage,state:step.state,code:step.code,
+                message:step.message,action:step.action,terminal:index == steps.count - 1)
+        }
+    }
+
     static func process(_ args:[String], script:String, pipe:Pipe) throws -> Process {
         guard let resources = Bundle.main.resourceURL else {
             throw NSError(domain:"PICO",code:2,userInfo:[NSLocalizedDescriptionKey:"找不到应用资源，请重新解压。"])
@@ -1724,6 +2048,7 @@ final class Model: ObservableObject {
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = resources.appendingPathComponent("bin").path + ":/usr/bin:/bin"
         environment["LINKDESK_AUTO_TRANSPORT"] = "1"
+        if let directory = TaskEventInbox.directory { environment["LINKDESK_TASK_EVENTS_DIR"] = directory.path }
         environment["FORGE_ROOT"] = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/PICO LinkDesk").path
         p.environment = environment
@@ -1905,7 +2230,16 @@ final class Model: ObservableObject {
                     message = String(decoding:response, as:UTF8.self).split(separator:"\n").first.map(String.init) ?? ""
                 } catch { problem = true; message = error.localizedDescription }
             }
-            let result = Result { try JSONDecoder().decode(Link.self, from: Self.run(["status","--json"])) }
+            func readStatus() throws -> Link {
+                try JSONDecoder().decode(Link.self, from: Self.run(["status","--json"]))
+            }
+            let result = Result {
+                do { return try readStatus() }
+                catch {
+                    guard quiet && op == "status" else { throw error }
+                    return try readStatus()
+                }
+            }
             DispatchQueue.main.async { [message,problem] in
                 self.busy = ""; self.polling = false
                 if op == "repair-companion", !problem, message == "已补装 VR LinkDesk 头显助手。", let token {
@@ -1926,11 +2260,19 @@ final class Model: ObservableObject {
                 }
                 switch result {
                 case .success(let current):
+                    if !current.usb || current.autoToken != self.failedCompanionToken {
+                        self.failedCompanionToken = nil
+                    }
+                    if op == "repair-companion", current.usb, current.autoToken == token {
+                        self.failedCompanionToken = problem ? token : nil
+                    }
+                    self.observeConnection(current)
                     if !current.usb || current.autoToken?.isEmpty != false { self.checkedCompanionToken = nil }
                     let changed = self.link.target != current.target
                     self.link = current; self.ready = true
                     self.autoReconnectActive = current.autoActive == true
                     if changed { self.appsLoadedFor = nil; self.invalidateDirectories(); self.apps = []; self.info = nil; self.report = nil; self.autoTarget = nil; self.storages = [StorageTarget(id:"internal",name:"内部存储",root:"/sdcard",kind:"internal",installLocation:1)]; self.selectedStorageID = "internal" }
+                    if changed, let target = current.target { self.preloadRoot(target) }
                     self.readInfo()
                     self.loadStorages()
                     if !message.isEmpty && (op != "repair-companion" || problem || message == "已补装 VR LinkDesk 头显助手。") {
@@ -1941,6 +2283,7 @@ final class Model: ObservableObject {
                     if changed && self.showingApps { self.loadApps() }
                 case .failure(let error):
                     self.ready = false
+                    self.failedCompanionToken = nil
                     self.link = Link(); self.appsLoadedFor = nil; self.invalidateDirectories(); self.info = nil; self.apps = []; self.report = nil; self.autoTarget = nil
                     if !quiet || self.notice.isEmpty { self.toast(error is DecodingError ? "未能读取连接状态，请刷新重试。" : error.localizedDescription, error:true) }
                 }
@@ -2044,6 +2387,111 @@ private enum ConnectionSymbol {
 
 private struct QRImageBox: Identifiable { let id = "qr"; let image:NSImage }
 
+func deviceStatusColor(_ status: String) -> Color {
+    switch status {
+    case "未连接", "未配对", "未开启", "检查失败", "无法读取状态": return .red
+    case "已连接", "USB 已连接", "Wi-Fi 已连接", "已配对", "已开启": return .green
+    case "等待头显确认", "等待确认", "需要配对", "检查助手", "检测中": return .orange
+    default: return .secondary
+    }
+}
+
+private struct ConnectionRows: View {
+    @ObservedObject var model: Model
+    @ObservedObject var direct: DirectSession
+    let inMenu: Bool
+
+    var body: some View {
+        VStack(spacing: 6) {
+            sidebarStatus("USB 调试", model.link.usbConnected ? "已连接" : "未连接", icon:"usb")
+                .help(model.link.usbHelp)
+            sidebarStatus("电脑与头显配对", direct.pairingText(model), icon:"pair")
+            sidebarStatus("Wi-Fi 无线调试", model.link.wifiConnected ? "已连接" : "未连接", icon:"wifi")
+            sidebarStatus("头显助手连接", direct.connectionText(model), assistantHelp:!inMenu, icon:"assistant")
+        }
+        .padding(.horizontal, inMenu ? 16 : 0).padding(.bottom, inMenu ? 0 : 4)
+    }
+}
+
+private func sidebarStatus(_ label: String, _ value: String, assistantHelp: Bool = false, icon: String) -> some View {
+    let color = sidebarStatusColor(value)
+    return HStack(spacing: 0) {
+        Image(deskName:icon).padding(.trailing,8).accessibilityHidden(true)
+        Text(label).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
+            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+        if assistantHelp { AssistantConnectionHelp() }
+        Spacer(minLength: 2)
+        Text(value).font(.system(size: 12, weight: .medium)).fixedSize()
+            .foregroundStyle(color).padding(.horizontal, 8).frame(height: 22)
+            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+    }
+    .accessibilityElement(children: assistantHelp ? .contain : .combine)
+}
+
+private func sidebarStatusColor(_ value:String) -> Color {
+    if value == "已连接" || value == "已配对" { return .green }
+    return ["等待确认", "检测中", "需要配对", "检查助手"].contains(value) ? .orange : .red
+}
+
+private struct MenuDeviceSummary: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        let s = model.link
+        let info = s.target == nil ? nil : model.info
+        let status = s.title
+        let total = info?.total ?? 0
+        let used = info?.used ?? 0
+        VStack(spacing:6) {
+            HStack(spacing:12) {
+                Group {
+                    if s.target != nil, !s.image.isEmpty,
+                       let url = Bundle.main.url(forResource:s.image,withExtension:nil,subdirectory:"images"),
+                       let photo = NSImage(contentsOf:url) {
+                        Image(nsImage:photo).resizable().scaledToFit()
+                    } else {
+                        Image(systemName:"visionpro.fill").resizable().scaledToFit().foregroundStyle(.blue)
+                    }
+                }.frame(width:60,height:48)
+                VStack(alignment:.leading,spacing:5) {
+                    Text(s.target == nil || s.model.isEmpty ? "未知" : s.model).font(.system(size:14,weight:.semibold))
+                    HStack(spacing:3) {
+                        Circle().fill(deviceStatusColor(status)).frame(width:8,height:8).padding(.trailing,2)
+                        Text(status)
+                        Divider().frame(height:14).padding(.horizontal,5)
+                        if let info, info.battery >= 0 {
+                            Image(systemName:info.charging ? "battery.100percent.bolt" : "battery.\(min(100,(info.battery+12)/25*25))percent").foregroundStyle(.green)
+                            Text("\(info.battery)%")
+                        } else {
+                            Image(systemName:"battery.0percent").foregroundStyle(.secondary)
+                            Text("未知")
+                        }
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            }
+            HStack {
+                Image(deskName:"storage.drive").accessibilityHidden(true)
+                Text("存储空间").fontWeight(.medium)
+                Spacer()
+                Text(total > 0 ? String(format:"%.1f GB / %.1f GB",used,total) : "未知")
+            }
+            GeometryReader { bounds in
+                Capsule().fill(Color.secondary.opacity(0.14))
+                if total > 0 && used > 0 {
+                    Capsule().fill(Color.blue).frame(width:bounds.size.width * min(used/total,1))
+                }
+            }.frame(height:8).accessibilityHidden(true)
+        }.font(.system(size:12)).lineLimit(1).minimumScaleFactor(0.85).padding(.horizontal,16)
+    }
+}
+
+private struct DefaultHeadsetMark: View {
+    var body: some View {
+        Image(deskName:"vision.pro.fill", side:104).resizable().scaledToFit()
+            .frame(width:104,height:104).foregroundStyle(.blue)
+    }
+}
+
 struct DevicePage: View {
     @ObservedObject var model: Model
     @ObservedObject var direct: DirectSession
@@ -2053,39 +2501,13 @@ struct DevicePage: View {
     var body: some View {
         let s = model.link
         let busy = !model.busy.isEmpty
-        let color = !model.ready || s.target == nil ? Color.secondary : s.usbConnected ? Color.blue : Color.green
         ScrollView {
             VStack(alignment:.leading,spacing:16) {
-                HStack(spacing:14) {
-                    Group {
-                        if (s.usb || s.online), !s.image.isEmpty,
-                           let url = Bundle.main.url(forResource:s.image, withExtension:nil, subdirectory:"images"),
-                           let photo = NSImage(contentsOf:url) {
-                            Image(nsImage:photo).resizable().scaledToFit()
-                        } else {
-                            Image(deskName:"vision.pro.fill", side:36).foregroundStyle(.blue)
-                        }
-                    }.frame(width:112,height:112)
-                    VStack(alignment:.leading,spacing:5) {
-                        Text(s.model.isEmpty ? "VR 头显" : s.model).lineLimit(1).minimumScaleFactor(0.7).font(.system(size:21,weight:.semibold))
-                        HStack(spacing:6) {
-                            Circle().fill(color).frame(width:8,height:8)
-                            Text(model.ready ? s.title : busy ? "正在读取头显…" : "无法读取状态").font(.system(size:13,weight:.medium))
-                        }
-                    }
-                    Spacer()
-                    if busy { ProgressView().controlSize(.small) }
-                    Button {
-                        model.perform(); direct.refresh(model.link)
-                    } label:{ Image(deskName:"arrow.clockwise") }.disabled(model.working)
-                        .buttonStyle(DeskControlStyle(round:true))
-                        .help("刷新连接状态").accessibilityLabel("刷新连接状态").keyboardShortcut("r")
-                }
-                Divider()
                 HStack {
                     DeviceRowLabel(title:"USB 调试",icon:"usb")
                     Spacer()
                     connectionState(s.usbConnected)
+                        .help(s.usbHelp)
                 }.frame(minHeight:32)
                 Divider()
                 DirectLinkRows(model:model,session:direct).disabled(busy || model.working)
@@ -2095,38 +2517,48 @@ struct DevicePage: View {
                     Spacer()
                     connectionState(s.wifiConnected)
                     DeskAction(s.wifiConnected ? "断开连接" : "连接",
-                               icon:s.wifiConnected ? "wifi.slash" : "wifi",prominent:!s.wifiConnected) {
+                               icon:s.wifiConnected ? "wifi.slash" : "link",prominent:!s.wifiConnected) {
                         if s.wifiConnected { model.perform("disconnect") }
                         else { model.perform(s.usb ? "on" : "connect") }
                     }
                     .disabled(busy || model.working || !model.ready || (!s.wifiConnected && !s.canConnect))
-                    .help(s.wifiConnected ? "断开本机 Wi-Fi 连接并停止自动重连" : "首次连接请先通过 USB 授权，仅在可信网络开启无线调试")
-                    DeskAction("关闭无线调试",icon:"power",role:.destructive) { confirmWirelessOff = true }
-                        .disabled(busy || model.working || !model.ready || (!s.online && !s.listening && (!s.enrolled || s.usb)))
-                    DeskAction(wirelessExpanded ? "收起" : "更多",icon:wirelessExpanded ? "chevron.up" : "chevron.down") {
+                    .help(s.wifiConnected ? "断开本机 Wi-Fi 调试连接" : "首次连接请先通过 USB 授权，仅在可信网络开启无线调试")
+                    DeskAction("关闭头显无线调试",icon:"power",role:.destructive) { confirmWirelessOff = true }
+                        .disabled(busy || model.working || !model.ready || (!s.online && !s.usb))
+                    DeskAction(wirelessExpanded ? "收起" : "更多",icon:"ellipsis.circle") {
                         withAnimation(.easeInOut(duration:0.18)) { wirelessExpanded.toggle() }
                     }.help(wirelessExpanded ? "收起无线调试设置" : "展开无线调试设置")
                 }
                 if wirelessExpanded {
-                HStack {
-                    DeviceRowLabel(title:"无线地址",icon:"wifi")
-                    Spacer()
-                    Text(s.endpoint.isEmpty ? "未获取" : s.endpoint).monospacedDigit().textSelection(.enabled)
-                    DeskAction("复制",icon:"doc.on.doc") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(s.endpoint,forType:.string)
-                        model.toast("地址已复制")
-                    }.disabled(s.endpoint.isEmpty).help("复制无线地址").accessibilityLabel("复制无线地址")
-                }.frame(minHeight:32)
-                DeviceSettings(model:model,direct:direct).disabled(busy || model.working)
+                    HStack {
+                        DeviceRowLabel(title:"无线地址",icon:"wifi")
+                        Spacer()
+                        Text(s.endpoint.isEmpty ? "未获取" : s.endpoint).monospacedDigit().textSelection(.enabled)
+                        DeskAction("复制",icon:"doc.on.doc") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(s.endpoint,forType:.string)
+                            model.toast("地址已复制")
+                        }.disabled(s.endpoint.isEmpty).help("复制无线地址").accessibilityLabel("复制无线地址")
+                    }.frame(minHeight:32)
+                    HStack {
+                        DeviceRowLabel(title:"地址来源",icon:ConnectionSymbol.source)
+                        Spacer()
+                        Text(s.online ? "无线已核验" : s.live ? "实时读取" : s.endpoint.isEmpty ? "等待头显" : "上次记录")
+                        if s.live {
+                            Text(Date(),format:.dateTime.hour().minute()).foregroundStyle(Color.primary.opacity(0.77))
+                        } else if s.updated>0 {
+                            Text(Date(timeIntervalSince1970:s.updated),format:.dateTime.month().day().hour().minute()).foregroundStyle(Color.primary.opacity(0.77))
+                        }
+                    }.frame(minHeight:32)
                 }
+                AutoReconnectRow(model:model,direct:direct).disabled(busy || model.working)
                 Divider()
                 VStack(alignment:.leading,spacing:6) {
                     HStack {
                         DeviceRowLabel(title:"头显助手连接",icon:"assistant")
                         Spacer()
                         let assistant = direct.connectionText(model)
-                        Text(assistant).foregroundStyle(assistant == "已连接" ? Color.green : Color.secondary)
+                        Text(assistant).foregroundStyle(deviceStatusColor(assistant))
                     }.frame(minHeight:32)
                     Text("在头显上确认配对、控制唤醒、断开本机 Wi-Fi 调试或同步电脑信息时需要连接助手。").font(.callout).foregroundStyle(.secondary)
                 }
@@ -2135,52 +2567,40 @@ struct DevicePage: View {
                     .disabled(busy || model.working)
             }
             .labelStyle(ConnectionLabelStyle())
-            .frame(maxWidth:660).frame(maxWidth:.infinity).padding(.vertical,20)
+            .frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,20)
         }.deskScrollMargins()
-        .alert("关闭头显的无线调试？",isPresented:$confirmWirelessOff) {
+        .alert("关闭头显无线调试？",isPresented:$confirmWirelessOff) {
             Button("取消",role:.cancel){}
-            Button("关闭无线调试",role:.destructive){model.perform("off")}
-        } message: { Text("将断开本机连接并关闭自动重连。使用系统配对的头显，需要在头显的开发者设置中关闭无线调试。") }
+            Button("关闭头显无线调试",role:.destructive){model.perform("off")}
+        } message: { Text("关闭后，需重新开启头显无线调试才能通过 Wi-Fi 调试。") }
     }
 
     private func connectionState(_ connected: Bool) -> some View {
-        Text(model.ready ? (connected ? "已连接" : "未连接") : "状态未知")
-            .foregroundStyle(model.ready && connected ? Color.green : Color.secondary)
+        let status = model.ready ? (connected ? "已连接" : "未连接") : "状态未知"
+        return Text(status).foregroundStyle(deviceStatusColor(status))
     }
 }
 
-private struct DeviceSettings: View {
+private struct AutoReconnectRow: View {
     @ObservedObject var model: Model
     @ObservedObject var direct: DirectSession
     var body: some View {
         let s = model.link
-        VStack(alignment:.leading,spacing:8) {
-            HStack {
-                DeviceRowLabel(title:"地址来源",icon:ConnectionSymbol.source)
-                Spacer()
-                Text(s.online ? "无线已核验" : s.live ? "实时读取" : s.endpoint.isEmpty ? "等待头显" : "上次记录")
-                if s.live {
-                    Text(Date(),format:.dateTime.hour().minute()).foregroundStyle(Color.primary.opacity(0.77))
-                } else if s.updated>0 {
-                    Text(Date(timeIntervalSince1970:s.updated),format:.dateTime.month().day().hour().minute()).foregroundStyle(Color.primary.opacity(0.77))
-                }
-            }.frame(minHeight:32)
-            HStack(spacing:DeskControlStyle.actionGap) {
-                DeviceRowLabel(title:"无线调试自动重连",icon:"arrow.clockwise")
-                Spacer()
-                Text(s.autoEnabled == true ? "已开启" : "未开启").foregroundStyle(.secondary)
-                if s.autoEnabled == true {
-                    DeskAction("关闭",icon:"power",role:.destructive) { model.perform("auto-off") }
-                        .accessibilityLabel("关闭自动重连")
-                }
-                DeskAction(s.autoEnabled == true ? "重新设置" : "设置",icon:"gearshape") {
-                    model.showAutoSetup(includePairing:s.autoOffer == true && direct.status?.hasPairing == false)
-                }
-                    .accessibilityLabel("设置自动重连")
-            }.frame(minHeight:32).disabled(!model.ready || model.working)
-        }
+        HStack(spacing:DeskControlStyle.actionGap) {
+            DeviceRowLabel(title:"无线调试自动重连",icon:"arrow.clockwise")
+            Spacer()
+            Text(s.autoEnabled == true ? "已开启" : "未开启")
+                .foregroundStyle(s.autoEnabled == true ? Color.green : Color.red)
+            if s.autoEnabled == true {
+                DeskAction("关闭",icon:"power",role:.destructive) { model.perform("auto-off") }
+                    .accessibilityLabel("关闭自动重连")
+            }
+            DeskAction(s.autoEnabled == true ? "重新设置" : "设置",icon:"gearshape") {
+                model.showAutoSetup(includePairing:s.autoOffer == true && direct.status?.hasPairing == false)
+            }
+                .accessibilityLabel("设置自动重连")
+        }.frame(minHeight:32).disabled(!model.ready || model.working)
     }
-
 }
 
 private struct KeepHeadsetAwake: View {
@@ -2297,11 +2717,22 @@ private struct RemoteFile: Decodable, Identifiable {
         try decodeListing(Model.run(["files",target,"list",directory,"",storage],script:"desk.py"))
     }
 
+    static func protectionListing(target:String, directory:String) throws -> [RemoteFile] {
+        if directory.isEmpty { return try listing(target:target,directory:"",storage:"internal") }
+        struct Entry: Decodable { let name:String, dir:Bool }
+        struct Tree: Decodable { let items:[Entry] }
+        let data = try Model.run(["files",target,"tree",directory,"","internal"],script:"desk.py")
+        return try JSONDecoder().decode(Tree.self,from:data).items
+            .map { RemoteFile(name:$0.name,dir:$0.dir,size:-1) }.sorted(by:ordered)
+    }
+
+    private static func ordered(_ a:RemoteFile, _ b:RemoteFile) -> Bool {
+        a.dir != b.dir ? a.dir : a.name.localizedStandardCompare(b.name) == .orderedAscending
+    }
+
     static func decodeListing(_ data:Data) throws -> [RemoteFile] {
         struct Listing: Decodable { let items:[RemoteFile] }
-        return try JSONDecoder().decode(Listing.self,from:data).items.sorted {
-            $0.dir != $1.dir ? $0.dir : $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
+        return try JSONDecoder().decode(Listing.self,from:data).items.sorted(by:ordered)
     }
 }
 
@@ -2357,11 +2788,13 @@ struct DeskCapsules<Value: Equatable>: View {
     @Binding var selection: Value
     let first: (String, Value)
     let second: (String, Value)
+    var third: (String, Value)? = nil
 
     var body: some View {
         HStack(spacing:0) {
             option(first)
             option(second)
+            if let third { option(third) }
         }
         .fixedSize()
         .background(Color.secondary.opacity(0.12), in:Capsule())
@@ -2550,6 +2983,7 @@ private struct FileBrowser: View {
     @State private var path = ""
     @State private var items: [RemoteFile] = []
     @State private var loaded = false
+    @State private var directoryAttempted = false
     @State private var waitingForInitialLoad = true
     @State private var readingDirectory = false
     @State private var creating = false
@@ -2561,7 +2995,7 @@ private struct FileBrowser: View {
     @State private var storageID = "internal"
     @State private var hovering = false
     @State private var hoveredFolder: Data?
-    private var blocked: Bool { model.working || !model.busy.isEmpty || !model.ready || model.link.target != target }
+    private var blocked: Bool { model.rootRead != nil || model.working || !model.busy.isEmpty || !model.ready || model.link.target != target }
     private func child(_ name:String) -> String { path.isEmpty ? name : path + "/" + name }
     private func location(_ directory:String) -> String {
         let storage = model.storages.first(where:{ $0.id == storageID })?.name ?? "内部存储"
@@ -2585,6 +3019,7 @@ private struct FileBrowser: View {
                     if let temporary, case .success = result { Self.clean(temporary) }
                     return
                 }
+                directoryAttempted = true
                 do { try done(result.get()) }
                 catch { model.toast(error.localizedDescription,error:true) }
             }
@@ -2603,10 +3038,12 @@ private struct FileBrowser: View {
             path = directory
             loaded = true
             model.directorySnapshot = (target, selectedStorage, directory, items, [:])
+            if selectedStorage == "internal" && directory.isEmpty { model.protectedListings[Data()] = items }
         }
     }
 
     private func restoreDirectory() {
+        guard model.rootRead == nil else { return }
         guard let cached = model.directorySnapshot, cached.target == target,
               model.storages.contains(where: { $0.id == cached.storage }) else { load(""); return }
         storageID = cached.storage
@@ -2759,9 +3196,9 @@ private struct FileBrowser: View {
             }.deskScrollMargins().id(revision)
             .task(id:grid && moving == nil && !blocked ? revision : nil) {
                 if grid && moving == nil && !blocked { await fetchThumbnails() }
-            }.deskListLoading(readingDirectory || waitingForInitialLoad)
+            }.deskListLoading(!loaded && !directoryAttempted && (readingDirectory || waitingForInitialLoad))
             .overlay {
-                if !readingDirectory && !waitingForInitialLoad && visibleItems.isEmpty && !blocked {
+                if (!readingDirectory || directoryAttempted) && !waitingForInitialLoad && visibleItems.isEmpty && !blocked {
                     ContentUnavailableView(loaded ? (moving == nil ? "空文件夹" : "没有可进入的子目录") : "请刷新目录",systemImage:"folder")
                         .frame(maxWidth:.infinity,maxHeight:.infinity)
                 }
@@ -2772,7 +3209,9 @@ private struct FileBrowser: View {
             hovering = $0 && !blocked && loaded && moving == nil
         }
         .onAppear { active = true; restoreDirectory() }
-        .onChange(of:blocked) { _, busy in if !busy && waitingForInitialLoad { load("") } }
+        .onChange(of:blocked) { _, busy in
+            if active && !busy && waitingForInitialLoad { restoreDirectory() }
+        }
         .onDisappear {
             active = false
             if let cached = model.directorySnapshot, cached.target == target,
@@ -2923,45 +3362,25 @@ private struct ProtectionShackle: Shape {
     }
 }
 
-private struct ProtectionLock: View {
-    @ObservedObject var model:Model
-    let path:String
-    let locked:Bool
-    @State private var turn:CGFloat = 0
-    @State private var lift:CGFloat = 0
-    var body:some View {
+struct DeskLock: View {
+    let locked: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
         let color = locked ? Color(red:0.031,green:0.482,blue:1) : Color(red:0.35,green:0.36,blue:0.38)
         ZStack {
             Path { p in
                 p.addRect(CGRect(x:9,y:12,width:13,height:9))
                 p.move(to:CGPoint(x:15.5,y:15)); p.addLine(to:CGPoint(x:15.5,y:18))
             }.stroke(color,style:StrokeStyle(lineWidth:1.65,lineCap:.round,lineJoin:.round))
-            ProtectionShackle(turn:turn,lift:lift)
+            ProtectionShackle(turn:locked ? 0 : 1,lift:locked ? 0 : 2)
                 .stroke(color,style:StrokeStyle(lineWidth:1.65,lineCap:.round,lineJoin:.round))
+                .transaction { $0.animation = nil }
         }
         .frame(width:24,height:24).scaleEffect(0.75).frame(width:18,height:18)
         .offset(x:locked ? -2.625 : 0)
-        .animation(.easeInOut(duration:0.4),value:locked)
-        .onAppear { turn = locked ? 0 : 1; lift = locked ? 0 : 2 }
-        .onChange(of:model.protectionAnimationSerial) { _ in
-            guard StorageProtectionTree.samePath(path,model.protectionAnimationPath) else {
-                turn = locked ? 0 : 1; lift = locked ? 0 : 2
-                return
-            }
-            if model.protectionAnimationLocked {
-                turn = 1; lift = 2
-                withAnimation(.easeInOut(duration:0.28)) { turn = 0 }
-                DispatchQueue.main.asyncAfter(deadline:.now() + 0.28) {
-                    withAnimation(.easeInOut(duration:0.12)) { lift = 0 }
-                }
-            } else {
-                turn = 0; lift = 0
-                withAnimation(.easeInOut(duration:0.12)) { lift = 2 }
-                DispatchQueue.main.asyncAfter(deadline:.now() + 0.12) {
-                    withAnimation(.easeInOut(duration:0.28)) { turn = 1 }
-                }
-            }
-        }
+        .phaseAnimator(reduceMotion ? [false] : [false,true,false],trigger:locked) { content, phase in
+            content.scaleEffect(phase ? 1.1 : 1)
+        } animation: { _ in .easeInOut(duration:0.12) }
     }
 }
 
@@ -2991,7 +3410,7 @@ private struct StorageProtectionTree: View {
         return result
     }
 
-    private var available:Bool { model.canManageStorage(target:target) }
+    private var available:Bool { model.rootRead == nil && model.canManageStorage(target:target) }
 
     private func load(_ directory:String) {
         guard available else { return }
@@ -3000,7 +3419,7 @@ private struct StorageProtectionTree: View {
         readingDirectory = true
         let key = Data(directory.utf8)
         DispatchQueue.global(qos:.userInitiated).async {
-            let result = Result { try RemoteFile.listing(target:target,directory:directory,storage:"internal") }
+            let result = Result { try RemoteFile.protectionListing(target:target,directory:directory) }
             DispatchQueue.main.async {
                 readingDirectory = false
                 model.fileBusy = false
@@ -3008,7 +3427,12 @@ private struct StorageProtectionTree: View {
                 switch result {
                 case .success(let items):
                     model.protectedListings[key] = items
-                    if directory.isEmpty { rootFailed = false }
+                    if directory.isEmpty {
+                        rootFailed = false
+                        if model.directorySnapshot == nil {
+                            model.directorySnapshot = (target, "internal", "", items, [:])
+                        }
+                    }
                 case .failure(let error):
                     if directory.isEmpty { rootFailed = true }
                     else { model.expandedFolders.remove(key) }
@@ -3024,7 +3448,6 @@ private struct StorageProtectionTree: View {
             .folding(options:.caseInsensitive,locale:Locale(identifier:"en_US_POSIX"))
     }
 
-    static func samePath(_ a:String,_ b:String) -> Bool { folded(a) == folded(b) }
 
     static func protection(_ path:String, rules:[String]) -> (explicit:String?, inherited:Bool) {
         let key = folded(path)
@@ -3062,7 +3485,7 @@ private struct StorageProtectionTree: View {
                 if let rule = protection.explicit { model.cleanup("unprotect",target:target,arg:rule) }
                 else { model.cleanup("protect",target:target,arg:row.path) }
             } label: {
-                ProtectionLock(model:model,path:row.path,locked:locked)
+                DeskLock(locked:locked)
                     .frame(width:28,height:28).contentShape(Rectangle())
             }.buttonStyle(.plain).deskHover(tint:Color.black.opacity(0.06)).help(action)
                 .accessibilityLabel(action + " · " + row.item.name)
@@ -3098,7 +3521,7 @@ private struct StorageProtectionTree: View {
                     DeskAction("重试",icon:"arrow.clockwise") { load("") }.disabled(!available)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
             } else { Spacer(minLength:0) }
-        }.preference(key: DeskLoadingKey.self, value: readingDirectory)
+        }.preference(key: DeskLoadingKey.self, value: (readingDirectory || model.rootRead != nil) && model.protectedListings[Data()] == nil && !rootFailed)
         .onChange(of:available,initial:true) { _, available in
             if available && model.protectedListings[Data()] == nil && !rootFailed { load("") }
         }
@@ -3244,10 +3667,6 @@ private struct CleanupPage: View {
             }
             else if let report = model.report { content(report) }
         }.padding(.top,16)
-        .transformPreference(DeskLoadingKey.self) { loading in
-            loading = loading || (!model.cleaning.isEmpty && model.cleaning != "auto" &&
-                (section != "首页" || model.cleaning == "state"))
-        }
         .disabled(model.working || !model.busy.isEmpty || model.loadingApps || !model.jobs.isEmpty)
         .onChange(of:model.canManageStorage(target:target),initial:true) { _, available in
             if available && model.report == nil && !requestedState {
@@ -3357,6 +3776,40 @@ struct DeskControlStyle: ButtonStyle {
     }
 }
 
+struct UpdateOutline: Shape {
+    func path(in rect: CGRect) -> Path {
+        let r: CGFloat = min(7,rect.height / 2,rect.width / 2)
+        var path = Path()
+        path.move(to:CGPoint(x:rect.midX,y:rect.minY))
+        path.addLine(to:CGPoint(x:rect.maxX-r,y:rect.minY))
+        path.addQuadCurve(to:CGPoint(x:rect.maxX,y:rect.minY+r),control:CGPoint(x:rect.maxX,y:rect.minY))
+        path.addLine(to:CGPoint(x:rect.maxX,y:rect.maxY-r))
+        path.addQuadCurve(to:CGPoint(x:rect.maxX-r,y:rect.maxY),control:CGPoint(x:rect.maxX,y:rect.maxY))
+        path.addLine(to:CGPoint(x:rect.minX+r,y:rect.maxY))
+        path.addQuadCurve(to:CGPoint(x:rect.minX,y:rect.maxY-r),control:CGPoint(x:rect.minX,y:rect.maxY))
+        path.addLine(to:CGPoint(x:rect.minX,y:rect.minY+r))
+        path.addQuadCurve(to:CGPoint(x:rect.minX+r,y:rect.minY),control:CGPoint(x:rect.minX,y:rect.minY))
+        path.addLine(to:CGPoint(x:rect.midX,y:rect.minY))
+        return path
+    }
+}
+
+struct UpdateProgressBorder: View {
+    let progress: Double?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        TimelineView(.animation(minimumInterval:1.0/30,paused:progress != nil || reduceMotion)) { context in
+            let start = progress == nil && !reduceMotion ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy:2) / 2 : 0
+            let length = progress.map { min(1,max(0,$0)) } ?? 0.22
+            let end = start + length
+            ZStack {
+                UpdateOutline().trim(from:start,to:min(1,end)).stroke(Color.accentColor,style:StrokeStyle(lineWidth:2.5,lineCap:.round))
+                if end > 1 { UpdateOutline().trim(from:0,to:end-1).stroke(Color.accentColor,style:StrokeStyle(lineWidth:2.5,lineCap:.round)) }
+            }.padding(1.5)
+        }.allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 struct DeskAction: View {
     let title: String
     let icon: String?
@@ -3462,6 +3915,7 @@ struct QRButton: View {
 
 private struct OtherFunctionsPage: View {
     @ObservedObject var model: Model
+    @ObservedObject var direct: DirectSession
     let target: String?
     var body: some View {
         ScrollView {
@@ -3474,7 +3928,7 @@ private struct OtherFunctionsPage: View {
                 Divider()
                 ClipboardSection(model:model,target:target)
                 Divider()
-                CaptureSection(model:model,target:target)
+                CaptureSection(model:model,direct:direct,target:target)
                 Divider()
                 InputSection(model:model,meter:model.inputLevelMeter)
             }.padding(.vertical,16)
@@ -3487,6 +3941,7 @@ private struct OtherFunctionsPage: View {
 
 private enum Page: String, CaseIterable {
     case devices = "我的设备", applications = "应用管理", files = "文件管理", cleanup = "空间管理", other = "其他功能", history = "任务记录", settings = "设置"
+    var title: String { self == .history ? "操作日志" : rawValue }
     var icon: String {
         switch self {
         case .devices: "vision.pro"
@@ -3539,7 +3994,7 @@ private struct InstallGuide: View {
                 VStack(alignment:.leading,spacing:16) {
                     steps("安装 APK、ZIP 或文件夹", [
                         "连接头显，确认目标设备。将可信的 APK、ZIP 或文件夹拖入安装区，也可以点击「选择文件」或「选择文件夹」。拖入后即开始安装。",
-                        "每个文件夹只放一个应用，保留 APK 和配套的 OBB 数据包。安装进度见队列，完成后可在「任务记录」查看结果。",
+                        "每个文件夹只放一个应用，保留 APK 和配套的 OBB 数据包。安装进度见队列，完成后可在「操作日志」查看结果。",
                     ])
                 }.frame(maxWidth:.infinity,alignment:.leading)
             }.deskScrollMargins(22)
@@ -3587,7 +4042,7 @@ struct LinkDeskToast: View {
                 else { Image(deskName:symbol).font(.system(size:10,weight:.bold))
                     .foregroundStyle(.white).frame(width:18,height:18)
                     .background(tint,in:Circle()).accessibilityHidden(true) }
-                Text(pending ?? model.notice).font(.callout).foregroundStyle(.primary)
+                Text(pending ?? model.notice).font(.system(size:13)).foregroundStyle(.primary)
                     .fixedSize(horizontal:false,vertical:true)
             }
                 .padding(.horizontal,12).padding(.vertical,10)
@@ -3620,9 +4075,11 @@ private struct Dashboard: View {
     @State private var showOriginalGuide = false
     @State private var showInstallGuide = false
     @State private var showQuestGuide = false
-    @State private var assistantPreview: URL?
     @ObservedObject var direct: DirectSession
-    @State private var page:Page = CommandLine.arguments.contains("--other") ? .other : .applications
+    @State private var logResult = "全部结果"
+    @State private var logsToClear = Set<UUID>()
+    @State private var confirmClearLogs = false
+    @State private var page:Page = CommandLine.arguments.contains("--other") ? .other : .devices
     @State private var uninstalling = false
     @State private var storageSection = StorageSection.cleanup
     @State private var largestAppsFirst = true
@@ -3668,7 +4125,7 @@ private struct Dashboard: View {
         Button { page = item } label: {
             HStack(spacing:13) {
                 Image(deskName:item.icon, side:22).frame(width:26)
-                Text(item.rawValue).font(.system(size:17,weight:.medium))
+                Text(item.title).font(.system(size:17,weight:.medium))
                 Spacer()
             }.foregroundStyle(page == item ? blue : Color.primary)
                 .padding(.horizontal,12).frame(height:42)
@@ -3677,31 +4134,6 @@ private struct Dashboard: View {
         }.buttonStyle(.plain).deskHover(radius:10,tint:blue.opacity(page == item ? 0.10 : 0.075)).accessibilityAddTraits(page == item ? .isSelected : [])
         .disabled(["safe","clean","restore","purge"].contains(model.cleaning)
                   || (model.installedUpdateVersion != nil && item != .settings))
-    }
-
-    private func sidebarStatus(_ label: String, _ value: String, assistantHelp: Bool = false) -> some View {
-        let waiting = ["等待确认", "检测中"].contains(value)
-        let color = (value == "已连接" || value == "已配对") ? Color.green : waiting ? Color.orange : Color.red
-        return HStack(spacing: 0) {
-            Text(label).font(.system(size: 13, weight: .medium))
-                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-            if assistantHelp { AssistantConnectionHelp().padding(.leading, 2) }
-            Spacer(minLength: 2)
-            Text(value).font(.system(size: 12, weight: .medium)).fixedSize()
-                .foregroundStyle(color).padding(.horizontal, 8).frame(height: 22)
-                .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-        }
-        .accessibilityElement(children: assistantHelp ? .contain : .combine)
-    }
-
-    private var sidebarConnections: some View {
-        VStack(spacing: 6) {
-            sidebarStatus("USB 调试", model.link.usbConnected ? "已连接" : "未连接")
-            sidebarStatus("电脑与头显配对", direct.pairingText(model))
-            sidebarStatus("Wi-Fi 无线调试", model.link.wifiConnected ? "已连接" : "未连接")
-            sidebarStatus("头显助手连接", direct.connectionText(model), assistantHelp:true)
-        }
-        .padding(.horizontal, 4).padding(.bottom, 4)
     }
 
     private func footerButton(_ title: String, _ icon: String, _ color: Color,
@@ -3728,11 +4160,6 @@ private struct Dashboard: View {
                 .disabled(cleaning)
             footerButton("退出", "power", Color(red: 0.82, green: 0.13, blue: 0.19)) {
                 guard quitCompletely else { hideMainWindow(); return }
-                guard !CaptureSection.blocksExit, !cleaning, !model.installingUpdate, !model.converterUpdateBusy,
-                      !model.fileBusy, !model.removing, model.jobs.isEmpty, direct.pending == nil, model.busy.isEmpty else {
-                    model.toast("有任务正在进行，请完成后再退出。", error: true)
-                    return
-                }
                 NSApp.terminate(nil)
             }
             .help(quitCompletely ? "彻底退出 VR LinkDesk，停止后台运行" : "隐藏主窗口，VR LinkDesk 继续在菜单栏运行")
@@ -3757,7 +4184,7 @@ private struct Dashboard: View {
                     else { model.checkForUpdate(manual:true) }
                 } label: {
                     HStack(spacing:6) {
-                        if model.checkingUpdate || model.installingUpdate {
+                        if model.checkingUpdate {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(deskName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up.circle")
@@ -3765,6 +4192,8 @@ private struct Dashboard: View {
                         Text(action)
                     }
                 }.buttonStyle(DeskControlStyle(prominent:model.updateVersion != nil))
+                .overlay { if model.installingUpdate { UpdateProgressBorder(progress:model.updateProgress) } }
+                .accessibilityValue(model.installingUpdate ? model.updateProgress.map { "下载进度 \(Int($0 * 100))%" } ?? "正在下载或验证" : "")
                 .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil ||
                           (model.updateVersion != nil && !model.canInstallUpdate))
             }
@@ -3788,19 +4217,43 @@ private struct Dashboard: View {
                 .overlay { DeskWindowDrag().padding(.horizontal,-10).padding(.top,-18) }
                 ForEach(Page.allCases.dropLast(), id:\.self) { navigation($0) }
                 Spacer()
-                sidebarConnections
+                ConnectionRows(model:model,direct:direct,inMenu:false)
                 sidebarFooter
-            }.padding(.horizontal,10).padding(.vertical,18).frame(width:210)
+            }.padding(.horizontal,10).padding(.top,18).padding(.bottom,10).frame(width:226)
                 .background(Color(nsColor:.controlBackgroundColor).opacity(0.32).ignoresSafeArea())
             Divider()
             VStack(alignment:.leading,spacing:0) {
                 HStack {
-                    Text(page.rawValue).font(.system(size:31,weight:.bold)).allowsHitTesting(false)
-                    if page == .other {
+                    Text(page.title).font(.system(size:31,weight:.bold)).allowsHitTesting(false)
+                    if page == .devices {
+                        Spacer()
+                        if !model.busy.isEmpty { ProgressView().controlSize(.small) }
+                        Button {
+                            model.perform(); direct.refresh(model.link)
+                        } label:{ Image(deskName:"arrow.clockwise") }.disabled(model.working)
+                            .buttonStyle(DeskControlStyle(round:true))
+                            .help("刷新连接状态").accessibilityLabel("刷新连接状态").keyboardShortcut("r")
+                    } else if page == .other {
                         Spacer()
                         if model.ready, model.link.target != nil {
                             Circle().fill(.green).frame(width:9,height:9).allowsHitTesting(false)
                             Text(model.link.model + " 已连接").font(.callout).allowsHitTesting(false)
+                        }
+                    } else if page == .history {
+                        Spacer()
+                        DeskCapsules(title:"操作结果",selection:$logResult,
+                                     first:("全部结果","全部结果"),second:("成功","成功"),third:("失败","失败"))
+                            .frame(height:DeskControlStyle.height)
+                        DeskAction("清空日志",icon:"trash",role:.destructive) {
+                            logsToClear = model.clearableLogIDs
+                            confirmClearLogs = true
+                        }
+                        .disabled(model.clearableLogIDs.isEmpty)
+                        .alert("确认清空日志",isPresented:$confirmClearLogs) {
+                            Button("取消",role:.cancel) {}
+                            Button("清空",role:.destructive) { model.clearLogs(logsToClear) }
+                        } message: {
+                            Text("将清空本机所有分类中已结束的操作日志，无法恢复。进行中的任务和文件不受影响。")
                         }
                     } else if page == .applications {
                         Spacer()
@@ -3816,6 +4269,10 @@ private struct Dashboard: View {
                 .background { DeskWindowDrag().padding(.top,-20) }
                 Divider()
                 VStack(spacing: 0) {
+                    if page == .devices || (page == .applications && !uninstalling) {
+                        summary.deskPagePadding()
+                        Divider()
+                    }
                     switch page {
                     case .devices:
                         DevicePage(model:model,direct:direct).frame(maxWidth:.infinity)
@@ -3823,8 +4280,6 @@ private struct Dashboard: View {
                         if uninstalling {
                             applications
                         } else {
-                            summary.deskPagePadding()
-                            Divider()
                             VStack(spacing:6) {
                                 HStack(spacing:DeskControlStyle.actionGap) {
                                     Text("安装位置")
@@ -3862,7 +4317,8 @@ private struct Dashboard: View {
                             CleanupPage(model:model,target:target).id(target)
                         } else { ContentUnavailableView("请先连接头显",systemImage:"vision.pro").frame(maxWidth:.infinity,maxHeight:.infinity) }
                     case .other:
-                        OtherFunctionsPage(model:model,target:model.link.target).frame(maxWidth:.infinity,maxHeight:.infinity)
+                        OtherFunctionsPage(model:model,direct:direct,target:model.link.target)
+                            .frame(maxWidth:.infinity,maxHeight:.infinity)
                     case .history:
                         records
                     case .settings:
@@ -3874,7 +4330,7 @@ private struct Dashboard: View {
                                 .onAppear { launchesAtLogin = SMAppService.mainApp.status == .enabled }
                             DeskSwitch(title:"每 6 秒自动刷新设备状态",isOn:$refresh)
                                 .help("Wi-Fi 自动重连开启时，应用会继续检查连接状态。")
-                            DeskSwitch(title:"在本机保留最近 100 条任务记录",isOn:$keepHistory)
+                            DeskSwitch(title:"在本机保留最近 100 条操作日志",isOn:$keepHistory)
                                 .onChange(of:keepHistory) { _, enabled in
                                     if !enabled { UserDefaults.standard.removeObject(forKey:"history") }
                                 }
@@ -3887,6 +4343,7 @@ private struct Dashboard: View {
                             Text(quitCompletely ? "点击左下角“退出”时，关闭窗口和后台程序。" : "点击左下角“退出”时，保留菜单栏图标和后台连接。")
                                 .foregroundStyle(.secondary)
                             Section("Mac 权限") {
+                                if model.audioInputEnabled {
                                 HStack {
                                     Label("辅助功能",deskImage:"accessibility")
                                     Spacer()
@@ -3898,6 +4355,7 @@ private struct Dashboard: View {
                                      ? "已允许当前版本控制魔杖管家，用于重连收音。"
                                      : "请允许 VR LinkDesk 控制魔杖管家。若升级后列表已有同名应用，请移除旧条目，再从「应用程序」添加当前版本。")
                                     .font(.callout).foregroundStyle(.secondary)
+                                }
                                 HStack {
                                     Label("本地网络",deskImage:"network")
                                     Spacer()
@@ -3937,17 +4395,18 @@ private struct Dashboard: View {
                                         .help(action)
                                     }
                                 }
-                                Text("安装普通 APK 无需 overport。若 Quest 应用需要外部转换，请先在电脑上安装 overport，并手动完成转换。VR LinkDesk 不会代你操作 overport。").fixedSize(horizontal:false,vertical:true)
+                                Text("安装普通 APK 无需 overport。若要将 Quest 应用转换为 PICO 应用，需使用外部工具进行转换。请先在电脑上安装 overport，再手动完成转换。VR LinkDesk 不会代你操作 overport。").fixedSize(horizontal:false,vertical:true)
                                 Text("overport 由 ovrport 团队独立开发。").foregroundStyle(.secondary)
-                                DeskAction("overport 官方下载",icon:"arrow.down.circle") { NSWorkspace.shared.open(LinkDeskUpdate.converterDownload) }
-                                DeskAction("查看 overport 项目与许可",icon:"arrow.up.right.square") { NSWorkspace.shared.open(URL(string:"https://github.com/ovrport/app")!) }
+                                HStack(spacing: 8) {
+                                    DeskAction("overport 官方下载",icon:"arrow.down.circle") { NSWorkspace.shared.open(LinkDeskUpdate.converterDownload) }
+                                    DeskAction("查看 overport 项目与许可",icon:"arrow.up.right.square") { NSWorkspace.shared.open(URL(string:"https://github.com/ovrport/app")!) }
+                                }
                             }
                             Section("关于 VR LinkDesk 头显助手") {
-                                Text("PICO Space Pro 6.3.1 可使用 VR LinkDesk 头显助手开启无线调试。")
+                                Text("你可以通过 VR LinkDesk 头显助手开启无线调试。此功能需要头显系统支持。")
                                     .fixedSize(horizontal:false,vertical:true)
-                                Text("首次连接时，让头显和电脑接入同一个可信 Wi-Fi，插入 USB 数据线，在头显内允许调试。按电脑提示确认设置，随后在头显上确认配对。重启后打开头显助手，保持「自动开启无线调试」开启。若状态为「未开启」，点「立即开启」。在电脑的「我的设备」查看 Wi-Fi 连接状态。")
+                                Text("首次连接时，请让头显和电脑接入同一个可信的 Wi-Fi，用 USB 数据线连接两台设备，在头显内允许调试，再按提示完成配对。若已启用「自动开启无线调试」，重启头显后打开助手即可。你可以在电脑端的「我的设备」中查看连接状态。")
                                     .fixedSize(horizontal:false,vertical:true)
-                                DeskAction("查看头显助手截图",icon:"photo") { assistantPreview = Bundle.main.url(forResource:"auto-wireless-debug",withExtension:"png",subdirectory:"images") }
                             }
                         }.formStyle(.grouped).deskScrollMargins()
                     }
@@ -3955,15 +4414,14 @@ private struct Dashboard: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlayPreferenceValue(DeskLoadingKey.self) { loading in
-                    if loading || pageLoading { DeskLoadingIndicator().id(page) }
+                    if loading { DeskLoadingIndicator().id(page) }
                 }
             }.padding(.top,20).padding(.bottom,12).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
                 .background(Color(nsColor:.textBackgroundColor).ignoresSafeArea())
-        }.frame(minWidth:910,minHeight:620).tint(blue)
-        .quickLookPreview($assistantPreview)
+        }.frame(minWidth:926,minHeight:620).tint(blue)
         .disabled(model.installingUpdate)
         .overlay(alignment:.topTrailing) { LinkDeskToast(model:model,additionalPending:direct.pending) }
-        .onAppear { model.startProtection(); model.perform(); model.checkForUpdate(); model.checkAccessibility(startup:true); direct.refresh() }
+        .onAppear { model.startAudioInput(); model.perform(); model.checkForUpdate(); model.checkAccessibility(startup:true); direct.refresh() }
         .alert(autoSetupTitle,isPresented:Binding(
             get:{ model.autoSetupToken != nil },
             set:{ if !$0 { model.autoSetupToken = nil } }
@@ -4134,41 +4592,60 @@ private struct Dashboard: View {
 
     private var summary: some View {
         let s = model.link
-        let info = model.info
+        let info = s.target == nil ? nil : model.info
         return HStack(spacing:22) {
             Group {
-                if !s.image.isEmpty, let url = Bundle.main.url(forResource:s.image,withExtension:nil,subdirectory:"images"),
+                if s.target != nil, !s.image.isEmpty, let url = Bundle.main.url(forResource:s.image,withExtension:nil,subdirectory:"images"),
                    let photo = NSImage(contentsOf:url) {
                     Image(nsImage:photo).resizable().scaledToFit()
                 } else {
-                    Image(deskName:"vision.pro.fill", side:60).foregroundStyle(.secondary)
+                    DefaultHeadsetMark()
                 }
             }.frame(width:148,height:110)
             VStack(alignment:.leading,spacing:12) {
-                DeskAction(s.model.isEmpty ? "我的设备" : s.model,icon:"vision.pro") { page = .devices }
-                    .help("查看连接详情")
-                HStack(spacing:9) {
-                    Circle().fill(s.target == nil ? Color.secondary : .green).frame(width:10,height:10)
-                    Text(model.ready ? s.title : model.busy.isEmpty ? "未连接" : "正在读取…")
-                    if let info, info.battery >= 0 {
-                        Divider().frame(height:21).padding(.horizontal,6)
-                        Image(deskName:info.charging ? "battery.100.bolt" : "battery.\(min(100, (info.battery + 12) / 25 * 25))").foregroundStyle(.green)
-                        Text("\(info.battery)%")
+                DeskAction(s.target == nil || s.model.isEmpty ? "未知" : s.model,icon:"vision.pro") {
+                    if page == .devices { model.perform(); direct.refresh(model.link) }
+                    else { page = .devices }
+                }
+                .help(page == .devices ? "刷新连接状态" : "查看连接详情")
+                HStack(spacing:8) {
+                    HStack(spacing:6) {
+                        let status = s.title
+                        Circle().fill(deviceStatusColor(status)).frame(width:10,height:10)
+                            .accessibilityHidden(true)
+                        Text(status).foregroundStyle(.primary).fixedSize(horizontal:true,vertical:false)
                     }
-                }.font(.system(size:16,weight:.medium))
+                    Divider().frame(height:18)
+                    HStack(spacing:5) {
+                        if let info, info.battery >= 0 {
+                            Image(deskName:info.charging ? "battery.100.bolt" : "battery.\(min(100, (info.battery + 12) / 25 * 25))").foregroundStyle(.green)
+                            Text("\(info.battery)%").monospacedDigit()
+                        } else {
+                            Image(systemName:"battery.0percent").foregroundStyle(.secondary)
+                            Text("未知")
+                        }
+                    }
+                }
+                .font(.system(size:16,weight:.medium))
+                .lineLimit(1)
+                .fixedSize(horizontal:true,vertical:false)
             }
             Spacer(minLength:0)
             Divider().frame(height:76)
             VStack(alignment:.leading,spacing:6) {
-                Text("存储空间").fontWeight(.semibold)
+                HStack(spacing:8) {
+                    Image(deskName:"storage.drive").accessibilityHidden(true)
+                    Text("存储空间").fontWeight(.semibold)
+                }
                 if let info, info.total > 0 {
                     Text(String(format:"%.1f GB / %.1f GB",info.used,info.total)).monospacedDigit()
                     ProgressView(value:max(0,min(info.used / info.total,1))).padding(.top,4)
                 } else {
-                    Text("暂不可用").foregroundStyle(.secondary)
+                    Text("未知")
+                    ProgressView(value:0.0).padding(.top,4).accessibilityHidden(true)
                 }
             }.font(.system(size:16)).frame(width:194,alignment:.leading)
-        }.frame(height:118)
+        }.frame(minHeight:118)
     }
 
     private var queue: some View {
@@ -4215,16 +4692,6 @@ private struct Dashboard: View {
     }
 
     @State private var removalTarget = ""
-    private var pageLoading: Bool {
-        switch page {
-        case .files, .applications, .cleanup: return false // Lists handle loading within their own bounds.
-        case .devices: return !model.busy.isEmpty || direct.pending != nil
-        case .other: return model.readingQR || model.recoveringMicrophone || model.restartingWand
-        case .settings: return model.checkingUpdate || model.installingUpdate || model.converterUpdateBusy
-        case .history: return false // History is already local.
-        }
-    }
-
     private var deepCleaning: Bool { page == .cleanup && storageSection == .deep }
     private var appListPage: Page? {
         deepCleaning || (page == .applications && uninstalling) ? page : nil
@@ -4266,7 +4733,7 @@ private struct Dashboard: View {
             }
             if model.link.target == nil {
                 ContentUnavailableView("请先连接头显",systemImage:"vision.pro").frame(maxWidth:.infinity,maxHeight:.infinity)
-            } else if model.apps.isEmpty && !model.loadingApps {
+            } else if model.apps.isEmpty && (!model.loadingApps || model.appsAttemptedFor == model.link.target) {
                 ContentUnavailableView("未读取到第三方应用",systemImage:"square.grid.2x2").frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
                 ScrollView {
@@ -4277,7 +4744,7 @@ private struct Dashboard: View {
                         }
                     }
                 }.deskScrollMargins()
-                .deskListLoading(model.loadingApps || model.removing)
+                .deskListLoading(model.loadingApps && model.apps.isEmpty && model.appsAttemptedFor != model.link.target)
             }
         }.padding(.top,16)
         .alert("卸载应用？",isPresented:Binding(get:{removal != nil},set:{if !$0 { removal = nil }}),presenting:removal) { package in
@@ -4344,23 +4811,84 @@ private struct Dashboard: View {
         }
     }
 
-    private var records: some View {
-        Group {
-            if model.history.isEmpty {
-                VStack { Spacer(); ContentUnavailableView("暂无任务记录",systemImage:"clock"); Spacer() }
+    private var records: some View { TaskRecordsView(history:model.history,resultFilter:logResult) }
+}
+
+struct TaskRecordsView: View {
+    let history: [Record]
+    var resultFilter = "全部结果"
+    @State private var recordCategory = "全部"
+    var body: some View {
+        let categories = ["全部", "连接与配对", "应用管理", "文件管理", "空间管理", "截图、录屏与投屏", "更新与设置", "其他"]
+        let selected = history.filter {
+            (recordCategory == "全部" || $0.recordCategory == recordCategory) &&
+            (resultFilter == "全部结果" || $0.logOutcome == (resultFilter == "成功" ? "succeeded" : "failed"))
+        }
+        return VStack(alignment:.leading,spacing:12) {
+            ScrollView(.horizontal,showsIndicators:false) {
+                HStack(spacing:DeskControlStyle.actionGap) {
+                    ForEach(categories,id:\.self) { category in
+                        Button(category) { recordCategory = category }
+                            .buttonStyle(.plain).font(.system(size:13)).padding(.horizontal,7).frame(height:DeskControlStyle.height)
+                            .background(recordCategory == category ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08),
+                                        in:Capsule())
+                            .foregroundStyle(recordCategory == category ? Color.accentColor : Color.primary)
+                            .accessibilityAddTraits(recordCategory == category ? .isSelected : [])
+                    }
+                }
+            }.contentMargins(.horizontal,20,for:.scrollContent).padding(.top,12)
+            if selected.isEmpty {
+                VStack(spacing:20) {
+                    Image(deskName:"clock",side:40).foregroundStyle(.tertiary)
+                    Text(history.isEmpty ? "暂无操作日志" : "没有符合筛选条件的操作日志")
+                        .font(.system(size:15,weight:.semibold)).foregroundStyle(.secondary)
+                }
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
                 ScrollView {
                     LazyVStack(alignment:.leading,spacing:10) {
-                        ForEach(model.history) { record in
-                            let success = record.result.contains("成功") || record.result.contains("完成")
+                        ForEach(selected) { record in
+                            let events = record.events ?? []
+                            let last = events.last
+                            let success = record.logOutcome == "succeeded"
+                            let running = last != nil && last?.terminal == false
+                            let app = record.recordCategory == "应用管理" && record.application?.valid == true ? record.application : nil
                             HStack(alignment:.top,spacing:12) {
-                                Image(deskName:success ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                                    .foregroundStyle(success ? .green : .orange).font(.title3)
+                                if let app, !app.icon.isEmpty, let data = Data(base64Encoded:app.icon), let image = NSImage(data:data) {
+                                    Image(nsImage:image).resizable().scaledToFit().frame(width:40,height:40)
+                                        .accessibilityLabel(app.name.isEmpty ? app.package : app.name)
+                                }
+                                Image(deskName:running ? "clock" : success ? "checkmark.circle" : "exclamationmark.circle",side:18)
+                                    .foregroundStyle(running ? Color.accentColor : success ? Color.green : record.logOutcome == "cancelled" ? Color.secondary : Color.red).font(.title3)
                                 VStack(alignment:.leading,spacing:5) {
-                                    Text(record.name).font(.headline).lineLimit(2)
-                                    Text(record.date.formatted(date:.abbreviated,time:.shortened)).font(.caption).foregroundStyle(.secondary)
-                                    Text(record.result).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                                    Text(app.map { $0.name.isEmpty ? $0.package : $0.name } ?? record.name).font(.headline).lineLimit(2)
+                                    if let app {
+                                        if !app.name.isEmpty && app.name != app.package { Text(app.package).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                                        if record.name != app.package { Text(record.name).font(.callout).foregroundStyle(.secondary) }
+                                    }
+                                    HStack {
+                                        Text(record.recordCategory)
+                                        Text(record.date.formatted(date:.abbreviated,time:.shortened))
+                                        if let first = events.first, let last {
+                                            TimelineView(.periodic(from:.now,by:1)) { context in
+                                                let seconds = running ? max(0,Int(context.date.timeIntervalSince1970 - first.startedAt)) : last.elapsedMs / 1000
+                                                Text("\(running ? "进行中" : "耗时") \(seconds) 秒")
+                                            }
+                                        }
+                                    }.font(.caption).foregroundStyle(.secondary)
+                                    if events.isEmpty {
+                                        Text(record.result).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                                    } else {
+                                        ForEach(events,id:\.id) { event in
+                                            VStack(alignment:.leading,spacing:3) {
+                                                Text("\(event.stage) · \(event.message)").fixedSize(horizontal:false,vertical:true)
+                                                if event.state == "failed" {
+                                                    Text("代码：\(event.code)").font(.caption).foregroundStyle(.secondary)
+                                                }
+                                                if !event.action.isEmpty { Text("建议：\(event.action)").font(.caption).foregroundStyle(.secondary) }
+                                            }.font(.system(size:13))
+                                        }
+                                    }
                                 }.frame(maxWidth:.infinity,alignment:.leading)
                             }.padding(14).background(.background,in:RoundedRectangle(cornerRadius:12))
                                 .overlay(RoundedRectangle(cornerRadius:12).stroke(Color.secondary.opacity(0.14)))
@@ -4370,20 +4898,109 @@ private struct Dashboard: View {
             }
         }
     }
+
 }
 
-private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let model = Model()
+private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    private var menuIcons: [NSMenuItem:(title:String, image:NSImage)] = [:]
+
+    private func updateActionTitle(_ item:NSMenuItem, highlighted:Bool) {
+        guard let (title, source) = menuIcons[item] else { return }
+        let image = NSImage(size:NSSize(width:16,height:16),flipped:false) { rect in
+            source.draw(in:rect)
+            (highlighted ? NSColor.white : NSColor.labelColor).setFill()
+            rect.fill(using:.sourceAtop)
+            return true
+        }
+        let attachment = NSTextAttachment()
+        attachment.image = image
+        attachment.bounds = NSRect(x:0,y:-3,width:16,height:16)
+        let label = NSMutableAttributedString(attachment:attachment)
+        label.append(NSAttributedString(string:"  " + title))
+        item.attributedTitle = label
+    }
+
+    func menu(_ menu:NSMenu, willHighlight item:NSMenuItem?) {
+        for entry in menuIcons.keys {
+            updateActionTitle(entry,highlighted:entry === item)
+        }
+    }
+
+    func menuDidClose(_ menu:NSMenu) {
+        for entry in menuIcons.keys { updateActionTitle(entry,highlighted:false) }
+    }
+
+    private var statusItem: NSStatusItem?
+    private var connectionObserver: AnyCancellable?
+    private lazy var model = Model()
     private var mainWindow: NSWindow?
-    private let direct = DirectSession()
+    private lazy var direct = DirectSession()
     private var backgroundPoll: Timer?
+    private var taskEventPoll: Timer?
+    private var lifecycle: LinkDeskInstanceLifecycle?
+    private var isPrimary = false
+    private var takeoverRequester: pid_t?
+    private var startupPanel: NSPanel?
+    private var startupNotice: String?
 
     func applicationDidFinishLaunching(_ notification:Notification) {
         let event = NSAppleEventManager.shared().currentAppleEvent
         let login = event?.eventID == kAEOpenApplication &&
             event?.paramDescriptor(forKeyword:keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        do {
+            lifecycle = try LinkDeskInstanceLifecycle(
+                ready: { [weak self] in self?.startPrimary(login: login) },
+                focus: { [weak self] in self?.showMainWindow() },
+                requestQuit: { [weak self] in self?.requestTakeover(from: $0) },
+                notice: { [weak self] in self?.showStartupNotice($0, error: $1) },
+                exit: { NSApp.terminate(nil) }
+            )
+            lifecycle?.start()
+        } catch {
+            showStartupNotice("无法核验应用签名或单实例状态，请确认已打开的版本后重试。", error: true)
+        }
+    }
+
+    private func startPrimary(login: Bool) {
+        isPrimary = true
+        let item = NSStatusBar.system.statusItem(withLength:28)
+        statusItem = item
+        let menu = NSMenu()
+        let header = NSMenuItem()
+        let summary = NSHostingView(rootView:MenuDeviceSummary(model:model).frame(width:280,height:100))
+        summary.frame = NSRect(x:0,y:0,width:280,height:100)
+        header.view = summary
+        menu.addItem(header)
+        menu.addItem(.separator())
+        let status = NSMenuItem()
+        let view = NSHostingView(rootView:ConnectionRows(model:model,direct:direct,inMenu:true)
+            .frame(width:280,height:112))
+        view.frame = NSRect(x:0,y:0,width:280,height:112)
+        status.view = view
+        menu.addItem(status)
+        menu.addItem(.separator())
+        menu.delegate = self
+        func addAction(_ title:String, icon:String, action:Selector, target:AnyObject) {
+            let entry = menu.addItem(withTitle:title,action:action,keyEquivalent:"")
+            entry.target = target
+            guard let image = DeskArtwork.images[icon] else { return }
+            self.menuIcons[entry] = (title, image)
+            self.updateActionTitle(entry,highlighted:false)
+            entry.setAccessibilityLabel(title)
+        }
+        addAction("显示 VR LinkDesk",icon:"eye",action:#selector(showMainWindow),target:self)
+        addAction("退出 VR LinkDesk",icon:"power",action:#selector(NSApplication.terminate(_:)),target:NSApp)
+        let inset = NSMenuItem()
+        inset.isEnabled = false
+        inset.view = NSView(frame:NSRect(x:0,y:0,width:280,height:5))
+        menu.addItem(inset)
+        item.menu = menu
+        connectionObserver = bindMenuLogo(item, links:model.$link.eraseToAnyPublisher())
+        taskEventPoll = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
+            self?.model.consumeTaskEvents()
+        }
         if login {
-            model.startProtection()
+            model.startAudioInput()
             model.perform(quiet:true)
             direct.refresh()
             backgroundPoll = Timer.scheduledTimer(withTimeInterval:6,repeats:true) { [weak self] _ in
@@ -4396,6 +5013,46 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
         }
     }
 
+    private var canQuit: Bool {
+        !CaptureSection.blocksExit && !["safe", "clean", "restore", "purge"].contains(model.cleaning) &&
+            (!model.installingUpdate || model.installedUpdateVersion != nil) && !model.converterUpdateBusy &&
+            !model.fileBusy && !model.removing && model.jobs.isEmpty && direct.pending == nil &&
+            model.busy.isEmpty && model.pendingAction == nil
+    }
+
+    private func requestTakeover(from pid: pid_t) {
+        if canQuit {
+            NSApp.terminate(nil)
+        } else if takeoverRequester != pid {
+            takeoverRequester = pid
+            showMainWindow()
+            model.toast("新版正在等待。请先完成录制、传输或其他正在进行的任务。", info: true)
+        }
+    }
+
+    private func showStartupNotice(_ message: String?, error: Bool) {
+        guard startupNotice != message else { return }
+        startupNotice = message
+        startupPanel?.orderOut(nil)
+        startupPanel = nil
+        guard let message, let screen = NSScreen.main else { return }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 350, height: 110),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        if error { model.toast(message, error: true) }
+        panel.contentViewController = NSHostingController(rootView:
+            LinkDeskToast(model: model, additionalPending: error ? nil : message)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing))
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.level = .floating
+        panel.setFrameTopLeftPoint(NSPoint(x: screen.visibleFrame.maxX - panel.frame.width,
+                                           y: screen.visibleFrame.maxY))
+        startupPanel = panel
+        panel.orderFrontRegardless()
+    }
+
     func hideMainWindow() { mainWindow?.orderOut(nil) }
 
     func windowShouldClose(_ sender:NSWindow) -> Bool {
@@ -4405,18 +5062,30 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { false }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard isPrimary, !canQuit else { return .terminateNow }
+        showMainWindow()
+        model.toast("有任务正在进行，请完成后再退出。", error: true)
+        return .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if isPrimary { CaptureSection.closeLivePreview() }
+    }
+
     func applicationShouldHandleReopen(_ sender:NSApplication, hasVisibleWindows flag:Bool) -> Bool {
         showMainWindow()
         return false
     }
 
-    func showMainWindow() {
+    @objc func showMainWindow() {
+        guard isPrimary else { startupPanel?.orderFrontRegardless(); return }
         NSApp.setActivationPolicy(.regular)
         if mainWindow == nil {
             backgroundPoll?.invalidate()
             backgroundPoll = nil
             let window = NSWindow(
-                contentRect:NSRect(x:0,y:0,width:1030,height:790),
+                contentRect:NSRect(x:0,y:0,width:1046,height:790),
                 styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],
                 backing:.buffered,
                 defer:false
@@ -4424,7 +5093,7 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
             window.title = "VR LinkDesk"
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
-            window.contentMinSize = NSSize(width:910,height:620)
+            window.contentMinSize = NSSize(width:926,height:620)
             window.contentViewController = NSHostingController(rootView:Dashboard(model:model,direct:direct,hideMainWindow:{ [weak self] in
                 self?.hideMainWindow()
             }))
@@ -4440,29 +5109,41 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
     }
 }
 
-private struct LinkDeskMenu: View {
-    let appDelegate: LinkDeskAppDelegate
-
-    var body: some View {
-        Button("显示 VR LinkDesk",action:appDelegate.showMainWindow)
-        Divider()
-        Button("退出 VR LinkDesk") {
-            if CaptureSection.blocksExit { appDelegate.showMainWindow(); return }
-            NSApp.terminate(nil)
+func bindMenuLogo(_ item:NSStatusItem, links:AnyPublisher<Link,Never>) -> AnyCancellable {
+    // Use the emitted value: @Published sends before model.link changes.
+    links.map { $0.usbConnected || $0.wifiConnected }.removeDuplicates()
+        .receive(on:DispatchQueue.main)
+        .sink { [weak item] connected in
+            item?.button?.image = menuLogo(connected:connected)
+            item?.button?.setAccessibilityLabel(connected ? "VR LinkDesk，头显已连接" : "VR LinkDesk，头显未连接")
         }
+}
+
+private func menuLogo(connected:Bool) -> NSImage {
+    NSImage(size:NSSize(width:22,height:18),flipped:true) { _ in
+        let visor = NSBezierPath()
+        visor.move(to:NSPoint(x:0.5,y:9))
+        visor.curve(to:NSPoint(x:11,y:2.5),controlPoint1:NSPoint(x:0.5,y:3.5),controlPoint2:NSPoint(x:4,y:2.5))
+        visor.curve(to:NSPoint(x:21.5,y:9),controlPoint1:NSPoint(x:18,y:2.5),controlPoint2:NSPoint(x:21.5,y:3.5))
+        visor.curve(to:NSPoint(x:14,y:14),controlPoint1:NSPoint(x:21.5,y:15),controlPoint2:NSPoint(x:18,y:17))
+        visor.curve(to:NSPoint(x:8,y:14),controlPoint1:NSPoint(x:12,y:12),controlPoint2:NSPoint(x:10,y:12))
+        visor.curve(to:NSPoint(x:0.5,y:9),controlPoint1:NSPoint(x:4,y:17),controlPoint2:NSPoint(x:0.5,y:15))
+        visor.close()
+        (connected ? NSColor.systemGreen : NSColor.systemRed).setFill()
+        visor.fill()
+        return true
     }
 }
 
 @main struct Assistant: App {
     @NSApplicationDelegateAdaptor(LinkDeskAppDelegate.self) private var appDelegate
 
+    init() {
+        // AppKit reads milliseconds. Registration stays local to this process.
+        UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 200])
+    }
+
     var body: some Scene {
-        MenuBarExtra {
-            LinkDeskMenu(appDelegate:appDelegate)
-        } label: {
-            let icon = (NSImage(named: "LinkDesk") ?? NSApp.applicationIconImage!).copy() as! NSImage
-            let _ = icon.size = NSSize(width: 18, height: 18)
-            Image(nsImage: icon).renderingMode(.original).accessibilityLabel("VR LinkDesk")
-        }.menuBarExtraStyle(.menu)
+        Settings { EmptyView() }
     }
 }

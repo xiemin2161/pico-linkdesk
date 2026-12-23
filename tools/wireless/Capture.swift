@@ -1,9 +1,11 @@
 import SwiftUI
 import AppKit
 import ImageIO
-
+import Combine
+import Darwin
 import AVFoundation
 import AVKit
+
 
 private struct CaptureFile {
     let id: URL
@@ -136,18 +138,351 @@ private final class CaptureState: ObservableObject {
 
 }
 
+enum PicoCastAddress {
+    static func url(from input: String) -> URL? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var address = URLComponents(string: text.contains("://") ? text : "http://" + text),
+              address.scheme == "http" || address.scheme == "https",
+              address.user == nil, address.password == nil, address.query == nil, address.fragment == nil,
+              address.port == nil || address.port == 3342,
+              ["", "/", "/cast", "/cast/"].contains(address.percentEncodedPath),
+              let host = address.host else { return nil }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = octets.compactMap { UInt8($0) }
+        guard octets.count == 4, numbers.count == 4, numbers.map(String.init).joined(separator: ".") == host,
+              numbers[0] == 10 || (numbers[0] == 172 && (16...31).contains(numbers[1])) ||
+              (numbers[0] == 192 && numbers[1] == 168) else { return nil }
+        address.port = 3342
+        address.path = "/cast"
+        return address.url
+    }
+
+    static func verified(_ link: Link) -> URL? {
+        guard link.vendor == "pico", link.live || link.wifiConnected else { return nil }
+        let host = link.endpoint.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+        return url(from: host)
+    }
+}
+
+private final class PicoCastProcess {
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+    private let callback: (String) -> Void
+
+    init(resources: URL, profile: URL, address: URL, callback: @escaping (String) -> Void) throws {
+        self.callback = callback
+        process.executableURL = resources.appendingPathComponent("runtime/Electron.app/Contents/MacOS/Electron")
+        process.arguments = [resources.appendingPathComponent("component/main.cjs").path,
+                             address.absoluteString, profile.path, CaptureFile.folder.path]
+        process.currentDirectoryURL = profile
+        process.standardInput = input
+        process.standardOutput = output
+        let log = profile.appendingPathComponent("launch.log")
+        let logFD = open(log.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        process.standardError = logFD >= 0 ? FileHandle(fileDescriptor: logFD, closeOnDealloc: true) : FileHandle.nullDevice
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw POSIXError(.EIO)
+        }
+    }
+
+    func start() throws {
+        try process.run()
+        DispatchQueue.global(qos: .userInitiated).async { [output, callback] in
+            var pending = Data()
+            while true {
+                let block = output.fileHandleForReading.availableData
+                guard !block.isEmpty else { break }
+                pending.append(block)
+                while let end = pending.firstIndex(of: 10) {
+                    let action = String(decoding: pending[..<end], as: UTF8.self)
+                    pending.removeSubrange(...end)
+                    DispatchQueue.main.async { callback(action) }
+                }
+                if pending.count > 1024 { pending.removeAll() }
+            }
+            DispatchQueue.main.async { callback("ended") }
+        }
+    }
+
+    var isRunning: Bool { process.isRunning }
+
+    func send(_ fields: [String: Any]) {
+        guard process.isRunning, var bytes = try? JSONSerialization.data(withJSONObject: fields) else { return }
+        bytes.append(10)
+        try? input.fileHandleForWriting.write(contentsOf: bytes)
+    }
+
+    func close() {
+        send(["command": "close"])
+        try? input.fileHandleForWriting.close()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { [process] in
+            if process.isRunning { process.terminate() }
+        }
+    }
+}
+
+private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObject {
+    static let shared = LiveCaptureWindow()
+    @Published private(set) var retryAvailable = false
+    @Published private(set) var opening = false
+    private(set) var mediaBusy = false
+    private(set) var lastCastAddress: URL?
+    private var window: NSWindow?
+    private var cast: PicoCastProcess?
+    private var retiringCast: PicoCastProcess?
+    private var attempt: UUID?
+    private var startupTimeout: DispatchWorkItem?
+    private var updates: [AnyCancellable] = []
+    private var model: Model?
+    private var mediaSaved: (() -> Void)?
+    private var castTask, closeTask, screenshotTask, recordingTask: NativeTaskRecord?
+    private var closeUnconfirmed = false
+
+    func show(model: Model, address: URL?, mediaSaved: @escaping () -> Void) {
+        if let cast {
+            cast.send(["command": "raise"])
+            return
+        }
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        self.model = model
+        self.mediaSaved = mediaSaved
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 570),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = "实时画面"
+        window.contentMinSize = NSSize(width: 480, height: 330)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentViewController = NSHostingController(rootView: LiveCaptureView(
+            preview: self, model: model, enteringCastAddress: address == nil,
+            close: { [weak window] in window?.performClose(nil) }))
+        self.window = window
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        if let address {
+            startCast(address)
+        } else {
+            model.toast("请在头显开启「投屏至网页」，再输入投屏地址。", info: true)
+        }
+    }
+
+    func startCast(_ address: URL) {
+        guard let model else { return }
+        stop()
+        lastCastAddress = address
+        guard retiringCast?.isRunning != true else {
+            fail("正在关闭上一次网页投屏，请稍后重试。")
+            return
+        }
+        retiringCast = nil
+        opening = true
+        castTask = model.beginRecordedTask("截图、录屏与投屏", "打开实时画面")
+        do {
+            guard let base = Bundle.main.resourceURL else { throw POSIXError(.ENOENT) }
+            let resources = base.appendingPathComponent("PicoCast", isDirectory: true)
+            let profile = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/VR LinkDesk/PicoCast", isDirectory: true)
+            try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let id = UUID()
+            let bridge = try PicoCastProcess(resources: resources, profile: profile, address: address) { [weak self] action in
+                guard let self, self.attempt == id else { return }
+                self.receive(action)
+            }
+            try bridge.start()
+            cast = bridge
+            attempt = id
+            let publish = { [weak self] in DispatchQueue.main.async { self?.reportState() } }
+            updates = [model.objectWillChange.sink(receiveValue: publish)]
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.attempt == id, self.opening else { return }
+                self.fail("投屏窗口未能启动，请重试。")
+            }
+            startupTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+        } catch {
+            fail("无法启动网页投屏组件，请重试。")
+        }
+    }
+
+    private func reportState() {
+        guard let model, !opening else { return }
+        cast?.send([
+            "notice": model.notice,
+            "failed": model.failed
+        ])
+    }
+
+    private func receive(_ action: String) {
+        switch action {
+        case "ready":
+            startupTimeout?.cancel()
+            startupTimeout = nil
+            opening = false
+            window?.orderOut(nil)
+            reportState()
+            if let task = castTask { model?.recordTaskStep(task,stage:"接收器启动",state:"running",code:"CAST_READY",message:"接收窗口已打开，等待头显画面。") }
+        case "cast-playing":
+            if let task = castTask { model?.recordTaskStep(task,stage:"视频连接",state:"succeeded",code:"CAST_PLAYING",message:"已收到头显视频画面。",terminal:true); castTask = nil }
+        case "cast-interrupted":
+            let task = castTask ?? model?.beginRecordedTask("截图、录屏与投屏", "实时画面连接")
+            if let task { model?.recordTaskStep(task,stage:"视频连接",state:"failed",code:"CAST_INTERRUPTED",message:"头显画面未连接或已中断。",action:"请检查头显投屏状态后重试。",terminal:true) }
+            castTask = nil
+        case "cast-closing":
+            closeUnconfirmed = false
+            closeTask = model?.beginRecordedTask("截图、录屏与投屏", "退出实时画面")
+            if let task = closeTask { model?.recordTaskStep(task,stage:"结束投屏",state:"running",code:"CAST_RELEASING",message:"正在结束头显投屏并保存媒体。") }
+        case "cast-release-confirmed":
+            if let task = closeTask { model?.recordTaskStep(task,stage:"结束投屏",state:"succeeded",code:"CAST_RELEASED",message:"网页已确认结束投屏。") }
+        case "screenshot-started":
+            screenshotTask = model?.beginRecordedTask("截图、录屏与投屏", "实时画面截图")
+        case "screenshot-failed":
+            if let task = screenshotTask { model?.recordTaskStep(task,stage:"保存截图",state:"failed",code:"SCREENSHOT_FAILED",message:"截图未能保存。",action:"请检查投屏画面与本机存储空间。",terminal:true); screenshotTask = nil }
+        case "recording-started":
+            recordingTask = model?.beginRecordedTask("截图、录屏与投屏", "实时画面录屏")
+            if let task = recordingTask { model?.recordTaskStep(task,stage:"录制",state:"running",code:"RECORDING_STARTED",message:"正在录制本机投屏画面。") }
+        case "recording-saving":
+            if let task = recordingTask { model?.recordTaskStep(task,stage:"保存录屏",state:"running",code:"RECORDING_SAVING",message:"正在保存录屏。") }
+        case "recording-failed":
+            let task = recordingTask ?? model?.beginRecordedTask("截图、录屏与投屏", "实时画面录屏")
+            if let task { model?.recordTaskStep(task,stage:"录制",state:"failed",code:"RECORDING_FAILED",message:"录屏未能完成。",action:"请检查投屏画面与本机存储空间。",terminal:true) }
+            recordingTask = nil
+        case "media-busy": mediaBusy = true
+        case "media-idle": mediaBusy = false
+        case "screenshot-saved":
+            if let task = screenshotTask { model?.recordTaskStep(task,stage:"保存截图",state:"succeeded",code:"SCREENSHOT_SAVED",message:"截图已保存到本机。",terminal:true); screenshotTask = nil }; mediaSaved?()
+        case "recording-saved":
+            if let task = recordingTask { model?.recordTaskStep(task,stage:"保存录屏",state:"succeeded",code:"RECORDING_SAVED",message:"录屏已保存到本机。",terminal:true); recordingTask = nil }; mediaSaved?()
+        case "cast-release-unconfirmed":
+            closeUnconfirmed = true
+            if let task = closeTask { model?.recordTaskStep(task,stage:"结束投屏",state:"failed",code:"CAST_RELEASE_UNCONFIRMED",message:"未能确认头显端已结束投屏。",action:"请在头显内查看投屏状态。") }
+            model?.toast("未能确认头显端已结束投屏，可在头显内查看投屏状态。", error: true)
+        case "close":
+            if let task = closeTask { model?.recordTaskStep(task,stage:"关闭窗口",state:closeUnconfirmed ? "failed" : "succeeded",code:closeUnconfirmed ? "CAST_CLOSE_UNCONFIRMED" : "CAST_CLOSED",message:closeUnconfirmed ? "窗口已关闭，头显结束状态未确认。" : "实时画面窗口已关闭。",action:closeUnconfirmed ? "请在头显内查看投屏状态。" : "",terminal:true); closeTask = nil }
+            window?.performClose(nil)
+        case "failure", "ended": fail("网页投屏已中断，请重试。")
+        default: break
+        }
+    }
+
+    private func fail(_ message: String) {
+        if let task = castTask { model?.recordTaskStep(task,stage:"启动接收器",state:"failed",code:"CAST_START_FAILED",message:"投屏接收器未能正常启动。",action:"请检查头显投屏和应用后重试。",terminal:true); castTask = nil }
+        stop()
+        window?.makeKeyAndOrderFront(nil)
+        retryAvailable = lastCastAddress != nil
+        model?.toast(message, error: true)
+    }
+
+    func stop() {
+        if let task = castTask { model?.recordTaskStep(task,stage:"视频连接",state:"cancelled",code:"CAST_CANCELLED",message:"已停止等待头显画面。",terminal:true); castTask = nil }
+        attempt = nil
+        opening = false
+        mediaBusy = false
+        startupTimeout?.cancel()
+        startupTimeout = nil
+        updates.removeAll()
+        if let cast {
+            retiringCast = cast
+            cast.close()
+        }
+        cast = nil
+        retryAvailable = false
+    }
+
+    func retry() {
+        guard let address = lastCastAddress, retryAvailable, cast == nil else { return }
+        startCast(address)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if mediaBusy {
+            model?.toast("正在保存投屏画面，请稍候。", info: true)
+            return false
+        }
+        return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        stop()
+        window = nil
+        model = nil
+        lastCastAddress = nil
+        mediaSaved = nil
+    }
+}
+
+private struct LiveCaptureView: View {
+    @ObservedObject var preview: LiveCaptureWindow
+    @ObservedObject var model: Model
+    @State var enteringCastAddress: Bool
+    let close: () -> Void
+    @State private var castInput = ""
+
+    private func connectCast() {
+        guard let address = PicoCastAddress.url(from: castInput) else {
+            model.toast("请输入头显「投屏至网页」显示的局域网地址。", error: true)
+            return
+        }
+        enteringCastAddress = false
+        preview.startCast(address)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.black.accessibilityLabel("头显实时画面")
+            Divider()
+            HStack(spacing: DeskControlStyle.actionGap) {
+                Spacer()
+                DeskAction("网页投屏") {
+                    castInput = (preview.lastCastAddress ?? PicoCastAddress.verified(model.link))?.absoluteString ?? ""
+                    enteringCastAddress = true
+                }.disabled(preview.opening)
+                DeskAction("重试", action: preview.retry)
+                    .disabled(!preview.retryAvailable)
+                DeskAction("退出", action: close)
+            }.padding(12)
+        }
+        .overlay(alignment: .topTrailing) {
+            LinkDeskToast(model: model, additionalPending: preview.opening ? "正在打开实时画面…" : nil)
+        }
+        .sheet(isPresented: $enteringCastAddress) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("网页投屏").font(.headline)
+                TextField("头显「投屏至网页」显示的地址", text: $castInput)
+                    .onSubmit(connectCast)
+                HStack(spacing: DeskControlStyle.actionGap) {
+                    Spacer()
+                    DeskAction("取消") { enteringCastAddress = false }
+                    DeskAction("连接", prominent: true, action: connectCast)
+                        .disabled(castInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(18)
+            .frame(width: 416)
+            .overlay(alignment: .topTrailing) { LinkDeskToast(model: model) }
+        }
+    }
+}
+
 struct CaptureSection: View {
+    static func closeLivePreview() { LiveCaptureWindow.shared.stop() }
+
     static var blocksExit: Bool {
         let state = CaptureState.shared
-        return state.session != nil || state.shooting || state.stopping || state.cleaning
+        return state.session != nil || state.shooting || state.stopping || state.cleaning || LiveCaptureWindow.shared.mediaBusy
     }
 
     @ObservedObject var model: Model
+    @ObservedObject var direct: DirectSession
     let target: String?
     @ObservedObject private var state = CaptureState.shared
-
     @State private var hovered: URL?
     @State private var videoPreview: LocalCapture?
+
 
     private struct Batch {
         let video: Bool
@@ -278,8 +613,17 @@ struct CaptureSection: View {
         }
     }
 
+    private func shoot() {
+        guard let target, target == model.link.target, model.ready, !state.shooting, !state.cleaning else { return }
+        state.shooting = true
+        perform(["capture",target]) { ok in
+            state.shooting = false
+            if ok { reload(); model.toast("截图已保存到本机") }
+        }
+    }
+
     private func record() {
-        guard let target, target == model.link.target, model.ready else { return }
+        guard let target, target == model.link.target, model.ready, !state.cleaning else { return }
         if let session = state.session {
             guard state.owner == target, !state.stopping else { return }
             state.stopping = true
@@ -302,17 +646,11 @@ struct CaptureSection: View {
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             HStack(spacing:DeskControlStyle.actionGap) {
-                Label("截图与录制",deskImage:"video").font(.title3.bold()).foregroundStyle(.primary)
+                Label("截图、录屏与投屏",deskImage:"video").font(.title3.bold()).foregroundStyle(.primary)
                 Spacer(minLength:4)
                 Group {
-                    DeskAction(state.shooting ? "截图中…" : "一键截图",icon:"camera",prominent:true) {
-                        guard let target, target == model.link.target, model.ready, !state.shooting else { return }
-                        state.shooting = true
-                        perform(["capture",target]) { ok in
-                            state.shooting = false
-                            if ok { reload(); model.toast("截图已保存到本机") }
-                        }
-                    }.disabled(state.shooting)
+                    DeskAction(state.shooting ? "截图中…" : "一键截图",icon:"camera",prominent:true,action:shoot)
+                        .disabled(state.shooting)
                     DeskAction(state.stopping ? "保存中…" : state.session == nil ? "一键录制" : "停止录制",
                                icon:state.session == nil ? "record.circle" : "stop.fill",
                                role:state.session == nil ? nil : .destructive, action:record)
@@ -325,6 +663,12 @@ struct CaptureSection: View {
                         if !NSWorkspace.shared.open(CaptureFile.folder) { model.toast("无法打开历史文件夹",error:true) }
                     } catch { model.toast(error.localizedDescription,error:true) }
                 }.help("打开本机截图与录屏文件夹")
+                DeskAction("实时画面",icon:"video") {
+                    let pairedAddress = direct.status?.verifiedHeadsetToken != nil && !direct.isOtherHeadset(model)
+                        ? direct.status?.headsetAddress.flatMap(PicoCastAddress.url(from:)) : nil
+                    let address = PicoCastAddress.verified(model.link) ?? pairedAddress
+                    LiveCaptureWindow.shared.show(model:model,address:address,mediaSaved:reload)
+                }
             }
             if state.recent.isEmpty {
                 Text("暂无截图或录制").foregroundStyle(.secondary).frame(maxWidth:.infinity,minHeight:74)
@@ -335,8 +679,8 @@ struct CaptureSection: View {
                         if item.id.pathExtension.lowercased() == "mp4" { videoPreview = item }
                         else { NSWorkspace.shared.open(item.id) }
                     } label: {
-                        VStack(alignment:.leading,spacing:5) {
-                            Color.black.aspectRatio(1.78,contentMode:.fit)
+                        VStack(alignment:.leading,spacing:6) {
+                            Color.black.aspectRatio(16.0/9.0,contentMode:.fit)
                                 .overlay(Image(nsImage:item.preview).resizable().scaledToFill())
                                 .overlay {
                                     if item.id.pathExtension.lowercased() == "mp4" {
@@ -351,20 +695,27 @@ struct CaptureSection: View {
                                 .clipShape(RoundedRectangle(cornerRadius:7))
                             Text(item.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
                         }
+                        .padding(8)
+                        .background(Color.accentColor.opacity(hovered == item.id ? 0.08 : 0),
+                                    in:RoundedRectangle(cornerRadius:12))
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .overlay(alignment:.topTrailing) {
                         if hovered == item.id && !state.cleaning {
                             Button { trash(item) } label: {
                                 Image(deskName:"trash")
                                     .font(.system(size:14,weight:.medium))
                                     .foregroundStyle(.white)
-                                    .frame(width:28,height:28)
+                                    .frame(width:30,height:30)
                                     .background(.black.opacity(0.68),in:Circle())
-                                    .contentShape(Circle())
+                                    .frame(width:40,height:40)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
                             .help("移到本机废纸篓")
                             .accessibilityLabel(item.id.pathExtension == "mp4" ? "删除本机录屏" : "删除本机截图")
-                            .padding(6)
+                            .padding(8)
                         }
                     }
                     .onHover { inside in
@@ -389,7 +740,6 @@ struct CaptureSection: View {
             .disabled(state.cleaning || state.shooting || state.session != nil)
         }.buttonStyle(PressFeedback()).frame(maxWidth:.infinity,alignment:.leading).onAppear { if state.scan == nil { reload() } }
         .sheet(item:$videoPreview) { item in CaptureVideoPreview(url:item.id) }
-        .preference(key: DeskLoadingKey.self, value: state.shooting || state.stopping || state.cleaning)
         .alert("清除\(pending?.title ?? "")？",isPresented:Binding(get:{pending != nil},set:{if !$0 { pending = nil }}),presenting:pending) { batch in
             Button("取消",role:.cancel) {}
             Button(batch.target == nil ? "移到废纸篓" : "永久删除",role:.destructive) { clear(batch) }

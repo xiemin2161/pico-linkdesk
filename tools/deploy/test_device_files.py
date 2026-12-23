@@ -42,6 +42,27 @@ class SharedStorageTests(unittest.TestCase):
     def run_files(self, action, path, local=""):
         return device_files.run(self.adb, action, path, local)
 
+    def test_protection_tree_names_and_types_only(self):
+        (self.device / "相册").mkdir()
+        (self.device / "相册" / "图片.jpg").write_bytes(b"abc")
+        (self.device / "shortcut").symlink_to(self.device / "相册")
+        self.assertEqual(self.run_files("tree", "")["items"], [{"name":"相册", "dir":True}])
+        self.assertEqual(self.run_files("tree", "相册")["items"], [{"name":"图片.jpg", "dir":False}])
+        self.assertEqual(self.run_files("list", "相册")["items"][0]["size"], 3)
+        with self.assertRaises(RuntimeError):
+            self.run_files("tree", "shortcut")
+
+    def test_batch_sizes_preserve_unusual_names_and_batch_boundaries(self):
+        expected = {f"{i:03d} 中文\n* ?": i for i in range(135)}
+        expected[".hidden"] = 91
+        for name, size in expected.items():
+            (self.device / name).write_bytes(b"x" * size)
+        (self.device / "folder").mkdir()
+        (self.device / "ignored").symlink_to(self.device / ".hidden")
+        rows = self.run_files("list", "")["items"]
+        self.assertEqual(rows[0], dict(name="folder", dir=True, size=0))
+        self.assertEqual({r["name"]:r["size"] for r in rows[1:]}, expected)
+
     def test_binary_transfer_listing_and_deletion(self):
         name = "中文 'a\"; $() *\t\n文件.bin"
         directory = "共享 空间"

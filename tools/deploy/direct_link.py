@@ -163,6 +163,8 @@ class Bridge:
         self.files = {}
         self.folder = ""
         self.last_seen = None
+        self.cast_source = None
+        self.cast_conflict_until = 0
         self.folders = False
         self.can_delete = False
 
@@ -186,6 +188,8 @@ class Bridge:
                 self.server = self.thread = None
                 self.folder = ""
                 self.last_seen = None
+                self.cast_source = None
+                self.cast_conflict_until = 0
                 self.files = {}
                 self.folders = self.can_delete = False
                 if self.job:
@@ -224,6 +228,10 @@ class Bridge:
             revision = getattr(self, "awake_revision", "")
             if online and revision:
                 state["awakeRevision"] = revision
+            now = monotonic()
+            if (online and self.cast_source and now - self.cast_source[1] <= ONLINE_SECONDS
+                    and now >= self.cast_conflict_until):
+                state["headsetAddress"] = self.cast_source[0]
             return state
 
     def list(self):
@@ -322,10 +330,20 @@ class Bridge:
         self.folders, self.can_delete = folders, can_delete
         self.last_seen = monotonic()
 
-    def poll(self, server, manifest):
+    def poll(self, server, manifest, source=None):
+        try:
+            address = ipaddress.IPv4Address(source)
+        except (ValueError, TypeError):
+            address = None
         with self.changed:
             if self.server is not server:
                 raise ProtocolError(503, "直连服务已停止。")
+            if address and any(address in network for network in LOCAL_NETWORKS):
+                now = monotonic()
+                previous = self.cast_source
+                if previous and previous[0] != str(address) and now - previous[1] <= ONLINE_SECONDS:
+                    self.cast_conflict_until = now + ONLINE_SECONDS
+                self.cast_source = (str(address), now)
             self.publish_manifest(*manifest)
             if self.job and self.job.phase == "refreshing":
                 self.finish(self.job)
@@ -437,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
         revision = document.get("awakeRevision")
         if isinstance(revision, str) and len(revision) <= 36:
             self.bridge.awake_revision = revision
-        self.respond(200, {"job": self.bridge.poll(self.server, manifest),
+        self.respond(200, {"job": self.bridge.poll(self.server, manifest, self.client_address[0]),
                            "usbConnected": (self.bridge.usb_seen is not None and monotonic() - self.bridge.usb_seen <= 15),
                            "computerName": self.bridge.computer_name,
                            "computerSystem": {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "")})

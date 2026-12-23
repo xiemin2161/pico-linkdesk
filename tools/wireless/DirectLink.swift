@@ -82,7 +82,9 @@ final class DirectSession: ObservableObject {
         let awakeRevision: String?
         let paired: Bool, online: Bool, host: String
         let awaitingConfirmation: Bool?
+        let pairingHint: String?
         let headsetToken: String?
+        let headsetAddress: String?
         var hasPairing: Bool { paired || awaitingConfirmation == true }
         var verifiedHeadsetToken: String? {
             guard paired, online, let headsetToken, !headsetToken.isEmpty else { return nil }
@@ -119,24 +121,32 @@ final class DirectSession: ObservableObject {
         return current != paired
     }
 
-    func pairingText(_ model: Model) -> String {
-        guard let state = status else { return "检测中" }
-        if isOtherHeadset(model) { return "未配对" }
-        if state.awaitingConfirmation == true { return "等待确认" }
-        if model.currentPairingNeedsRepair { return "需重新配对" }
-        return state.paired ? "已配对" : "未配对"
+    static func labels(_ state:Status?, other:Bool, repair:Bool, checkingHelper:Bool, failed:Bool) -> (pair:String, assistant:String) {
+        let pair: String
+        if let state {
+            if other { pair = "未配对" }
+            else if state.awaitingConfirmation == true { pair = "等待确认" }
+            else if repair { pair = "需要配对" }
+            else { pair = state.paired ? "已配对" : "未配对" }
+        } else { pair = "检测中" }
+        if checkingHelper { return (pair, "检查助手") }
+        if failed { return (pair, "检查失败") }
+        guard pair == "已配对" else { return (pair, pair) }
+        return (pair, state?.online == true ? "已连接" : "未连接")
     }
 
-    func connectionText(_ model: Model) -> String {
-        guard let state = status else { return "检测中" }
-        if isOtherHeadset(model) { return "未配对" }
-        if state.awaitingConfirmation == true { return "等待确认" }
-        if model.currentPairingNeedsRepair { return "需重新配对" }
-        guard state.paired else { return "未配对" }
-        return state.online ? "已连接" : "未连接"
+    private func labels(_ model: Model) -> (pair:String, assistant:String) {
+        let current = model.link.target ?? model.link.autoToken ?? ""
+        let paired = status?.headsetToken ?? ""
+        let other = !current.isEmpty && !paired.isEmpty && current != paired
+        return Self.labels(status, other:other, repair:model.currentPairingNeedsRepair,
+                    checkingHelper:model.busy == "repair-companion", failed:model.failedCompanionToken != nil)
     }
 
-    func refresh(_ link: Link? = nil) {
+    func pairingText(_ model: Model) -> String { labels(model).pair }
+    func connectionText(_ model: Model) -> String { labels(model).assistant }
+
+    func refresh(_ link: Link? = nil, retry: Bool = true) {
         guard !checking, pending == nil else { return }
         checking = true
         request(DirectRequest(op:"status", usbToken:link.map { $0.usbConnected ? ($0.target ?? "") : "" }, wirelessToken:link.map { $0.wifiConnected ? ($0.target ?? "") : "" }),Status.self) { result in
@@ -144,7 +154,9 @@ final class DirectSession: ObservableObject {
             switch result {
             case .success(let status):
                 self.status = status
-            case .failure: self.status = nil
+            case .failure:
+                if retry { self.refresh(link, retry:false) }
+                else { self.status = nil }
             }
         }
     }
@@ -176,6 +188,7 @@ final class DirectSession: ObservableObject {
     func unpair(using model: Model) {
         perform(DirectRequest(op:"unpair"),pending:"正在解除头显助手配对…",model:model) {
             self.status = nil
+            model.perform()
         }
     }
 }
@@ -188,14 +201,17 @@ struct DirectLinkRows: View {
     var body: some View {
         let hasPairing = session.status?.hasPairing == true && !session.isOtherHeadset(model)
         let status = session.pairingText(model)
+        let hint = session.isOtherHeadset(model) ? "" : session.status?.pairingHint ?? ""
         VStack(alignment:.leading,spacing:6) {
             HStack(spacing:DeskControlStyle.actionGap) {
                 DeviceRowLabel(title:"电脑与头显配对",icon:"pair")
                 Spacer()
                 Text(status)
-                    .foregroundStyle(status == "已配对" ? Color.green : Color.secondary)
+                    .foregroundStyle(deviceStatusColor(status))
+                    .help(hint)
                 DeskAction(hasPairing ? "重新配对" : "USB 配对",icon:"link") { model.showDirectPairing() }
-                    .disabled(!model.ready || !model.link.usbConnected || session.status?.awaitingConfirmation == true)
+                    .disabled(!model.ready || !model.link.usbConnected)
+                    .help(hint)
                 if hasPairing {
                     DeskAction("解除配对",icon:"link.badge.minus",role:.destructive) { confirmingUnpair = true }
                 }
@@ -209,7 +225,7 @@ struct DirectLinkRows: View {
             Button("取消",role:.cancel) {}
             Button("解除配对",role:.destructive) { session.unpair(using:model) }
         } message: {
-            Text("解除后需通过 USB 重新配对。")
+            Text("将断开这台头显的 Wi-Fi 调试连接，保留自动重连设置。解除后需通过 USB 重新配对。")
         }
     }
 }

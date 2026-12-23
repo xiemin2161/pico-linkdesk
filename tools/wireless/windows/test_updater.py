@@ -90,6 +90,21 @@ class UpdateTests(unittest.TestCase):
                 updater.discard(installer)
                 self.assertEqual(list(Path(parent).iterdir()), [])
 
+    def test_download_reports_written_bytes_before_verification(self):
+        content = b"D" * (128 * 1024 + 31)
+        update = updater.select_update(release(content=content), "0.22.0")
+        progress = Mock()
+        with TemporaryDirectory() as parent, patch.object(updater, "build_opener") as opener:
+            from tempfile import mkdtemp
+            opener.return_value.open.return_value = Response(content)
+            with patch.object(updater, "mkdtemp", side_effect=lambda **kwargs: mkdtemp(dir=parent, **kwargs)):
+                installer = updater.download(update, progress=progress)
+            self.assertEqual([call.args for call in progress.call_args_list],
+                             [(0, len(content)), (128 * 1024, len(content)),
+                              (len(content), len(content)), (0, None)])
+            self.assertEqual(installer.read_bytes(), content)
+            updater.discard(installer)
+
     def test_launch_runs_only_the_gui_installer(self):
         installer = Path("test") / "VR-LinkDesk-Windows-x64-0.23.0-Setup.exe"
         with patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), patch.object(subprocess, "Popen") as spawn:

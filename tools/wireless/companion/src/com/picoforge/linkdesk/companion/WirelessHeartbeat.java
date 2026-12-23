@@ -13,6 +13,11 @@ public final class WirelessHeartbeat extends BroadcastReceiver {
     static volatile String awakeRevision = "";
 
     @Override public void onReceive(Context context, Intent intent) {
+        if ("com.picoforge.linkdesk.companion.PAIRING_CONFIRMATION".equals(intent.getAction())) {
+            if (isOrderedBroadcast() && Pairing.confirmsPairing(context, intent.getStringExtra("pin"),
+                    intent.getStringExtra("nonce"), intent.getStringExtra("proof"))) setResultCode(1);
+            return;
+        }
         // Only invalidate cached state. Never take a setting value from a broadcast.
         if ("com.picoforge.linkdesk.companion.AWAKE_CHANGED".equals(intent.getAction())) {
             awakeRevision = java.util.UUID.randomUUID().toString();

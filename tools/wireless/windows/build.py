@@ -89,6 +89,8 @@ jre = fetch("jre.zip", "https://github.com/adoptium/temurin17-binaries/releases/
             "739d8f2fd286dc2736d55cc8c9260980baefd275ad48cda242335bb0f08e0795")
 python = fetch("python.zip", "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
                "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3")
+zxing = fetch("zxing-2.3.0.zip", "https://files.pythonhosted.org/packages/48/6d/a0c3a690963159788b98d947d8a97f55fb0d998ca1f58534618cc96c7c6d/zxing_cpp-2.3.0-cp312-cp312-win_amd64.whl",
+              "3771e5b0255d8b3bd457573fb6d57d29a346b6c45682320509d8e1ecb49d07ea")
 wx = fetch("wx.zip", "https://files.pythonhosted.org/packages/1a/25/ca90e9dc793c328fb97cc011ae92d48337c1a8ef8c54576979840d74226f/wxpython-4.2.3-cp312-cp312-win_amd64.whl",
            "9231853d8a15b0610a6153cbef65f392164c17f234c65916df499619f7e75bd9")
 adb = fetch("adb.zip", "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
@@ -131,14 +133,15 @@ with zipfile.ZipFile(stage, "w", zipfile.ZIP_DEFLATED) as out:
     out.write(work/"AppIcon.iconset/icon_512x512@2x.png", "runtime/LinkDesk.png")
     out.write(src/"使用说明.txt", "使用说明.txt")
     out.write(src/"updater.py", "runtime/updater.py")
-    for f in [root/"VERSION", src/"assistant.py", src/"start.py", root/"tools/deploy/wireless.py", root/"tools/deploy/direct_session.py", root/"tools/deploy/direct_link.py", root/"tools/deploy/desk.py", root/"tools/deploy/clipboard_image.py", root/"tools/deploy/device_files.py", root/"tools/deploy/cleanup.py", root/"tools/deploy/packages.py", root/"tools/deploy/openxr_port.py", work/"catalog/linkdesk.jar", work/"catalog/android-notice.txt"]:
+    out.write(root / "LICENSE", "runtime/zxing_cpp-2.3.0.dist-info/LICENSE")
+    for f in [root/"VERSION", src/"assistant.py", src/"start.py", root/"tools/deploy/wireless.py", root/"tools/deploy/direct_session.py", root/"tools/deploy/direct_link.py", root/"tools/deploy/desk.py", root/"tools/deploy/clipboard_image.py", root/"tools/deploy/device_files.py", root/"tools/deploy/cleanup.py", root/"tools/deploy/packages.py", root/"tools/deploy/openxr_port.py", root/"tools/deploy/task_events.py", work/"catalog/linkdesk.jar", work/"catalog/android-notice.txt"]:
         out.write(f, "runtime/" + f.name)
     out.write(src.parent/"images/glyphs.json", "runtime/images/glyphs.json")
     for f in (src.parent/"images").glob("*.svg"):
         out.write(f, "runtime/images/" + f.name)
     for f in (src.parent/"images").glob("*.png"):
         out.write(f, "runtime/images/" + f.name)
-    for package in (python, wx, adb):
+    for package in (python, wx, zxing, adb):
         with zipfile.ZipFile(package) as z:
             for item in z.namelist():
                 if item.endswith("/") or item == "python.exe":

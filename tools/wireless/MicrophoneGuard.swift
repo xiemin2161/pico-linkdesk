@@ -68,15 +68,26 @@ final class AudioSystemNotifications: NSObject, UNUserNotificationCenterDelegate
     private var explainedPermissions = false
     private var checkingPermission = false
     private var fallback:((String)->Void)?
+    private var active = false
 
     static func configure(fallback:@escaping (String)->Void) {
+        shared.active = true
         shared.fallback = fallback
         UNUserNotificationCenter.current().delegate = shared
+    }
+
+    static func disable() {
+        shared.active = false
+        shared.scheduled?.cancel()
+        shared.scheduled = nil
+        shared.pending.removeAll()
+        shared.fallback = nil
     }
 
     static func enqueue(_ changes:[AudioChange]) {
         guard !changes.isEmpty else { return }
         DispatchQueue.main.async {
+            guard shared.active else { return }
             shared.pending += changes
             shared.scheduled?.cancel()
             let work = DispatchWorkItem { shared.deliver() }
@@ -86,25 +97,29 @@ final class AudioSystemNotifications: NSObject, UNUserNotificationCenterDelegate
     }
 
     private func deliver() {
-        guard !pending.isEmpty, !checkingPermission else { return }
+        guard active, !pending.isEmpty, !checkingPermission else { return }
         checkingPermission = true
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
-            if settings.authorizationStatus == .notDetermined {
-                center.requestAuthorization(options:[.alert]) { granted,_ in
-                    DispatchQueue.main.async { self.finish(center,allowed:granted) }
+            DispatchQueue.main.async {
+                guard self.active else { self.checkingPermission = false; return }
+                if settings.authorizationStatus == .notDetermined {
+                    center.requestAuthorization(options:[.alert]) { granted,_ in
+                        DispatchQueue.main.async { self.finish(center,allowed:granted) }
+                    }
+                } else {
+                    let allowed = (settings.authorizationStatus == .authorized ||
+                                   settings.authorizationStatus == .provisional) &&
+                        settings.alertSetting == .enabled && settings.alertStyle != .none
+                    self.finish(center,allowed:allowed)
                 }
-            } else {
-                let allowed = (settings.authorizationStatus == .authorized ||
-                               settings.authorizationStatus == .provisional) &&
-                    settings.alertSetting == .enabled && settings.alertStyle != .none
-                DispatchQueue.main.async { self.finish(center,allowed:allowed) }
             }
         }
     }
 
     private func finish(_ center:UNUserNotificationCenter, allowed:Bool) {
         checkingPermission = false
+        guard active else { pending.removeAll(); return }
         let body = AudioChange.summarize(pending)
         pending.removeAll()
         guard !body.isEmpty else { return }
@@ -122,6 +137,7 @@ final class AudioSystemNotifications: NSObject, UNUserNotificationCenterDelegate
     }
 
     private func unavailable(_ body:String) {
+        guard active else { return }
         let instructions = explainedPermissions ? "" : "\n系统通知不可用，请在「系统设置 → 通知」中为 VR LinkDesk 启用提醒。"
         explainedPermissions = true
         fallback?(body+instructions)
@@ -206,7 +222,16 @@ enum PicoEvidence {
     }
 
     static func confirmed(uid:String, edge:Date) -> Match? {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PICO Streaming Service/swan")
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PICO Streaming Service")
+        // Each installed PICO service has its own log and process identity.
+        for (dir, executable) in [(root.appendingPathComponent("swan"), "/Library/Application Support/PICO Streaming Service.app/Contents/MacOS/ps_server"),
+                                  (root, "/Library/Application Support/PICO/Streaming Service.app/Contents/MacOS/ps_server")] {
+            if let result = confirmed(uid:uid,edge:edge,dir:dir,executable:executable) { return result }
+        }
+        return nil
+    }
+
+    private static func confirmed(uid:String, edge:Date, dir:URL, executable:String) -> Match? {
         var lines:[String] = []
         for name in ["ps_server.1.log","ps_server.log"] {
             let url = dir.appendingPathComponent(name)
@@ -252,7 +277,7 @@ enum PicoEvidence {
         return match(lines,uid:uid,edge:edge) { pid in
             var path = [CChar](repeating:0,count:4096)
             guard proc_pidpath(pid,&path,UInt32(path.count)) > 0 else { return false }
-            return String(cString:path) == "/Library/Application Support/PICO Streaming Service.app/Contents/MacOS/ps_server"
+            return String(cString:path) == executable
         }
     }
 }
@@ -272,7 +297,12 @@ final class InputProtection {
     private var running:(pid_t, Date)?
     private var lastSample = Date.distantPast
     var notify:((String,Bool)->Void)?
-    func watch(_ next:MicrophoneDevice?, enabled:Bool) {
+    private var trackWand = false
+    func watch(_ next:MicrophoneDevice?, enabled:Bool, reconnect:Bool) {
+        if trackWand != reconnect {
+            trackWand = reconnect
+            running = nil
+        }
         if protecting != enabled {
             generation = UUID()
             running = nil
@@ -300,7 +330,7 @@ final class InputProtection {
         let edge = Date()
         let old = prior
         let value = MicrophoneRecovery.muted(selected.id)
-        if protecting && value == false && old == false && edge.timeIntervalSince(lastSample) >= 1 {
+        if protecting && trackWand && value == false && old == false && edge.timeIntervalSince(lastSample) >= 1 {
             lastSample = edge
             if let route = WandRecovery.route(selected), WandRecovery.ready(selected) {
                 running = (route.pid,edge)
@@ -327,6 +357,7 @@ final class InputProtection {
             var matched:PicoEvidence.Match?
             for attempt in 0..<4 {
                 if attempt > 0 { usleep(650000) }
+                guard DispatchQueue.main.sync(execute:{ self?.generation == ticket && self?.protecting == true }) else { return }
                 matched = PicoEvidence.confirmed(uid:selected.key,edge:edge)
                 if matched != nil { break }
             }
@@ -343,28 +374,28 @@ final class InputProtection {
                 var off:UInt32 = 0
                 let status = AudioObjectSetPropertyData(selected.id,&self.property,0,nil,4,&off)
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.15) { [weak self] in
+                    guard let self, self.protecting, self.device == selected else { return }
                     let ok = status == noErr && MicrophoneRecovery.uid(selected.id) == selected.key &&
                         MicrophoneRecovery.muted(selected.id) == false
                     if ok {
                         report.record("mute:\(selected.id)","\(selected.name) 输入静音",from:"开",to:"关")
                     }
-                    guard let self, self.device == selected else { return }
                     Logger(subsystem:"com.picoforge.wireless",category:"microphone").notice("PICO mute recovery status=\(status) verified=\(ok)")
-                    if ok, let (pid,when) = baseline, (0...1.6).contains(edge.timeIntervalSince(when)),
+                    if ok, self.trackWand, let (pid,when) = baseline, (0...1.6).contains(edge.timeIntervalSince(when)),
                        self.protecting, self.prior == false, WandRecovery.ready(selected) {
                         let restored = self.generation
                         DispatchQueue.main.asyncAfter(deadline:.now()+1.5) { [weak self] in
                             // Core Audio can report a running output after the receiver stops delivering speech.
                             let valid = { [weak self] in
                                 guard let self else { return false }
-                                return self.generation == restored && self.protecting && self.device == selected &&
+                                return self.generation == restored && self.protecting && self.trackWand && self.device == selected &&
                                     WandRecovery.ready(selected)
                             }
                             guard Date().timeIntervalSince(edge) < 8, valid() else { return }
                             self?.interrupted?(selected,pid,valid,report)
                         }
                     }
-                    let message = baseline == nil ? "已解除静音，未检测到原魔杖音频进程" : "已解除 PICO 互联造成的静音"
+                    let message = self.trackWand && baseline == nil ? "已解除静音，未检测到原魔杖音频进程" : "已解除 PICO 互联造成的静音"
                     self.notify?(ok ? message : "未能解除静音，请检查输入设备",!ok)
                 }
             }

@@ -274,5 +274,26 @@ class DirectLinkTests(unittest.TestCase):
         self.assertFalse(destination.exists())
 
 
+class CastAddressTests(unittest.TestCase):
+    def test_recent_authenticated_peer_and_conflict(self):
+        bridge = direct_link.Bridge("192.168.1.3", TOKEN, None, None)
+        bridge.server = object()
+        manifest = ("共享文件", {}, True, False)
+        moment = 0
+        with patch.object(direct_link, "POLL_SECONDS", 0), patch.object(direct_link, "monotonic", lambda: moment):
+            bridge.poll(bridge.server, manifest, "203.0.113.2")
+            self.assertNotIn("headsetAddress", bridge.status())
+            bridge.poll(bridge.server, manifest, "192.168.1.8")
+            self.assertEqual(bridge.status()["headsetAddress"], "192.168.1.8")
+            moment += 1
+            bridge.poll(bridge.server, manifest, "192.168.1.9")
+            self.assertNotIn("headsetAddress", bridge.status())
+            moment += direct_link.ONLINE_SECONDS + 1
+            bridge.poll(bridge.server, manifest, "192.168.1.9")
+            self.assertEqual(bridge.status()["headsetAddress"], "192.168.1.9")
+            moment += direct_link.ONLINE_SECONDS + 1
+            self.assertNotIn("headsetAddress", bridge.status())
+
+
 if __name__ == "__main__":
     unittest.main()

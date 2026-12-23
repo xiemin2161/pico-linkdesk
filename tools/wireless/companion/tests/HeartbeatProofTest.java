@@ -3,6 +3,16 @@ package com.picoforge.linkdesk.companion;
 public final class HeartbeatProofTest {
     public static void main(String[] args) {
         String pin = "a".repeat(64), token = "b".repeat(64);
+        String nonce = "c".repeat(64);
+        String confirmation = "c3917e4fc0158c3fabf02f845ed8f219260c290cdfec2074a6754f1ec75d7ab3";
+        if (!HeartbeatProof.confirmsPairing(pin, token, nonce, confirmation)
+                || HeartbeatProof.confirmsPairing(token, token, nonce, confirmation)
+                || HeartbeatProof.confirmsPairing(pin, pin, nonce, confirmation)
+                || HeartbeatProof.confirmsPairing(pin, token, "d".repeat(64), confirmation)
+                || HeartbeatProof.confirmsPairing(pin, token, nonce, "0".repeat(64))
+                || HeartbeatProof.confirmsPairing(pin, token, "c", confirmation)
+                || HeartbeatProof.confirmsPairing(pin, token, null, confirmation))
+            throw new AssertionError("Pairing confirmation validation");
         String proof = "3b2e7e294e2e8ba0d5394418722dcfd5daca543d83ac67b1448b89d5fb4051d8";
         long t = 1800000000123L;
         if (!HeartbeatProof.valid(pin, token, t, true, proof, t + 30000, 0)

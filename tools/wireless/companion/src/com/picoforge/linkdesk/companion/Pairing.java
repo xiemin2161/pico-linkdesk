@@ -131,6 +131,16 @@ final class Pairing {
         return true;
     }
 
+    static synchronized boolean confirmsPairing(Context context, String pin, String nonce, String proof) {
+        if (pin == null || !HEX.matcher(pin).matches()) return false;
+        SharedPreferences prefs = settings(context);
+        Pairing peer = stored(prefs, pin);
+        if (peer == null && pin.equals(prefs.getString("pin", null))) {
+            peer = parse(prefs.getString("host", null), pin, prefs.getString("token", null));
+        }
+        return peer != null && HeartbeatProof.confirmsPairing(pin, peer.token, nonce, proof);
+    }
+
     boolean hasAlias(Context context) {
         return settings(context).contains(key("alias"));
     }

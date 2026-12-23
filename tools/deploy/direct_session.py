@@ -17,12 +17,15 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 import wireless as w
 import desk
+import task_events as events
 from direct_link import Bridge, HEX_ID, ProtocolError
 
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 HOME = w.DIRECT_FOLDER
 CONFIG = HOME / "peer.json"
 HEARTBEAT_INTERVAL = 10
+PAIRING_TIMEOUT = 180
+PAIRING_USB_INTERVAL = 6
 
 
 def private_file(path, data):
@@ -105,6 +108,10 @@ class Session:
         self.heartbeat_headset = ""
         self.verified_legacy_usb = ""
         self.heartbeat_retry_at = 0
+        self.pairing_usb_retry_at = 0
+        self.pairing_hint = ""
+        self.pairing_task = None
+        self.last_assistant_online = None
 
     def start(self, peer):
         cert, key, pin = identity()
@@ -159,6 +166,11 @@ class Session:
             raise ProtocolError(503, "断开无线连接失败，请检查调试连接。") from exc
 
     def close(self):
+        if self.pairing_task:
+            self.pairing_task.emit("等待头显同意", "cancelled", "PAIR_CANCELLED",
+                                   "已停止等待本次配对。", terminal=True)
+            self.pairing_task = None
+        self.last_assistant_online = None
         self.stop_wireless_heartbeat()
         if self.bridge:
             self.bridge.stop()
@@ -211,46 +223,111 @@ class Session:
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return False
 
+    def pairing_confirmed_via_usb(self, usb_token):
+        headset = self.pending["headsetToken"]
+        now = time.monotonic()
+        if usb_token != headset or now < self.pairing_usb_retry_at:
+            return False
+        self.pairing_usb_retry_at = now + PAIRING_USB_INTERVAL
+        try:
+            connected, _, server, device = w.run("usb-target")
+            return (connected == headset and w.verify_auto_peer(headset, server, device)
+                    and w.confirm_pairing(server, device, self.pin, self.pending["token"]))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return False
+
+    def advance_pairing(self, usb_token):
+        if not self.pending:
+            return
+        if time.monotonic() >= self.deadline:
+            if self.pairing_task:
+                self.pairing_task.emit("等待头显同意", "failed", "PAIR_CONFIRM_TIMEOUT", "等待本次配对确认超时。",
+                                       "保持 USB 连接，在头显内确认后再试。", terminal=True)
+            self.close()
+            self.pending = None
+            self.pairing_hint = "未收到本次配对确认。请保持 USB 连接，再试一次配对。"
+            return
+        online = self.bridge.status()["online"]
+        if not online and not self.pairing_confirmed_via_usb(usb_token):
+            return
+        if time.monotonic() >= self.deadline:
+            return
+        with tempfile.TemporaryDirectory(dir=HOME) as scratch:
+            temp = Path(scratch) / "peer"
+            private_file(temp, json.dumps(self.pending).encode())
+            temp.replace(CONFIG)
+        self.peer = self.pending
+        self.pending = None
+        if self.pairing_task:
+            self.pairing_task.emit("等待头显同意", "succeeded", "PAIR_LAN_CONFIRMED" if online else "PAIR_USB_CONFIRMED",
+                                   "通过局域网收到头显确认。" if online else "通过已核验的 USB 收到头显确认。")
+            self.pairing_task.finish(message="本次配对已确认。")
+            self.pairing_task = None
+
     def handle(self, op, token="", path="", id="", wirelessToken=None, usbToken=None):
-        if self.pending and op != "unpair":
-            if self.bridge.status()["online"]:
-                with tempfile.TemporaryDirectory(dir=HOME) as scratch:
-                    temp = Path(scratch) / "peer"
-                    private_file(temp, json.dumps(self.pending).encode())
-                    temp.replace(CONFIG)
-                self.peer = self.pending
-                self.pending = None
-            elif time.monotonic() >= self.deadline:
-                self.close()
-                self.pending = None
+        if op not in ("pair", "unpair"):
+            self.advance_pairing(usbToken if op == "status" else None)
         if op == "unpair":
+            current = self.pending or self.peer or {}
+            bound = current.get("headsetToken") or self.verified_legacy_usb
+            self.stop_wireless_heartbeat()
+            with events.phase("断开无线调试", "UNPAIR_WIFI", "正在核验并断开对应头显的无线连接。", "请检查无线调试状态后重试。"):
+                verified = w.disconnect_paired_wifi(bound)
             self.pending = None
             self.close()
             CONFIG.unlink(missing_ok=True)
             self.peer = None
             self.verified_legacy_usb = ""
+            self.pairing_hint = ""
+            if not verified:
+                return "已解除本机配对，无法核验部分无线连接，请检查 Wi-Fi 调试状态。"
             return "已解除本机配对。"
         if op == "pair":
-            server, device, host = verified_usb(token)
+            task = events.Task("连接与配对", "电脑与头显配对")
+            task.emit("核验 USB", "running", "PAIR_USB_CHECK", "正在核验 USB 头显身份与授权。")
+            try:
+                with events.bound(task):
+                    server, device, host = verified_usb(token)
+            except Exception:
+                task.finish("failed", "PAIR_USB_FAILED", "无法核验配对所需的 USB 与局域网。",
+                            "请检查 USB 调试授权，以及两端是否接入同一局域网。")
+                raise
+            task.emit("核验 USB", "succeeded", "PAIR_USB_VERIFIED", "USB 头显及局域网路由已核验。")
             peer = dict(headsetToken=token, host=host, token=secrets.token_hex(32))
             self.close()
             self.pending = None
             self.verified_legacy_usb = ""
+            self.pairing_hint = ""
+            self.pairing_usb_retry_at = 0
             try:
-                pin = self.start(peer)
-                launch(server, device, token, host, pin, peer["token"])
+                try:
+                    task.emit("启动助手服务", "running", "PAIR_LISTENER_START", "正在启动本机助手服务。")
+                    pin = self.start(peer)
+                except OSError as error:
+                    task.emit("启动助手服务", "failed", "PAIR_LISTENER_FAILED", "本机助手服务无法绑定局域网地址。",
+                              "请检查电脑当前网络和端口占用。", terminal=True)
+                    raise RuntimeError("电脑无法在当前局域网地址启动头显助手服务，请检查网络或端口占用。") from error
+                task.emit("启动助手服务", "succeeded", "PAIR_LISTENER_READY", "本机助手服务已启动。")
+                with events.bound(task):
+                    launch(server, device, token, host, pin, peer["token"])
                 self.pending = peer
-                self.deadline = time.monotonic() + 180
+                self.pairing_task = task
+                self.deadline = time.monotonic() + PAIRING_TIMEOUT
+                task.emit("等待头显同意", "running", "PAIR_REQUEST_SENT", "已打开本次配对确认页。")
             except Exception:
+                task.finish("failed", "PAIR_LAUNCH_FAILED", "无法打开头显配对确认页。",
+                            "请检查 USB 状态以及头显助手安装情况。")
                 self.close()
                 raise
             return "请在头显中核对电脑地址并确认配对。"
+        listener_unavailable = False
         if self.peer and not self.bridge:
             try:
                 self.start(self.peer)
             except OSError:
                 if op != "status":
                     raise RuntimeError("无法监听原电脑地址，请检查局域网或通过 USB 重新配对。") from None
+                listener_unavailable = True
         if op == "status":
             if wirelessToken is not None:
                 self.refresh_wireless_heartbeat(wirelessToken)
@@ -263,9 +340,29 @@ class Session:
                 self.bridge.usb_seen = (time.monotonic() if not self.pending and bound and usbToken == bound
                                         else None)
             state = self.bridge.status() if self.bridge else dict(online=False, folder="")
+            if self.peer and not self.pending:
+                online = bool(state["online"])
+                if online != self.last_assistant_online:
+                    connection = events.Task("连接与配对", "头显助手局域网连接")
+                    if online:
+                        connection.finish(code="ASSISTANT_LAN_ONLINE", message="已收到头显助手的认证连接。")
+                    else:
+                        connection.finish("failed", "ASSISTANT_LAN_OFFLINE", "已配对，尚未收到头显助手的局域网连接。",
+                                          "请检查两端网络及电脑本地网络权限。")
+                    self.last_assistant_online = online
             current = self.pending or self.peer
+            hint = self.pairing_hint
+            if self.pending:
+                hint = "请在头显内确认本次配对。已确认时，请保持 USB 连接以便电脑核验。"
+            elif listener_unavailable and not hint:
+                hint = "助手服务无法使用原配对地址。若电脑已切换网络，请通过 USB 重新配对。"
+            elif self.peer and not state["online"] and not hint:
+                hint = ("配对已确认，助手直连尚未建立。请检查两端是否接入同一局域网，以及 Windows 私有网络防火墙是否允许 VR LinkDesk 通信。"
+                        if w.windows else "配对已确认，助手直连尚未建立。请检查两端是否接入同一局域网及本地网络权限。")
             return dict(paired=bool(self.peer) and self.pending is None, awaitingConfirmation=bool(self.pending),
+                        pairingHint=hint,
                         host=current["host"] if current else "", headsetToken=current.get("headsetToken", "") if current else "",
+                        headsetAddress=state.get("headsetAddress") if self.peer and self.pending is None else None,
                         awakeRevision=state.get("awakeRevision", ""), online=bool(state["online"]), folder=state.get("folder") or "",
                         canDelete=state.get("canDelete") is True)
         if not self.bridge or not self.bridge.status()["online"]:
@@ -284,7 +381,12 @@ class Session:
 
     def request(self, args):
         try:
-            return dict(ok=True, data=self.handle(**args))
+            title = {"unpair": "解除头显配对", "send": "发送文件到头显", "receive": "接收头显文件",
+                     "delete": "删除头显共享文件", "list": "读取头显共享目录"}.get(args.get("op"))
+            if title is None:
+                return dict(ok=True, data=self.handle(**args))
+            category = "连接与配对" if args["op"] == "unpair" else "文件管理"
+            return dict(ok=True, data=events.execute(category, title, self.handle, **args))
         except Exception as exc:
             message = str(exc) if isinstance(exc, RuntimeError) and re.search("[一-龥]", str(exc)) else "直连操作失败，请检查网络、文件及头显授权。"
             return dict(ok=False, error=message)

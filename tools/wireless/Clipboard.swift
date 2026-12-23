@@ -58,7 +58,6 @@ struct ClipboardSection: View {
                     .disabled(target == nil || (images ? image == nil : text.isEmpty))
             }
         }.disabled(busy)
-        .preference(key: DeskLoadingKey.self, value: busy)
     }
 
     private func transfer(send: Bool) {

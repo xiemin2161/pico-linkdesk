@@ -1,0 +1,17 @@
+:root { color-scheme: light dark; font: 13px -apple-system, sans-serif }
+body { margin: 0; background: light-dark(#f5f5f7, #27272a) }
+.controls { height: 54px; border-top: 1px solid light-dark(#dcdce3, #494950); box-sizing: border-box;
+  display: flex; align-items: center; gap: 8px; padding: 0 12px }
+button { color: light-dark(#222, #eee); font: inherit; height: 30px; padding: 0 12px; border: 0;
+  border-radius: 6px; background: light-dark(#e6e6eb, #42424a) }
+button:not(:disabled):hover { filter: brightness(.94); cursor: pointer }
+button:focus-visible { outline: 2px solid #3284ff; outline-offset: 2px }
+button.primary { color: white; background: #0069df }
+button:disabled { opacity: .55 }
+.spacer { flex: 1 }
+#notice { position: fixed; z-index: 1; top: 4px; right: 12px; max-width: 310px; padding: 6px 10px; border-radius: 6px;
+  pointer-events: none; overflow-wrap: anywhere; background: light-dark(#ddeafe,#263850) }
+#notice.error { background: light-dark(#fde9e9,#522d33) }
+
+body.notice-only { background: transparent }
+body.notice-only #notice { right: 0; }

@@ -8,6 +8,7 @@ struct InputSection: View {
     private var selection:some View {
         HStack(spacing:10) {
             Text("输入设备").fixedSize()
+            HStack(spacing:10) {
             Picker("选择设备",selection:$model.selectedMicrophoneID) {
                 if model.selectedInput == nil {
                     Text(model.inputLocked ? "等待设备重连" : "设备未连接").tag(model.selectedMicrophoneID)
@@ -15,9 +16,18 @@ struct InputSection: View {
                 ForEach(model.microphoneDevices) { device in
                     Text(device.name).lineLimit(1).truncationMode(.middle).tag(device.key)
                 }
-            }.labelsHidden().pickerStyle(.menu).buttonStyle(.borderless).deskField().deskHover().frame(maxWidth:.infinity,alignment:.leading)
+            }.labelsHidden().pickerStyle(.menu).buttonStyle(.borderless).deskField().deskHover()
                 .disabled(model.recoveringMicrophone || model.inputLocked || model.microphoneDevices.isEmpty)
                 .accessibilityLabel("选择设备").help(model.inputLocked ? "请先解除锁定再选择其他设备" : "选择输入设备")
+            let lockAction = model.inputLocked ? "解锁设备" : "锁定设备"
+            Button { model.lockInput(!model.inputLocked) } label: {
+                DeskLock(locked:model.inputLocked)
+                    .frame(width:28,height:28).contentShape(Rectangle())
+            }.buttonStyle(.plain).deskHover(tint:Color.black.opacity(0.06))
+                .disabled(model.recoveringMicrophone || (!model.inputLocked && model.selectedInput == nil))
+                .help(lockAction)
+                .accessibilityLabel(lockAction)
+            }.frame(maxWidth:.infinity,alignment:.leading)
             Button {
                 spinning = true
                 model.refreshMicrophoneDevices()
@@ -72,47 +82,50 @@ struct InputSection: View {
 
     var body:some View {
         VStack(alignment:.leading,spacing:8) {
-            Label("Mac 音频输入设备",deskImage:"mic").font(.title3.bold())
-            selection
-            DeskSwitch(title:"锁定设备",icon:"lock",isOn:Binding(get:{model.inputLocked},set:model.lockInput))
-                .disabled(model.recoveringMicrophone || (!model.inputLocked && model.selectedInput == nil))
-                .help("运行期间自动切回此默认输入。设备断开时等待重连，无法限制其他应用自行选择麦克风。")
-            Divider()
-            levels
-            DeskSwitch(title:"监测输入电平",icon:"waveform",isOn:Binding(get:{model.levelMonitoring},set:model.setLevelMonitoring))
-                .help("监测所选输入设备。切换页面后继续监测，只读取电平，不保存声音。")
-            Divider()
             HStack {
-                Text("收音保护").font(.headline)
+                Label("Mac 音频输入设备",deskImage:"mic").font(.title3.bold())
                 Spacer()
-                DeskAction(model.restartingWand ? "正在恢复…" : "一键恢复收音",icon:"arrow.clockwise") { model.restoreWand() }
+                Toggle("启用 Mac 音频输入设备",isOn:Binding(get:{model.audioInputEnabled},set:model.setAudioInputEnabled))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small).fixedSize()
                     .disabled(model.recoveringMicrophone)
-                    .help("设为默认、刷新音量并重连已开启的魔杖 Wi-Fi 收音，需要辅助功能权限")
+                    .help("开启后使用已保存的输入设备设置；关闭后停止音频后台功能。")
             }
-            Text(model.protectionOn ? model.protectionDetail : "静音保护已关闭")
-                .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                .frame(maxWidth:.infinity,alignment:.leading).help(model.protectionDetail)
-            DeskSwitch(title:"防止 PICO 互联静音并检查收音",icon:"checkmark.shield",isOn:$model.protectionOn)
-                .help("仅在确认 PICO 互联造成静音时恢复输入。")
-                .disabled(model.restartingWand || (model.selectedInput == nil && !model.protectionOn))
-            DeskSwitch(title:"PICO 静音恢复后重连魔杖电脑接收",icon:"link",isOn:$model.reconnectWandInStandby)
-                .disabled(!model.protectionOn || model.restartingWand)
-                .help("允许在确认 PICO 静音并解除后，将已开启的魔杖电脑接收重连一次，即使魔杖显示待机。")
+            Text("如果 PICO 互联自动切换了麦克风，导致你的本地麦克风无法正常使用，可以开启此功能，并锁定常用的输入设备。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            if model.audioInputEnabled {
+              VStack(alignment:.leading,spacing:8) {
+                selection
+                Divider()
+                levels
+                DeskSwitch(title:"监测输入电平",icon:"waveform",isOn:Binding(get:{model.levelMonitoring},set:model.setLevelMonitoring))
+                    .help("监测所选输入设备。切换页面后继续监测，只读取电平，不保存声音。")
+                Divider()
+                DeskSwitch(title:"防止 PICO 互联静音并检查收音",icon:"checkmark.shield",isOn:$model.protectionOn)
+                    .disabled(model.recoveringMicrophone)
+                    .help("仅在确认 PICO 互联将所选麦克风静音后恢复输入，不会解除手动静音。")
+                DeskSwitch(title:"PICO 静音恢复后重连魔杖电脑接收",icon:"link",isOn:$model.reconnectWandInStandby)
+                    .disabled(!model.protectionOn || model.recoveringMicrophone)
+                    .help("需要开启上方静音保护。仅在原接收已开启时尝试重连，需要辅助功能权限。")
+                HStack {
+                    Text("魔杖电脑接收").font(.headline)
+                    Spacer()
+                    DeskAction(model.restartingWand ? "正在重连…" : "重连魔杖电脑接收",icon:"arrow.clockwise") { model.restoreWand() }
+                        .disabled(model.recoveringMicrophone)
+                        .help("手动重连魔杖电脑接收，需要辅助功能权限。")
+                }
+              }
+              .onChange(of:model.selectedMicrophoneID) { _,value in
+                  UserDefaults.standard.set(value,forKey:"selectedMicrophoneID")
+                  model.refreshMicrophoneMetrics()
+              }
+              .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
+                  model.refreshMicrophoneMetrics()
+              }
+              .onReceive(Timer.publish(every:0.6,on:.main,in:.common).autoconnect()) { _ in
+                  model.refreshMicrophoneMetrics(includeVolume:!dragging && !model.recoveringMicrophone)
+              }
+            }
         }
         .onDisappear { model.setVolumeEditing(false) }
-        .onChange(of:model.protectionOn) { _,_ in model.syncProtection() }
-        .onChange(of:model.reconnectWandInStandby) { _,value in
-            UserDefaults.standard.set(value,forKey:"reconnectWandInStandby")
-        }
-        .onChange(of:model.selectedMicrophoneID) { _,value in
-            UserDefaults.standard.set(value,forKey:"selectedMicrophoneID")
-            model.syncProtection()
-        }
-        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
-            model.refreshMicrophoneMetrics()
-        }
-        .onReceive(Timer.publish(every:0.6,on:.main,in:.common).autoconnect()) { _ in
-            model.refreshMicrophoneMetrics(includeVolume:!dragging && !model.recoveringMicrophone)
-        }
     }
 }

@@ -32,7 +32,7 @@ storage=$5
 [ -n "$storage" ] || storage=/sdcard
 cd -P "$storage" 2>/dev/null || fail directory
 root=$PWD
-if [ "$action" = list ]; then
+if [ "$action" = list ] || [ "$action" = tree ]; then
     parent=$path
 else
     parent=
@@ -44,26 +44,46 @@ if [ -n "$parent" ]; then
 fi
 item=./${path##*/}
 case "$action" in
-    list)
+    list|tree)
         [ -r . ] || fail directory
         if [ "$(toybox find . -maxdepth 0 -printf supported 2>/dev/null)" = supported ]; then
             toybox find . -mindepth 1 -maxdepth 1 \
                 \( -type d -printf 'd\000%f\0000\000' -o -type f -printf 'f\0%f\0%s\0' \) || fail directory
             exit 0
         fi
+        # On older headsets stat has no find -printf equivalent. Keep names
+        # in positional arguments (they can contain newlines), read only sizes.
+        list_batch() {
+            if sizes=$(stat -c %s "$@" 2>/dev/null); then
+                for file do
+                    IFS= read -r size || fail directory
+                    printf 'f\0%s\0%s\0' "${file#./}" "$size"
+                done <<SIZES
+$sizes
+SIZES
+            else
+                # A disappearing file must not shift sizes onto other names.
+                for file do
+                    size=$(stat -c %s "$file" 2>/dev/null) || continue
+                    printf 'f\0%s\0%s\0' "${file#./}" "$size"
+                done
+            fi
+        }
+        set --
         for entry in ./* ./.[!.]* ./..?*; do
             [ ! -L "$entry" ] || continue
             if [ -d "$entry" ]; then
-                kind=d
-                size=0
+                printf 'd\0%s\0%s\0' "${entry#./}" 0
             elif [ -f "$entry" ]; then
-                kind=f
-                size=$(stat -c %s "$entry" 2>/dev/null) || continue
-            else
-                continue
+                if [ "$action" = tree ]; then
+                    printf 'f\0%s\0%s\0' "${entry#./}" 0
+                else
+                    set -- "$@" "$entry"
+                    if [ "$#" -eq 64 ]; then list_batch "$@"; set --; fi
+                fi
             fi
-            printf '%s\0%s\0%s\0' "$kind" "${entry#./}" "$size"
         done
+        if [ "$#" -gt 0 ]; then list_batch "$@"; fi
         ;;
     move|copy)
         [ ! -L "$item" ] || fail link
@@ -188,7 +208,7 @@ def upload_tree(adb, root, local, storage):
 
 
 def run(adb, action, path, local="", storage="/sdcard"):
-    if action not in ("list", "upload", "download", "delete", "mkdir", "move", "copy", "archive"):
+    if action not in ("list", "tree", "upload", "download", "delete", "mkdir", "move", "copy", "archive"):
         raise RuntimeError("无法识别文件操作。")
     validate_path(path)
     if "\0" in storage or not storage.startswith("/") or any(part in ("", ".", "..") for part in storage.split("/")[1:]):
@@ -199,7 +219,7 @@ def run(adb, action, path, local="", storage="/sdcard"):
             raise RuntimeError("不能移动或复制到自身或其子文件夹。")
         if local == path.rpartition("/")[0]:
             raise RuntimeError("目标与当前位置相同。")
-    if not path and action != "list":
+    if not path and action not in ("list", "tree"):
         raise RuntimeError("请选择共享存储中的文件或文件夹。")
     if action in ("upload", "download", "archive") and not local:
         raise RuntimeError("请选择本地文件路径。")
@@ -212,8 +232,12 @@ def run(adb, action, path, local="", storage="/sdcard"):
         command = shlex.join(arguments)
         return adb("shell", "-T", command, verify=True, **streams)
 
-    if action == "list":
-        return {"items": list_items(execute(timeout=30))}
+    if action in ("list", "tree"):
+        items = list_items(execute(timeout=30))
+        if action == "tree":
+            for item in items:
+                del item["size"]
+        return {"items": items}
     if action == "upload":
         try:
             path_info = os.stat(local, follow_symlinks=False)
