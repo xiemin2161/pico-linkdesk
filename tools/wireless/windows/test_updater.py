@@ -77,12 +77,12 @@ class UpdateTests(unittest.TestCase):
         update = updater.select_update(release(), "0.22.0")
         with TemporaryDirectory() as parent, patch.object(updater, "build_opener") as opener:
             from tempfile import mkdtemp
-            with patch.object(updater, "mkdtemp", side_effect=lambda **kwargs: mkdtemp(dir=parent, **kwargs)):
+            with patch.object(updater, "update_cache", return_value=Path(parent)):
                 for content in (b"tamper!!!", b"short", b"installer+"):
                     with self.subTest(content=content), self.assertRaises(updater.UpdateError):
                         opener.return_value.open.return_value = Response(content)
                         updater.download(update)
-                    self.assertEqual(list(Path(parent).iterdir()), [])
+                    self.assertFalse(list(Path(parent).rglob("*.exe")))
                 opener.return_value.open.return_value = Response(b"installer")
                 installer = updater.download(update)
                 self.assertEqual(installer.name, update.name)
@@ -97,13 +97,34 @@ class UpdateTests(unittest.TestCase):
         with TemporaryDirectory() as parent, patch.object(updater, "build_opener") as opener:
             from tempfile import mkdtemp
             opener.return_value.open.return_value = Response(content)
-            with patch.object(updater, "mkdtemp", side_effect=lambda **kwargs: mkdtemp(dir=parent, **kwargs)):
+            with patch.object(updater, "update_cache", return_value=Path(parent)):
                 installer = updater.download(update, progress=progress)
             self.assertEqual([call.args for call in progress.call_args_list],
                              [(0, len(content)), (128 * 1024, len(content)),
                               (len(content), len(content)), (0, None)])
             self.assertEqual(installer.read_bytes(), content)
             updater.discard(installer)
+
+    def test_resume_after_interruption(self):
+        update = updater.select_update(release(), "0.22.0")
+        with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), patch.object(updater, "build_opener") as opener:
+            fetch = opener.return_value.open
+            fetch.return_value = Response(b"inst")
+            with self.assertRaises(updater.UpdateError):
+                updater.download(update)
+            part = Response(b"aller")
+            part.status = 206
+            part.headers = {"Content-Range":"bytes 3-8/9"}
+            fetch.return_value = part
+            with self.assertRaises(updater.UpdateError):
+                updater.download(update)
+            part = Response(b"aller")
+            part.status = 206
+            part.headers = {"Content-Range":"bytes 4-8/9"}
+            fetch.return_value = part
+            installer = updater.download(update)
+            self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=4-")
+            self.assertEqual(installer.read_bytes(), b"installer")
 
     def test_launch_runs_only_the_gui_installer(self):
         installer = Path("test") / "VR-LinkDesk-Windows-x64-0.23.0-Setup.exe"

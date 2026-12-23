@@ -521,19 +521,33 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
         guard allowed(url,hosts:hosts) else { throw UpdateError("更新下载地址无效。") }
         return try await withCheckedThrowingContinuation { continuation in
             let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = 30
-            configuration.timeoutIntervalForResource = 420
+            configuration.timeoutIntervalForRequest = output == nil ? 30 : 60
+            configuration.timeoutIntervalForResource = output == nil ? 90 : 3600
             let delegate = UpdateTransfer(hosts:hosts,limit:limit,output:output,progress:progress,completion:continuation)
             let session = URLSession(configuration:configuration,delegate:delegate,delegateQueue:nil)
             var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData)
             request.setValue("VR-LinkDesk",forHTTPHeaderField:"User-Agent")
+            if let output {
+                do { delegate.received = Int64(try output.seekToEnd()) }
+                catch { session.invalidateAndCancel(); continuation.resume(throwing:error); return }
+                delegate.configure(&request)
+            }
             session.dataTask(with:request).resume()
         }
     }
 
+    private func configure(_ request:inout URLRequest) {
+        request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        if received > 0 { request.setValue("bytes=\(received)-",forHTTPHeaderField:"Range") }
+    }
+
     func urlSession(_ session:URLSession, task:URLSessionTask, willPerformHTTPRedirection response:HTTPURLResponse,
                     newRequest request:URLRequest, completionHandler:@escaping (URLRequest?) -> Void) {
-        if Self.allowed(request.url,hosts:hosts) { completionHandler(request) }
+        if Self.allowed(request.url,hosts:hosts) {
+            var next = request
+            if output != nil { configure(&next) }
+            completionHandler(next)
+        }
         else {
             failure = UpdateError("更新下载跳转到了未经允许的地址。")
             completionHandler(nil)
@@ -542,13 +556,26 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
 
     func urlSession(_ session:URLSession, dataTask:URLSessionDataTask, didReceive response:URLResponse,
                     completionHandler:@escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              Self.allowed(response.url,hosts:hosts), response.expectedContentLength <= limit else {
-            failure = failure ?? UpdateError("GitHub 更新请求失败，或响应大小超出限制。")
+        do {
+            guard let http = response as? HTTPURLResponse, Self.allowed(response.url,hosts:hosts),
+                  response.expectedContentLength <= limit else { throw UpdateError("更新响应无效或超出大小限制。") }
+            if http.statusCode == 206, output != nil, received > 0 {
+                guard http.value(forHTTPHeaderField:"Content-Range") == "bytes \(received)-\(limit-1)/\(limit)" else {
+                    throw UpdateError("服务器返回的续传位置不匹配，已停止写入。")
+                }
+            } else if http.statusCode == 200 {
+                if let output, received > 0 {
+                    try output.truncate(atOffset:0)
+                    try output.seek(toOffset:0)
+                    received = 0
+                }
+            } else { throw UpdateError("GitHub 下载请求失败（HTTP \(http.statusCode)）。") }
+            expected = output != nil ? limit : (response.expectedContentLength > 0 ? response.expectedContentLength : nil)
+        } catch {
+            failure = failure ?? error
             completionHandler(.cancel)
             return
         }
-        expected = response.expectedContentLength > 0 ? response.expectedContentLength : nil
         progress?(received,expected)
         completionHandler(.allow)
     }
@@ -746,6 +773,40 @@ private struct LinkDeskUpdate {
         try helper.run()
     }
 
+    func download(in cache:URL, progress:@escaping @Sendable (Int64,Int64?) -> Void) async throws {
+        let files = FileManager.default
+        try files.createDirectory(at:cache,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let partial = cache.appendingPathComponent(digest + ".part")
+        let fd = open(partial.path,O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,0o600)
+        guard fd >= 0 else { throw UpdateError("无法写入更新缓存，请检查磁盘空间及权限。") }
+        let output = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        defer { try? output.close() }
+        guard flock(fd,LOCK_EX | LOCK_NB) == 0 else { throw UpdateError("另一个更新任务正在下载。") }
+        for attempt in 0...2 {
+            var offset = Int64(try output.seekToEnd())
+            if offset > size { try output.truncate(atOffset:0); offset = 0 }
+            progress(offset,size)
+            if offset < size {
+                do {
+                    _ = try await UpdateTransfer.fetch(url,hosts:Self.assetHosts,limit:size,output:output,progress:progress)
+                    try output.synchronize()
+                } catch let error as URLError {
+                    if attempt == 2 { throw error }
+                    try await Task.sleep(nanoseconds:UInt64(attempt+1)*1_000_000_000)
+                    continue
+                }
+            }
+            if try output.seekToEnd() < UInt64(size) { continue }
+            progress(0,nil)
+            do { try validateImage(partial); return }
+            catch {
+                try output.truncate(atOffset:0)
+                if offset == 0 || attempt == 2 { throw error }
+            }
+        }
+        throw UpdateError("下载中断，已保留进度。请再次点击更新。")
+    }
+
     func install(progress:@escaping @Sendable (Int64,Int64?) -> Void = { _,_ in }) async throws -> ManualInstall? {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent("vr-linkdesk-\(UUID().uuidString)",isDirectory:true)
@@ -758,19 +819,13 @@ private struct LinkDeskUpdate {
             if !keepImage { try? files.removeItem(at:image) }
             _ = rmdir(directory.path)
         }
-        guard files.createFile(atPath:image.path,contents:nil,attributes:[.posixPermissions:0o600]) else {
-            throw UpdateError("无法创建更新下载文件。")
-        }
-        let output = try FileHandle(forWritingTo:image)
-        do {
-            _ = try await UpdateTransfer.fetch(url,hosts:Self.assetHosts,limit:size,output:output,progress:progress)
-            try output.close()
-        } catch {
-            try? output.close()
-            throw error
-        }
-        progress(0,nil)
+        let cache = try files.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true)
+            .appendingPathComponent("VR LinkDesk/Updates",isDirectory:true)
+        try await download(in:cache,progress:progress)
+        let partial = cache.appendingPathComponent(digest + ".part")
+        try files.copyItem(at:partial,to:image)
         try validateImage(image)
+        try? files.removeItem(at:partial)
         var disk: String?
         defer {
             if let disk { try? Self.diskImage(["detach",disk,"-quiet"],timeout:8) }
@@ -1509,8 +1564,14 @@ final class Model: ObservableObject {
                     }
                 }
             } catch {
-                recordTaskStep(record,stage:"下载并安装",state:"failed",code:"UPDATE_INSTALL_FAILED",message:"更新未能完成。",action:"请检查网络和安装权限后重试。",terminal:true)
-                toast((error as? UpdateError)?.reason ?? "无法下载或安装更新，请稍后重试。",error:true)
+                let reason: String
+                if let network = error as? URLError {
+                    reason = "下载连接失败（\(network.errorCode)），请检查网络后重试，已下载部分可续传。"
+                } else {
+                    reason = (error as? UpdateError)?.reason ?? "更新文件处理失败（\((error as NSError).code)），请检查磁盘空间与安装权限。"
+                }
+                recordTaskStep(record,stage:"下载并安装",state:"failed",code:"UPDATE_INSTALL_FAILED",message:reason,action:"请根据提示重试。",terminal:true)
+                toast(reason,error:true)
             }
         }
     }
@@ -3776,24 +3837,6 @@ struct DeskControlStyle: ButtonStyle {
     }
 }
 
-struct UpdateOutline: Shape {
-    func path(in rect: CGRect) -> Path {
-        let r: CGFloat = min(7,rect.height / 2,rect.width / 2)
-        var path = Path()
-        path.move(to:CGPoint(x:rect.midX,y:rect.minY))
-        path.addLine(to:CGPoint(x:rect.maxX-r,y:rect.minY))
-        path.addQuadCurve(to:CGPoint(x:rect.maxX,y:rect.minY+r),control:CGPoint(x:rect.maxX,y:rect.minY))
-        path.addLine(to:CGPoint(x:rect.maxX,y:rect.maxY-r))
-        path.addQuadCurve(to:CGPoint(x:rect.maxX-r,y:rect.maxY),control:CGPoint(x:rect.maxX,y:rect.maxY))
-        path.addLine(to:CGPoint(x:rect.minX+r,y:rect.maxY))
-        path.addQuadCurve(to:CGPoint(x:rect.minX,y:rect.maxY-r),control:CGPoint(x:rect.minX,y:rect.maxY))
-        path.addLine(to:CGPoint(x:rect.minX,y:rect.minY+r))
-        path.addQuadCurve(to:CGPoint(x:rect.minX+r,y:rect.minY),control:CGPoint(x:rect.minX,y:rect.minY))
-        path.addLine(to:CGPoint(x:rect.midX,y:rect.minY))
-        return path
-    }
-}
-
 struct UpdateProgressBorder: View {
     let progress: Double?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -3803,9 +3846,9 @@ struct UpdateProgressBorder: View {
             let length = progress.map { min(1,max(0,$0)) } ?? 0.22
             let end = start + length
             ZStack {
-                UpdateOutline().trim(from:start,to:min(1,end)).stroke(Color.accentColor,style:StrokeStyle(lineWidth:2.5,lineCap:.round))
-                if end > 1 { UpdateOutline().trim(from:0,to:end-1).stroke(Color.accentColor,style:StrokeStyle(lineWidth:2.5,lineCap:.round)) }
-            }.padding(1.5)
+                Circle().trim(from:start,to:min(1,end)).stroke(Color.accentColor,style:StrokeStyle(lineWidth:2.5,lineCap:.round))
+                if end > 1 { Circle().trim(from:0,to:end-1).stroke(Color.accentColor,style:StrokeStyle(lineWidth:2.5,lineCap:.round)) }
+            }.rotationEffect(.degrees(-90)).padding(1.5)
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }
@@ -4174,25 +4217,24 @@ private struct Dashboard: View {
             Spacer()
             HStack(spacing:8) {
                 Text(version)
-                if model.updateVersion != nil {
-                    Text("有新版本").font(.caption.weight(.medium))
-                        .foregroundStyle(.green).padding(.horizontal,7).padding(.vertical,3)
-                        .background(.green.opacity(0.12),in:Capsule())
+                if let latest = model.updateVersion {
+                    Text("更新至 v\(latest)").font(.caption.weight(.medium))
+                        .foregroundStyle(.green).padding(.horizontal,6).padding(.vertical,3)
+                        .background(.green.opacity(0.12),in:RoundedRectangle(cornerRadius:4))
                 }
                 Button {
                     if model.updateVersion != nil { model.installUpdate() }
                     else { model.checkForUpdate(manual:true) }
                 } label: {
-                    HStack(spacing:6) {
-                        if model.checkingUpdate {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(deskName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up.circle")
-                        }
-                        Text(action)
-                    }
-                }.buttonStyle(DeskControlStyle(prominent:model.updateVersion != nil))
-                .overlay { if model.installingUpdate { UpdateProgressBorder(progress:model.updateProgress) } }
+                    Image(deskName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up")
+                        .foregroundStyle(model.updateVersion == nil ? Color.primary : Color.accentColor)
+                        .frame(width:32,height:32)
+                        .background(Color.accentColor.opacity(0.09),in:Circle())
+                        .overlay(Circle().stroke(Color.accentColor.opacity(0.2)))
+                        .contentShape(Circle())
+                }.buttonStyle(.plain)
+                .overlay { if model.installingUpdate || model.checkingUpdate { UpdateProgressBorder(progress:model.updateProgress) } }
+                .help(action).accessibilityLabel(action)
                 .accessibilityValue(model.installingUpdate ? model.updateProgress.map { "下载进度 \(Int($0 * 100))%" } ?? "正在下载或验证" : "")
                 .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil ||
                           (model.updateVersion != nil && !model.canInstallUpdate))

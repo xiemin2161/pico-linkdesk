@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from http.client import HTTPException
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -110,37 +111,57 @@ def check_latest(current):
     return select_update(release, current)
 
 
+def update_cache():
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VR LinkDesk" / "Updates"
+
+
 def download(update, *, progress=None):
-    directory = None
-    installer = None
-    verified = False
+    cache = update_cache()
+    partial = cache / (update.digest + ".part")
     try:
-        directory = Path(mkdtemp(prefix="VR-LinkDesk-Update-"))
-        installer = directory / update.name
-        digest = sha256()
-        request = Request(update.url, headers={"User-Agent": "VR LinkDesk"})
-        with build_opener(TrustedRedirect(ASSET_HOSTS)).open(request, timeout=SOCKET_TIMEOUT) as response:
-            if response.status != 200:
-                raise UpdateError("未能下载完整的 Windows 安装包。")
-            with installer.open("xb") as output:
-                if progress is not None:
-                    progress(0, update.size)
-                for data in response_chunks(response, update.size, 240):
-                    output.write(data)
-                    digest.update(data)
-                    if progress is not None:
-                        progress(output.tell(), update.size)
-                if progress is not None:
-                    progress(0, None)
-                if output.tell() != update.size or digest.hexdigest() != update.digest:
-                    raise UpdateError("安装包大小或 SHA-256 校验不一致，请重新检测更新。")
-        verified = True
+        cache.mkdir(parents=True, exist_ok=True)
+        if partial.is_symlink():
+            raise UpdateError("更新缓存路径无效。")
+        with partial.open("a+b") as output:
+            offset = output.seek(0, 2)
+            if offset > update.size:
+                output.truncate(0)
+                offset = output.seek(0)
+            if offset < update.size:
+                request = Request(update.url, headers={"User-Agent": "VR LinkDesk", "Accept-Encoding": "identity"})
+                if offset:
+                    request.add_header("Range", f"bytes={offset}-")
+                with build_opener(TrustedRedirect(ASSET_HOSTS)).open(request, timeout=60) as response:
+                    if response.status == 200:
+                        output.truncate(0)
+                        offset = output.seek(0)
+                    elif not (response.status == 206 and offset and
+                              response.headers.get("Content-Range") == f"bytes {offset}-{update.size-1}/{update.size}"):
+                        raise UpdateError("服务器返回的续传位置不匹配，已停止写入。")
+                    if progress:
+                        progress(offset, update.size)
+                    for data in response_chunks(response, update.size - offset, 3600):
+                        output.write(data)
+                        output.flush()
+                        if progress:
+                            progress(output.tell(), update.size)
+                    os.fsync(output.fileno())
+            if output.tell() != update.size:
+                raise UpdateError("下载中断，已保留进度，请再次点击更新。")
+            if progress:
+                progress(0, None)
+            output.seek(0)
+            digest = sha256()
+            while block := output.read(1024 * 1024):
+                digest.update(block)
+            if digest.hexdigest() != update.digest:
+                output.truncate(0)
+                raise UpdateError("安装包校验不一致，请重新下载。")
+        installer = Path(mkdtemp(prefix="VR-LinkDesk-Update-", dir=cache)) / update.name
+        partial.replace(installer)
         return installer
     except (OSError, HTTPException, ValueError) as error:
-        raise UpdateError("未能下载 Windows 安装包，请检查网络和磁盘空间后重试。") from error
-    finally:
-        if not verified and directory is not None:
-            discard(installer)
+        raise UpdateError("下载或写入失败，请检查网络和磁盘空间后重试，可继续下载。") from error
 
 
 def discard(installer):
