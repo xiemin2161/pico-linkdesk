@@ -10,8 +10,12 @@ final class Wireless {
     private static final String KEY = "adb_wifi_enabled";
 
     static boolean supported(Context c) {
-        return "B3110".equals(android.os.Build.MODEL) && android.os.Build.VERSION.SDK_INT == 36
-                && c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED;
+        return state(c) == WirelessSupport.State.READY;
+    }
+
+    static WirelessSupport.State state(Context c) {
+        return WirelessSupport.state(android.os.Build.MODEL, android.os.Build.VERSION.SDK_INT,
+                c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED);
     }
 
     static boolean enabled(Context c) {
@@ -41,6 +45,8 @@ final class Wireless {
         try {
             if (!Settings.Global.putInt(c.getContentResolver(), KEY, value ? 1 : 0))
                 throw new IllegalStateException("系统未接受无线调试设置。");
+            if (enabled(c) != value)
+                throw new IllegalStateException("系统未确认无线调试状态，请在头显设置中检查。");
         } catch (SecurityException e) {
             throw new IllegalStateException("请重新通过 USB 授权无线调试。");
         }

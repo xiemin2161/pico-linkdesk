@@ -389,10 +389,12 @@ def deep(token, package):
 
 
 
-def apps(token):
+def apps(token, on_basic=None):
     adb = bind(token)[2]
     ids = user_apps(adb)
     items = {key: dict(package=key, name=key, icon="", size=-1) for key in ids}
+    if on_basic is not None:
+        on_basic([dict(item) for item in items.values()])
     helper = Path(__file__).with_name("catalog.dex")
     if not ids or not helper.is_file():
         return list(items.values())
@@ -1005,6 +1007,11 @@ DESK_TASKS = {
 
 
 def main(op, *args):
+    if op == "apps-stream":
+        def emit(stage, entries):
+            print(json.dumps(dict(stage=stage, apps=entries), ensure_ascii=False), flush=True)
+        emit("complete", apps(*args, on_basic=lambda entries: emit("basic", entries)))
+        return
     if op in ("install", "install-original"):
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())

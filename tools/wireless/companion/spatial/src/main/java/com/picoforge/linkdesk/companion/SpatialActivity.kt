@@ -89,6 +89,7 @@ class SpatialApplication : Application() {
     private var awakeContact: AwakeContact? = null
     private var awakePolling = false
     private var readingAwake = false
+    private var awakeRetryAt = 0L
     @Volatile private var awakeGeneration = 0
     private var awakeKey: Pair<String, List<Pair<String, Boolean>>>? = null
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
@@ -99,6 +100,7 @@ class SpatialApplication : Application() {
         awakePolling = active
         ++awakeGeneration
         awakeKey = null
+        awakeRetryAt = 0L
         awakeContact = null
         awakeEnabled = null
     }
@@ -117,6 +119,7 @@ class SpatialApplication : Application() {
             awakeKey = null
         }
         if (readingAwake || awakeBusy) return
+        if (android.os.SystemClock.elapsedRealtime() < awakeRetryAt) return
         val network = connectivity?.activeNetwork?.takeIf(::isWifi)
             ?: connectivity?.allNetworks?.firstOrNull(::isWifi)
         val peers = state.computers.filter { it.status == "已连接" }.map { it.peer }
@@ -155,9 +158,12 @@ class SpatialApplication : Application() {
         } else readingAwake = true
         val generation = awakeGeneration
         Thread({
+            var failure = ""
             val result = contacts.firstNotNullOfOrNull { contact ->
                 if (awakeGeneration != generation || !contactAvailable(contact)) null
-                else runCatching { exchangeAwake(contact, action) }.getOrNull()
+                else runCatching { exchangeAwake(contact, action) }.onFailure {
+                    failure = (it as? IllegalStateException)?.message.orEmpty()
+                }.getOrNull()
             }
             handler.post {
                 if (writing) awakeBusy = false else readingAwake = false
@@ -165,11 +171,14 @@ class SpatialApplication : Application() {
                     val current = result?.takeIf { contactAvailable(it.contact) }
                     awakeContact = current?.contact
                     awakeEnabled = current?.enabled
-                    if (writing && current == null) awakeKey = null
+                    if (current == null) {
+                        awakeKey = null
+                        awakeRetryAt = android.os.SystemClock.elapsedRealtime() + 10_000
+                    } else awakeRetryAt = 0L
                     if (writing) {
                         showNotice(when {
                             current == null || current.enabled != (action == "on") ->
-                                "未能确认头显唤醒状态，请等待状态刷新后重试。"
+                                failure.ifBlank { "未能确认头显唤醒状态，请等待状态刷新后重试。" }
                             current.message.isNotBlank() -> current.message
                             current.enabled -> "已开启保持头显唤醒。"
                             else -> "已关闭保持头显唤醒。"
@@ -186,9 +195,15 @@ class SpatialApplication : Application() {
         val response = pinned.post("/v1/awake", JSONObject().put("action", action), 2500,
             if (action == "status") 2500 else 75_000)
         try {
-            if (response.responseCode != 200) return null
+            if (response.responseCode != 200) {
+                val reader = response.errorStream?.bufferedReader()
+                val chars = CharArray(512)
+                val count = reader?.use { it.read(chars) } ?: -1
+                val error = if (count > 0) runCatching { JSONObject(String(chars, 0, count)).optString("error") }.getOrNull().orEmpty() else ""
+                throw IllegalStateException(error.take(120).ifBlank { "无法读取头显唤醒状态，请检查电脑连接。" })
+            }
             val data = TransferSession.readJson(response)
-            if (data.get("supported") != true) return null
+            if (data.get("supported") != true) throw IllegalStateException(data.optString("message").take(120).ifBlank { "当前头显不支持此唤醒操作。" })
             val enabled = data.get("enabled") as? Boolean ?: return null
             val message = (data.opt("message") as? String).orEmpty().trim().take(120)
             return AwakeResult(contact, enabled, message)
@@ -321,7 +336,7 @@ class SpatialApplication : Application() {
         } else {
             val saved = expected.save(this)
             DirectJob.stop(this, saved)
-            showNotice(if (DirectJob.start(this, saved)) "已配对，正在连接电脑。" else "已配对，请点连接电脑重试。")
+            showNotice(if (DirectJob.startApproved(this, saved)) "已配对，正在连接电脑。" else "已配对，请点连接电脑重试。")
         }
         refresh()
     }
@@ -399,6 +414,7 @@ class SpatialApplication : Application() {
         if (!Wireless.enabled(this)) WirelessHeartbeat.reset()
         state = PanelState(
             supported = Wireless.supported(this),
+            unsupported = Wireless.state(this) == WirelessSupport.State.UNSUPPORTED,
             enabled = Wireless.enabled(this),
             automatic = Wireless.automatic(this),
             computers = Pairing.all(this).map { ComputerRow(it, it.status(this), it.usbConnected(this),
@@ -440,6 +456,7 @@ class SpatialApplication : Application() {
 
 internal data class PanelState(
     val supported: Boolean = false,
+    val unsupported: Boolean = false,
     val enabled: Boolean = false,
     val automatic: Boolean = false,
     val computers: List<ComputerRow> = emptyList(),

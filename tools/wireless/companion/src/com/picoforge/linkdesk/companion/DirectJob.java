@@ -26,6 +26,7 @@ import org.json.JSONException;
 
 public final class DirectJob extends JobService {
     private static final long DEADLINE_MS = 25_000;
+    private static final long APPROVED_DEADLINE_MS = 5_000;
     private static final long RENEW_DELAY_MS = 5_000;
     private static final long RETRY_DELAY_MS = 45_000;
     // Updated by the visible panel only. Keep background retries at their normal cadence.
@@ -80,7 +81,7 @@ public final class DirectJob extends JobService {
             }
             if (!"等待连接".equals(peer.status(context))) continue;
             Long previous = foregroundRetries.get(id);
-            // Never replace an immediate request before its 25-second deadline.
+            // Allow the existing immediate request time to start before replacing it.
             if (previous != null && now - previous < 30_000) continue;
             int primary = scheduler.getPendingJobReason(id);
             int alternate = scheduler.getPendingJobReason(id + 1);
@@ -88,7 +89,7 @@ public final class DirectJob extends JobService {
                     || alternate == JobScheduler.PENDING_JOB_REASON_EXECUTING) continue;
             int reason = pending.getId() == id ? primary : alternate;
             if (reason == JobScheduler.PENDING_JOB_REASON_CONSTRAINT_CONNECTIVITY) continue;
-            if (pending.getMaxExecutionDelayMillis() == DEADLINE_MS) {
+            if (pending.getMaxExecutionDelayMillis() == DEADLINE_MS || pending.getMaxExecutionDelayMillis() == APPROVED_DEADLINE_MS) {
                 // A bounded job already has a wake-up scheduled. Only intervene if overdue.
                 if (previous == null) {
                     foregroundRetries.put(id, now);
@@ -103,11 +104,19 @@ public final class DirectJob extends JobService {
     }
 
     static boolean start(Context context, Pairing peer) {
+        return start(context, peer, false);
+    }
+
+    static boolean startApproved(Context context, Pairing peer) {
+        return start(context, peer, true);
+    }
+
+    private static boolean start(Context context, Pairing peer, boolean approved) {
         if (!peer.isActive(context)) return false;
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         return scheduler.getPendingJob(peer.jobId) != null
                 || scheduler.getPendingJob(peer.jobId + 1) != null
-                || schedule(context, peer.jobId, 0);
+                || schedule(context, peer.jobId, 0, approved);
     }
 
     static void stop(Context context) {
@@ -129,6 +138,10 @@ public final class DirectJob extends JobService {
     }
 
     private static boolean schedule(Context context, int id, long delay) {
+        return schedule(context, id, delay, false);
+    }
+
+    private static boolean schedule(Context context, int id, long delay, boolean approved) {
         NetworkRequest wifi = new NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .build();
@@ -136,13 +149,16 @@ public final class DirectJob extends JobService {
                 .setRequiredNetwork(wifi)
                 .setPersisted(true)
                 .setMinimumLatency(delay);
-        if (delay != RETRY_DELAY_MS) job.setOverrideDeadline(DEADLINE_MS);
+        if (delay != RETRY_DELAY_MS) job.setOverrideDeadline(approved ? APPROVED_DEADLINE_MS : DEADLINE_MS);
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
-        return scheduler.schedule(job.build()) == JobScheduler.RESULT_SUCCESS;
+        boolean scheduled = scheduler.schedule(job.build()) == JobScheduler.RESULT_SUCCESS;
+        if (approved) android.util.Log.i("LinkDeskDirect", "approved job scheduled=" + scheduled + " elapsedMs=" + SystemClock.elapsedRealtime());
+        return scheduled;
     }
 
     @Override
     public boolean onStartJob(JobParameters parameters) {
+        android.util.Log.i("LinkDeskDirect", "job started elapsedMs=" + SystemClock.elapsedRealtime());
         int id = parameters.getJobId();
         Pairing pair = find(this, id);
         if (pair == null || !pair.isActive(this)) return false;
@@ -180,8 +196,10 @@ public final class DirectJob extends JobService {
         while (worker.canPoll()) {
             try {
                 worker.poll();
+                android.util.Log.i("LinkDeskDirect", "poll completed elapsedMs=" + SystemClock.elapsedRealtime());
                 retried = false;
             } catch (IOException failure) {
+                android.util.Log.i("LinkDeskDirect", "poll failed elapsedMs=" + SystemClock.elapsedRealtime());
                 pair.contact(this, false);
                 if (retried || !isTransient(failure) || !worker.canPoll()) return RETRY_DELAY_MS;
                 retried = true;

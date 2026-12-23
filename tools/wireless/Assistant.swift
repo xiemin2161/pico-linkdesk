@@ -1650,6 +1650,8 @@ final class Model: ObservableObject {
     @Published var selectedStorageID = "internal"
     @Published var apps: [InstalledApp] = []
     private var appsLoadedFor: String?
+    private var appsRequest = UUID()
+    private var appsRequestTarget: String?
     @Published private(set) var appsAttemptedFor: String?
     fileprivate var directorySnapshot: (target:String, storage:String, path:String, items:[RemoteFile], thumbnails:[Data:NSImage])?
     @Published fileprivate var protectedListings: [Data:[RemoteFile]] = [:]
@@ -1812,28 +1814,68 @@ final class Model: ObservableObject {
     }
 
     func loadApps(recheckCache:Bool = false) {
-        guard !loadingApps, cleaning.isEmpty, let target = link.target else { return }
+        guard cleaning.isEmpty, let target = link.target,
+              !loadingApps || appsRequestTarget != target else { return }
+        let request = UUID()
+        appsRequest = request
+        appsRequestTarget = target
         loadingApps = true
         DispatchQueue.global().async {
-            let result = Result { try JSONDecoder().decode([InstalledApp].self,from:Self.run(["apps",target],script:"desk.py")) }
-            DispatchQueue.main.async {
-                self.loadingApps = false
-                guard self.link.target == target else { self.loadApps(); return }
-                self.appsAttemptedFor = target
-                switch result {
-                case .success(let packages):
-                    if recheckCache, let checks = self.cacheChecks[target] {
-                        let sizes = Dictionary(packages.compactMap { app in
-                            app.cacheSize.flatMap { $0 >= 0 ? (app.package,$0) : nil }
-                        },uniquingKeysWith:{ first,_ in first })
-                        self.cacheChecks[target] = checks.reduce(into:[:]) { updated, entry in
-                            updated[entry.key] = CacheCheck(before:entry.value.before,after:sizes[entry.key])
+            struct Batch: Decodable { let stage:String; let apps:[InstalledApp] }
+            var completed = false
+            var receivedBasic = false
+            let result = Result {
+                let pipe = Pipe()
+                let process = try Self.process(["apps-stream",target],script:"desk.py",pipe:pipe)
+                try process.run()
+                var pending = Data()
+                while true {
+                    let chunk = pipe.fileHandleForReading.availableData
+                    if chunk.isEmpty { break }
+                    pending.append(chunk)
+                    while let newline = pending.firstIndex(of:10) {
+                        let line = Data(pending[..<newline])
+                        pending.removeSubrange(...newline)
+                        guard let batch = try? JSONDecoder().decode(Batch.self,from:line),
+                              batch.stage == "basic" || batch.stage == "complete" else { continue }
+                        if batch.stage == "complete" { completed = true }
+                        if batch.stage == "basic" { receivedBasic = true }
+                        let packages = batch.apps.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+                        DispatchQueue.main.async {
+                            guard self.appsRequest == request, self.link.target == target else { return }
+                            if batch.stage == "basic" {
+                                self.loadingApps = false
+                                self.appsAttemptedFor = target
+                                self.appsLoadedFor = target
+                                self.apps = packages
+                            } else {
+                                if recheckCache, let checks = self.cacheChecks[target] {
+                                    let sizes = Dictionary(packages.compactMap { app in
+                                        app.cacheSize.flatMap { $0 >= 0 ? (app.package,$0) : nil }
+                                    },uniquingKeysWith:{ first,_ in first })
+                                    self.cacheChecks[target] = checks.reduce(into:[:]) { updated, entry in
+                                        updated[entry.key] = CacheCheck(before:entry.value.before,after:sizes[entry.key])
+                                    }
+                                }
+                                self.apps = packages
+                                self.rememberApplications(packages)
+                            }
                         }
                     }
-                    self.appsLoadedFor = target
-                    self.apps = packages.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-                    self.rememberApplications(packages)
-                case .failure(let error): self.appsLoadedFor = nil; self.apps = []; self.toast(error.localizedDescription,error:true)
+                }
+                process.waitUntilExit()
+                guard process.terminationStatus == 0, completed else {
+                    throw NSError(domain:"PICO",code:1,userInfo:[NSLocalizedDescriptionKey:"未能读取完整应用信息，请刷新重试。"])
+                }
+            }
+            let needsLoadingReset = !receivedBasic
+            DispatchQueue.main.async {
+                guard self.appsRequest == request, self.link.target == target else { return }
+                self.appsRequestTarget = nil
+                if case .failure(let error) = result {
+                    if needsLoadingReset { self.loadingApps = false }
+                    self.appsAttemptedFor = target
+                    self.toast(error.localizedDescription,error:true)
                 }
             }
         }
@@ -1890,6 +1932,8 @@ final class Model: ObservableObject {
         guard link.target == target, apps.contains(where:{ $0.package == package }), !working, busy.isEmpty, queued == nil else {
             toast("设备或任务状态已改变，请刷新后重试。",error:true); return
         }
+        appsRequest = UUID()
+        appsRequestTarget = nil
         rememberApplications(apps.filter { $0.package == package })
         removing = true
         notice = ""
@@ -2332,7 +2376,7 @@ final class Model: ObservableObject {
                     let changed = self.link.target != current.target
                     self.link = current; self.ready = true
                     self.autoReconnectActive = current.autoActive == true
-                    if changed { self.appsLoadedFor = nil; self.invalidateDirectories(); self.apps = []; self.info = nil; self.report = nil; self.autoTarget = nil; self.storages = [StorageTarget(id:"internal",name:"内部存储",root:"/sdcard",kind:"internal",installLocation:1)]; self.selectedStorageID = "internal" }
+                    if changed { self.appsRequest = UUID(); if self.appsRequestTarget != nil { self.loadingApps = false }; self.appsRequestTarget = nil; self.appsLoadedFor = nil; self.invalidateDirectories(); self.apps = []; self.info = nil; self.report = nil; self.autoTarget = nil; self.storages = [StorageTarget(id:"internal",name:"内部存储",root:"/sdcard",kind:"internal",installLocation:1)]; self.selectedStorageID = "internal" }
                     if changed, let target = current.target { self.preloadRoot(target) }
                     self.readInfo()
                     self.loadStorages()
@@ -2345,6 +2389,7 @@ final class Model: ObservableObject {
                 case .failure(let error):
                     self.ready = false
                     self.failedCompanionToken = nil
+                    self.appsRequest = UUID(); if self.appsRequestTarget != nil { self.loadingApps = false }; self.appsRequestTarget = nil
                     self.link = Link(); self.appsLoadedFor = nil; self.invalidateDirectories(); self.info = nil; self.apps = []; self.report = nil; self.autoTarget = nil
                     if !quiet || self.notice.isEmpty { self.toast(error is DecodingError ? "未能读取连接状态，请刷新重试。" : error.localizedDescription, error:true) }
                 }
@@ -4271,7 +4316,7 @@ private struct Dashboard: View {
                         Spacer()
                         if !model.busy.isEmpty { ProgressView().controlSize(.small) }
                         Button {
-                            model.perform(); direct.refresh(model.link)
+                            model.perform(); direct.refresh(model.link, verifyPairing:model.currentPairingNeedsRepair)
                         } label:{ Image(deskName:"arrow.clockwise") }.disabled(model.working)
                             .buttonStyle(DeskControlStyle(round:true))
                             .help("刷新连接状态").accessibilityLabel("刷新连接状态").keyboardShortcut("r")
@@ -4513,7 +4558,7 @@ private struct Dashboard: View {
             if page == .settings { model.checkAccessibility() }
         }
         .onReceive(timer) { _ in
-            direct.refresh(model.link)
+            direct.refresh(model.link, verifyPairing:model.currentPairingNeedsRepair)
             if (refresh || model.autoReconnectActive) && removal == nil && !model.installingUpdate && model.installedUpdateVersion == nil {
                 model.perform(quiet:true)
             }
@@ -4646,7 +4691,7 @@ private struct Dashboard: View {
             }.frame(width:148,height:110)
             VStack(alignment:.leading,spacing:12) {
                 DeskAction(s.target == nil || s.model.isEmpty ? "未知" : s.model,icon:"vision.pro") {
-                    if page == .devices { model.perform(); direct.refresh(model.link) }
+                    if page == .devices { model.perform(); direct.refresh(model.link, verifyPairing:model.currentPairingNeedsRepair) }
                     else { page = .devices }
                 }
                 .help(page == .devices ? "刷新连接状态" : "查看连接详情")
@@ -4775,7 +4820,7 @@ private struct Dashboard: View {
             }
             if model.link.target == nil {
                 ContentUnavailableView("请先连接头显",systemImage:"vision.pro").frame(maxWidth:.infinity,maxHeight:.infinity)
-            } else if model.apps.isEmpty && (!model.loadingApps || model.appsAttemptedFor == model.link.target) {
+            } else if model.apps.isEmpty && !model.loadingApps {
                 ContentUnavailableView("未读取到第三方应用",systemImage:"square.grid.2x2").frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
                 ScrollView {
@@ -4786,7 +4831,7 @@ private struct Dashboard: View {
                         }
                     }
                 }.deskScrollMargins()
-                .deskListLoading(model.loadingApps && model.apps.isEmpty && model.appsAttemptedFor != model.link.target)
+                .deskListLoading(model.loadingApps && model.apps.isEmpty)
             }
         }.padding(.top,16)
         .alert("卸载应用？",isPresented:Binding(get:{removal != nil},set:{if !$0 { removal = nil }}),presenting:removal) { package in
@@ -5048,7 +5093,7 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
             backgroundPoll = Timer.scheduledTimer(withTimeInterval:6,repeats:true) { [weak self] _ in
                 guard let self, !self.model.installingUpdate, self.model.installedUpdateVersion == nil else { return }
                 self.model.perform(quiet:true)
-                self.direct.refresh(self.model.link)
+                self.direct.refresh(self.model.link, verifyPairing:self.model.currentPairingNeedsRepair)
             }
         } else {
             showMainWindow()

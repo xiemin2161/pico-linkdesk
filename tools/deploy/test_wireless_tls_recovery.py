@@ -14,6 +14,41 @@ TOKEN = "a" * 64
 ENDPOINT = "192.168.1.9:46593"
 
 
+class WirelessSetupCapabilityTests(TestCase):
+    def test_space_pro_uses_sdk_capability_without_rom_version_whitelist(self):
+        for version in ("6.3.1", "6.3.3", "6.4.0"):
+            with self.subTest(version=version), patch.object(wireless, "shell", return_value="36") as shell:
+                self.assertTrue(wireless.supports_wireless_setup("usb", 5037, "B3110"))
+                self.assertEqual(shell.call_args.args[1:], ("getprop", "ro.build.version.sdk"))
+        for model, sdk in (("unknown", "36"), ("B3110", "29"), ("B3110", "30"), ("B3110", "35"), ("B3110", "invalid")):
+            with patch.object(wireless, "shell", return_value=sdk):
+                self.assertFalse(wireless.supports_wireless_setup("usb", 5037, model))
+
+    def test_standard_assistant_control_is_sdk_based_not_model_based(self):
+        for sdk, expected in (("29", False), ("30", True), ("35", True), ("36", True)):
+            with patch.object(wireless, "shell", return_value=sdk):
+                self.assertEqual(wireless.supports_wireless_control("usb", 5037), expected)
+        with patch.object(wireless, "ensure_companion"), \
+             patch.object(wireless, "shell", side_effect=["0", "Status: ok"]), \
+             patch.object(wireless, "configure_wireless") as configure:
+            wireless.install_companion("usb", 5037, "token", setup=False, control=True)
+            configure.assert_called_once_with("usb", 5037, "token")
+
+    def test_setup_checks_identity_and_permission_without_implicit_wifi_authorization(self):
+        commands = []
+        def shell(device, *args, **kwargs):
+            commands.append(args)
+            if args[:2] == ("dumpsys", "package"):
+                return "android.permission.WRITE_SECURE_SETTINGS: granted=true"
+            return ""
+        with patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless, "peers", return_value=[]), \
+             patch.object(wireless, "usb_candidates", return_value=({"usb"}, set())), \
+             patch.object(wireless, "verify_auto_peer", return_value="B3110"):
+            wireless.configure_wireless("usb", 5037, "token")
+        self.assertIn(("pm", "grant", wireless.COMPANION_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS"), commands)
+        self.assertFalse(any(args[:2] == ("service", "call") for args in commands))
+
 class PairedTLSRecoveryTests(TestCase):
     def setUp(self):
         self.folder = MagicMock()

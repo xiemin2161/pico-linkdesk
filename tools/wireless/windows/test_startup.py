@@ -413,14 +413,17 @@ class StartupTests(unittest.TestCase):
         window.test_awake_switch.Enable.assert_called_with(False)
         write.set_result(dict(supported=True, enabled=True))
         late.set_result(dict(supported=True, enabled=False))
-        failed = Future()
-        window.awake_worker.submit.side_effect = [failed]
+        failed, refreshed = Future(), Future()
+        window.awake_worker.submit.side_effect = [failed, refreshed]
         methods["toggle_test_awake"](window, None)
         window.paint_switch.assert_called_with(window.test_awake_switch, False)
         failed.set_exception(RuntimeError("设置失败"))
         window.paint_switch.assert_called_with(window.test_awake_switch, True)
         window.test_awake_switch.Enable.assert_called_with(True)
         self.assertTrue(window.test_awake_state["enabled"])
+        window.awake_worker.submit.assert_called_with(methods["desk"].test_awake, "headset", "status")
+        refreshed.set_result(dict(supported=True, enabled=False, message=""))
+        self.assertFalse(window.test_awake_state["enabled"])
 
     def test_awake_ignores_stale_result_and_disables_when_disconnected(self):
         methods = self.setup_methods(None)
@@ -1041,14 +1044,30 @@ class DesktopLayoutTests(unittest.TestCase):
         methods["advance_cleanup"](window)
         self.assertEqual(cleanup.protection_request, ("list", ""))
 
-    def test_read_only_apps_do_not_wait_for_another_status_query(self):
+    def test_read_only_apps_start_during_quiet_status_and_reject_old_device(self):
         methods = self.methods("Assistant", {"load_apps"})
-        window = Mock(pending=None, token="a", cleanup=SimpleNamespace(busy=False))
+        queue = []
+        methods["wx"].CallAfter = lambda fn, *args: queue.append((fn, args))
+        basic = [dict(package="com.test", name="com.test", icon="", size=-1)]
+        complete = [dict(package="com.test", name="测试", icon="", size=42)]
+        methods["desk"] = SimpleNamespace(apps=lambda token, on_basic: (on_basic(basic), complete)[1])
+        future = Future()
+        worker = Mock()
+        worker.submit.side_effect = lambda work: (future.set_result(work()), future)[1]
+        status = Future()
+        window = Mock(pending=status, pending_quiet_status=True, quiet_status_action=None,
+                      apps_request=None, apps_token="", app_items=[], token="a", closing=False, apps_worker=worker,
+                      cleanup=SimpleNamespace(busy=False))
         methods["load_apps"](window)
-        self.assertFalse(window.submit.call_args.kwargs["refresh_status"])
-        window.submit.call_args.args[1]([], "")
+        self.assertIs(window.pending, status)
+        self.assertIs(window.apps_request, future)
+        self.assertFalse(window.pending_quiet_status)
+        queue.pop(0)[0](basic)
+        self.assertEqual(window.app_items, basic)
         self.assertEqual(window.apps_token, "a")
-        window.render_apps.assert_called_once()
+        window.token = "b"
+        queue.pop(0)[0](future, lambda *_: None)
+        self.assertEqual(window.app_items, basic)
 
     def test_protection_keeps_viewport_until_directory_result(self):
         update = self.methods("CleanupPage", {"update_protection_view"})["update_protection_view"]
@@ -1263,7 +1282,7 @@ class DesktopLayoutTests(unittest.TestCase):
     def test_reentering_application_list_loads_only_after_invalidation(self):
         methods = self.methods("Assistant", {"refresh_section"})
         methods.update(SPACE_PAGE=3, CLEANUP_TAB=0)
-        window = Mock(token="A", apps_token="A", pending=None, cleanup=SimpleNamespace(busy=False))
+        window = Mock(token="A", apps_token="A", apps_request=None, pending=None, cleanup=SimpleNamespace(busy=False))
         window.book.GetSelection.return_value = 1
         methods["refresh_section"](window)
         window.render_apps.assert_called_once_with(window.active_app_list.return_value)
@@ -1271,6 +1290,16 @@ class DesktopLayoutTests(unittest.TestCase):
         window.apps_token = ""
         methods["refresh_section"](window)
         window.load_apps.assert_called_once_with()
+
+    def test_application_list_shows_loading_while_another_request_is_pending(self):
+        methods = self.methods("Assistant", {"refresh_section"})
+        methods.update(SPACE_PAGE=3, CLEANUP_TAB=0)
+        request = Mock()
+        window = Mock(token="A", apps_token="", apps_request=None, pending=request, pending_quiet_status=False, cleanup=SimpleNamespace(busy=False))
+        window.book.GetSelection.return_value = 1
+        methods["refresh_section"](window)
+        window.begin_content_loading.assert_called_once_with(request, "apps")
+        window.load_apps.assert_not_called()
 
     def test_grid_paints_full_rounded_card_and_reserves_title_space_for_menu(self):
         methods = self.methods("FileGrid", {"layout_tiles", "paint"})

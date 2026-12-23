@@ -851,8 +851,15 @@ def auto_route(token, routes, attempt, tls_endpoint="", *, tls_only=False):
 
 
 def supports_wireless_setup(device, server, model):
-    return (model == "B3110" and shell(device, "getprop", "ro.build.display.id", server=server) == "6.3.1"
-            and shell(device, "getprop", "ro.build.version.sdk", server=server) == "36")
+    if model != "B3110":
+        return False
+    sdk = shell(device, "getprop", "ro.build.version.sdk", server=server)
+    return sdk.isdigit() and int(sdk) >= 36
+
+
+def supports_wireless_control(device, server):
+    sdk = shell(device, "getprop", "ro.build.version.sdk", server=server)
+    return sdk.isdigit() and int(sdk) >= 30
 
 
 def wireless_setup_action(description, action, *args, **kwargs):
@@ -874,42 +881,15 @@ def configure_wireless(device, server, token):
         rows = wireless_setup_action("核验 USB 连接", peers, server, include_inactive=True)
         confirmed, unresolved = usb_candidates(server, rows)
         if (confirmed != {device} or unresolved - confirmed
-                or verify_auto_peer(token, server, device) != "B3110"):
+                or not verify_auto_peer(token, server, device)):
             raise RuntimeError("USB 头显已变化，已停止设置。")
 
-    def access_point():
-        info = cmd("读取头显当前 Wi-Fi", "cmd", "wifi", "status")
-        name = re.search(r'Wifi is connected to "(.+)"', info)
-        masked = re.search(r'\bBSSID: ([0-9a-fA-F:*]+)', info)
-        if not name or not masked or not re.fullmatch(r'(?:[0-9a-fA-F*]{2}:){5}[0-9a-fA-F*]{2}', masked[1]):
-            raise RuntimeError("无法核对当前 Wi-Fi，请连接可信网络后重试。")
-        return name[1], masked[1].lower()
-
-    network = access_point()
-    bssid = network[1]
-    if "*" in bssid:
-        cmd("扫描头显 Wi-Fi 接入点", "cmd", "wifi", "start-scan")
-        time.sleep(5)
-        points = set()
-        for line in cmd("读取头显 Wi-Fi 扫描结果", "cmd", "wifi", "list-scan-results").splitlines():
-            match = re.fullmatch(r"\s*((?:[a-f0-9]{2}:){5}[a-f0-9]{2})\s+\d+\s+\S+\s+\S+\s+(.+?)\s+\[.*", line, re.I)
-            if match and match[2] == network[0] and re.fullmatch(bssid.replace("*", "."), match[1].lower()):
-                points.add(match[1])
-        if len(points) != 1:
-            raise RuntimeError("无法唯一确认当前 Wi-Fi 接入点，请检查网络后重新设置。")
-        bssid = points.pop()
     check()
-    if bssid in ("00:00:00:00:00:00", "02:00:00:00:00:00", "ff:ff:ff:ff:ff:ff") or access_point() != network:
-        raise RuntimeError("无法唯一确认当前 Wi-Fi 接入点，请检查网络后重新设置。")
     cmd("授予头显助手无线调试设置权限", "pm", "grant", COMPANION_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS")
     if "android.permission.WRITE_SECURE_SETTINGS: granted=true" not in cmd(
         "核验头显助手无线调试设置权限", "dumpsys", "package", COMPANION_PACKAGE
     ):
         raise RuntimeError("系统未授予头显助手无线调试设置权限。")
-    if access_point() != network or not re.search(r"Parcel\(\s*00000000\s*", cmd(
-        "核验当前 Wi-Fi 的无线调试授权", "service", "call", "adb", "4", "i32", "1", "s16", bssid
-    )):
-        raise RuntimeError("当前 Wi-Fi 未获无线调试授权，请重新设置。")
     check()
 
 
@@ -1025,9 +1005,9 @@ def ensure_companion(device, server, token, setup, *, only_missing=False):
     return "installed" if install else state
 
 
-def install_companion(device, server, token, setup=False):
+def install_companion(device, server, token, setup=False, control=False):
     wireless_setup_action("准备头显助手", ensure_companion, device, server, token, setup)
-    if setup and (
+    if control and (
         wireless_setup_action("读取头显无线调试状态", shell, device, "settings", "get", "global",
                               "adb_wifi_enabled", server=server) != "1"
         or "android.permission.WRITE_SECURE_SETTINGS: granted=true" not in
@@ -1321,7 +1301,8 @@ def run(mode, ip=None, *, wifi_target=False):
             if not live_ip:
                 raise RuntimeError("请通过 USB 连接头显，并将头显接入可信 Wi-Fi。")
             setup = supports_wireless_setup(device, usb_server, model)
-            install_companion(device, usb_server, known, setup)
+            control = supports_wireless_control(device, usb_server)
+            install_companion(device, usb_server, known, setup, control)
             if setup:
                 for _ in range(12):
                     time.sleep(.5)
@@ -1341,7 +1322,7 @@ def run(mode, ip=None, *, wifi_target=False):
         if setup:
             if route:
                 return "无线连接已验证。如需配对，请保持 USB 连接，直到在头显中确认。"
-            return "无线调试已开启，正在等待可验证的无线连接。请保持 USB 连接。"
+            return "正在等待无线调试连接。请在头显系统弹窗中允许当前 Wi-Fi 网络，并保持 USB 连接。"
         return "已启用自动连接。请按头显助手指引完成系统无线调试授权。"
 
     automatic = auto_state(known)

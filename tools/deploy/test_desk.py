@@ -29,6 +29,22 @@ class LocalProtectionTests(unittest.TestCase):
 
 
 class AppCatalogTests(unittest.TestCase):
+    def test_basic_list_is_emitted_before_catalog_without_requery(self):
+        seen = []
+        def call(*args, **kwargs):
+            if args[:2] == ("shell", "pm"):
+                return "package:com.example.demo"
+            if "AppCatalog" in args:
+                self.assertEqual(seen[0][0]["name"], "com.example.demo")
+                return '{"package":"com.example.demo","name":"测试应用","icon":"","size":42}'
+            return ""
+        adb = Mock(side_effect=call)
+        with patch.object(desk, "bind", return_value=("key", "pico", adb)), patch.object(desk.Path, "is_file", return_value=True):
+            result = desk.apps("key", on_basic=seen.append)
+        self.assertEqual(seen[0][0]["name"], "com.example.demo")
+        self.assertEqual(result[0]["name"], "测试应用")
+        self.assertEqual(sum(args.args[:2] == ("shell", "pm") for args in adb.call_args_list), 1)
+
     def fetch(self, result):
         adb = Mock(side_effect=["package:com.example.demo", "", "", result, ""])
         with patch.object(desk, "bind", return_value=("key", "pico", adb)), patch.object(desk.Path, "is_file", return_value=True):

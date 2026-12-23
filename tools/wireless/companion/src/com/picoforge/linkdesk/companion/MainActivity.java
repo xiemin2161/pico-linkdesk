@@ -440,7 +440,7 @@ public final class MainActivity extends Activity {
                         + "头显重启并连上 Wi-Fi 后会尝试连接。你可以随时断开或撤销授权。", "拒绝", "同意配对", () -> {
                     Pairing saved = pair.save(this);
                     DirectJob.stop(this, saved);
-                    boolean scheduled = DirectJob.start(this, saved);
+                    boolean scheduled = DirectJob.startApproved(this, saved);
                     refreshDirectStatus();
                     showNotice(scheduled ? "已配对，正在等待 Wi-Fi 连接。" : "已配对，请点击连接电脑重试。");
                 });
@@ -611,9 +611,10 @@ public final class MainActivity extends Activity {
 
     private void refreshWireless() {
         boolean supported = Wireless.supported(this);
+        boolean unsupported = Wireless.state(this) == WirelessSupport.State.UNSUPPORTED;
         boolean enabled = Wireless.enabled(this);
-        wirelessStatus.setText(!supported ? "需要授权" : enabled ? "已开启" : "未开启");
-        wirelessDetail.setText(!supported ? "请先通过电脑授权" : enabled ? "头显已准备好无线连接" : "开启后可无线连接电脑");
+        wirelessStatus.setText(unsupported ? "暂不支持" : !supported ? "需要授权" : enabled ? "已开启" : "未开启");
+        wirelessDetail.setText(unsupported ? "此设备或系统暂不支持助手控制无线调试" : !supported ? "请用 USB 连接电脑，在电脑端设置无线调试自动重连" : enabled ? "头显已准备好无线连接" : "开启后可无线连接电脑");
         setDot(wirelessDot, enabled && supported);
         updatingSwitch = true;
         automatic.setChecked(Wireless.automatic(this));

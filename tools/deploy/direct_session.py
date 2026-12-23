@@ -109,6 +109,11 @@ class Session:
         self.verified_legacy_usb = ""
         self.heartbeat_retry_at = 0
         self.pairing_usb_retry_at = 0
+        self.restore_usb_checked = ""
+        self.restore_usb_target = None
+        self.restore_retry_at = 0
+        self.restore_retryable = False
+        self.restore_attempts = 0
         self.pairing_hint = ""
         self.pairing_task = None
         self.last_assistant_online = None
@@ -236,6 +241,44 @@ class Session:
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return False
 
+    def verify_paired_usb(self, usb_token):
+        peer = self.peer or {}
+        if not usb_token or usb_token != peer.get("headsetToken") or not self.pin:
+            return False
+        try:
+            connected, _, server, device = w.run("usb-target")
+            return (connected == usb_token and w.verify_auto_peer(usb_token, server, device)
+                    and w.confirm_pairing(server, device, self.pin, peer["token"]))
+        except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return False
+
+    def restore_wireless_permission(self, token):
+        self.restore_retryable = False
+        if not w.auto_state(token).get("enabled", False):
+            return ""
+        try:
+            connected, model, server, device = w.run("usb-target")
+            if (connected != token or w.verify_auto_peer(token, server, device) != model
+                    or not w.supports_wireless_control(device, server)):
+                return ""
+            spatial = w.supports_wireless_setup(device, server, model)
+            if w.companion_state(device, server, token, spatial, refresh=True) != "ready":
+                return "头显助手来源或版本未能核验，请在电脑端重新设置无线自动重连。"
+            permission = "android.permission.WRITE_SECURE_SETTINGS"
+            state = w.shell(device, "dumpsys", "package", w.COMPANION_PACKAGE, server=server)
+            if permission + ": granted=true" in state:
+                return ""
+            w.shell(device, "pm", "grant", w.COMPANION_PACKAGE, permission, server=server)
+            state = w.shell(device, "dumpsys", "package", w.COMPANION_PACKAGE, server=server)
+            if permission + ": granted=true" not in state:
+                raise RuntimeError("permission not granted")
+            return ""
+        except (OSError, subprocess.TimeoutExpired):
+            self.restore_retryable = True
+            return "头显连接暂时不可用，正在等待重试；请保持 USB 连接。"
+        except (RuntimeError, ValueError, subprocess.SubprocessError):
+            return "无法恢复头显助手权限，请保持 USB 连接并在电脑端重新设置无线自动重连。"
+
     def advance_pairing(self, usb_token):
         if not self.pending:
             return
@@ -264,7 +307,8 @@ class Session:
             self.pairing_task.finish(message="本次配对已确认。")
             self.pairing_task = None
 
-    def handle(self, op, token="", path="", id="", wirelessToken=None, usbToken=None):
+    def handle(self, op, token="", path="", id="", wirelessToken=None, usbToken=None, verifyPairing=False):
+        pending_before = self.pending
         if op not in ("pair", "unpair"):
             self.advance_pairing(usbToken if op == "status" else None)
         if op == "unpair":
@@ -359,7 +403,35 @@ class Session:
             elif self.peer and not state["online"] and not hint:
                 hint = ("配对已确认，助手直连尚未建立。请检查两端是否接入同一局域网，以及 Windows 私有网络防火墙是否允许 VR LinkDesk 通信。"
                         if w.windows else "配对已确认，助手直连尚未建立。请检查两端是否接入同一局域网及本地网络权限。")
+            if usbToken != self.restore_usb_target:
+                self.restore_usb_target = usbToken
+                self.restore_usb_checked = ""
+                self.restore_retry_at = 0
+                self.restore_attempts = 0
+            should_restore = bool(usbToken and self.peer and usbToken == self.peer.get("headsetToken")
+                                  and self.restore_usb_checked != usbToken and self.restore_attempts < 3
+                                  and w.auto_state(usbToken).get("enabled", False)
+                                  and time.monotonic() >= self.restore_retry_at)
+            if should_restore:
+                self.restore_attempts += 1
+                self.restore_retry_at = time.monotonic() + PAIRING_USB_INTERVAL * self.restore_attempts
+            usb_verified = bool(not self.pending and self.peer and usbToken and (
+                (pending_before is self.peer and not state["online"] and usbToken == self.peer.get("headsetToken"))
+                or ((verifyPairing is True or should_restore) and self.verify_paired_usb(usbToken))))
+            if should_restore and not usb_verified and self.restore_attempts >= 3:
+                self.pairing_hint = hint = "无法核验头显配对，请重新连接 USB 并在电脑端重新配对。"
+            if usb_verified and (should_restore or pending_before is self.peer):
+                permission_hint = self.restore_wireless_permission(usbToken)
+                if not self.restore_retryable:
+                    self.restore_usb_checked = usbToken
+                if self.restore_retryable and self.restore_attempts >= 3:
+                    permission_hint = "头显连接未恢复，请重新连接 USB 并在电脑端重新设置无线自动重连。"
+                if permission_hint:
+                    self.pairing_hint = hint = permission_hint
+                elif self.pairing_hint.startswith("头显连接暂时不可用"):
+                    self.pairing_hint = hint = ""
             return dict(paired=bool(self.peer) and self.pending is None, awaitingConfirmation=bool(self.pending),
+                        usbPairingVerified=usb_verified,
                         pairingHint=hint,
                         host=current["host"] if current else "", headsetToken=current.get("headsetToken", "") if current else "",
                         headsetAddress=state.get("headsetAddress") if self.peer and self.pending is None else None,

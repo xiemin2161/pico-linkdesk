@@ -106,10 +106,15 @@ internal fun LinkDeskPanel(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Section("无线调试", R.drawable.line_wireless, compact = true) }
                 ConnectionBadge(when {
+                    state.unsupported -> "暂不支持"
                     !state.supported -> "需要授权"
                     state.enabled -> "已开启"
                     else -> "未开启"
                 })
+            }
+            Box(Modifier.fillMaxWidth().height(30.dp), contentAlignment = Alignment.CenterStart) {
+                Label(if (state.unsupported) "此设备或系统暂不支持助手控制无线调试"
+                    else if (!state.supported) "请用 USB 连接电脑，在电脑端设置无线调试自动重连" else "", 13, Secondary)
             }
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -135,7 +140,8 @@ internal fun LinkDeskPanel(
                     SwitchTrack(awake == true, back, front)
                 }
             }
-            Label("摘下头显后仍保持唤醒，方便调试，会增加耗电。", 13, Secondary)
+            Label(if (awake == null) "暂无法读取唤醒状态，请检查电脑与头显连接；系统将自动重试。"
+                else "摘下头显后仍保持唤醒，方便调试，会增加耗电。", 13, Secondary)
             HomeRule(state.computers.size > 1)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Section("已配对设备（${state.computers.size} 台）", R.drawable.line_computer, compact = true)

@@ -2924,6 +2924,7 @@ class Assistant(wx.Frame):
         self.SetFont(desk_font(14))
         self.protection_worker = ThreadPoolExecutor(max_workers=1)
         self.worker = ThreadPoolExecutor(max_workers=1)
+        self.apps_worker = ThreadPoolExecutor(max_workers=1)
         self.awake_worker = ThreadPoolExecutor(max_workers=1)
         self.thumb_worker = ThreadPoolExecutor(max_workers=1)
         self.update_worker = ThreadPoolExecutor(max_workers=1)
@@ -2941,6 +2942,7 @@ class Assistant(wx.Frame):
         self.checking_update = False
         self.updating = False
         self.file_request = None
+        self.apps_request = None
         self.pending = None
         self.closing = False
         self.exit_requested = False
@@ -3830,7 +3832,7 @@ class Assistant(wx.Frame):
         self.paint_switch(self.test_awake_switch, self.test_awake_action == "on" if writing else enabled)
         self.test_awake_switch.Enable(bool(self.token and state.get("supported") and not writing))
         if not self.token:
-            self.test_awake_switch.SetToolTip("请先连接头显")
+            self.test_awake_switch.SetToolTip("请连接 USB 调试，或在头显中授权 Wi-Fi 无线调试后重试。")
         elif writing:
             progress = "正在开启" if self.test_awake_action == "on" else "正在关闭"
             self.test_awake_switch.SetName("保持头显唤醒，" + progress)
@@ -3869,6 +3871,7 @@ class Assistant(wx.Frame):
         except Exception as exc:
             if action != "status":
                 self.toast(str(exc) if isinstance(exc, RuntimeError) else "设置“保持头显唤醒”失败，请刷新后重试。", True)
+                self.awake_refresh_pending = True
         else:
             if action != "status" and self.test_awake_state.get("message"):
                 supported = self.test_awake_state.get("supported")
@@ -4883,8 +4886,13 @@ class Assistant(wx.Frame):
             listing = self.active_app_list()
             if listing is not None:
                 self.render_apps(listing)
-                if self.token and self.apps_token != self.token and not self.pending and not self.cleanup.busy:
-                    self.load_apps()
+                if self.token and self.apps_token != self.token and not self.cleanup.busy:
+                    if self.apps_request:
+                        self.begin_content_loading(self.apps_request, "apps")
+                    elif not self.pending or (self.pending_quiet_status and not self.quiet_status_action):
+                        self.load_apps()
+                    else:
+                        self.begin_content_loading(self.pending, "apps")
 
     def schedule_refresh(self):
         delay = self.interval or 12000
@@ -6085,28 +6093,76 @@ class Assistant(wx.Frame):
     def load_apps(self, *, notify=False):
         if notify and self.defer_app_action(self.token, lambda: self.load_apps(notify=True)):
             return
-        if self.pending or self.cleanup.busy or not self.token:
+        parallel_status = bool(self.pending and self.pending_quiet_status and not self.quiet_status_action)
+        if self.apps_request or (self.pending and not parallel_status) or self.cleanup.busy or not self.token:
             self.toast("请等待当前操作结束并确认头显已连接。", True)
             return
         token = self.token
+        request_id = object()
+        self.apps_request_id = request_id
+
+        def basic(items):
+            if (self.closing or self.apps_request_id is not request_id or token != self.token
+                    or (self.apps_token == token and self.app_items)):
+                return
+            self.apps_token = token
+            self.app_items = items
+            self.clear_content_loading()
+            self.render_apps()
+
         def done(items, error):
             if token != self.token:
                 return
-            self.apps_token = token
-            self.app_items = items or []
+            if error and self.apps_token != token:
+                self.apps_token = token
+                self.app_items = []
             if not error:
+                self.apps_token = token
+                self.app_items = items or []
                 self.backfill_record_applications()
                 for item in self.app_items:
                     key = token, item["package"]
                     if key in self.cache_measurements:
                         before, _ = self.cache_measurements[key]
                         self.cache_measurements[key] = before, app_cache_size(item)
-            self.render_apps()
+            self.render_apps(preserve_scroll=True)
             if error:
                 self.toast(error, True)
             elif not items:
                 self.toast("未找到第三方应用。", info=True)
-        self.submit(lambda: desk.apps(token), done, refresh_status=False, loading="apps")
+        def read():
+            return desk.apps(token, on_basic=lambda items: wx.CallAfter(basic, items))
+
+        self.poll.Stop()
+        self.apps_request = self.apps_worker.submit(read)
+        if parallel_status:
+            self.pending_quiet_status = False
+        else:
+            self.pending = self.apps_request
+        self.set_apps_enabled(False)
+        self.begin_content_loading(self.apps_request, "apps")
+        self.apps_request.add_done_callback(lambda future: wx.CallAfter(self.finish_apps, future, done))
+
+    def finish_apps(self, future, done):
+        if self.apps_request is not future:
+            return
+        self.apps_request = None
+        self.apps_request_id = None
+        if self.pending is future:
+            if not self.closing:
+                self.set_apps_enabled(bool(self.token))
+            self.finished(future, done, False)
+        elif self.closing:
+            if not self.pending:
+                self.Destroy()
+        else:
+            try:
+                result = future.result()
+            except Exception as exc:
+                done(None, str(exc) or "操作失败")
+            else:
+                done(result, "")
+            self.set_apps_enabled(bool(self.token))
 
     def set_apps_enabled(self, enabled):
         for listing in (self.uninstall_list, self.deep_list):
@@ -6131,7 +6187,7 @@ class Assistant(wx.Frame):
                 pass
         return wx.ArtProvider.GetBitmap(wx.ART_EXECUTABLE_FILE, wx.ART_OTHER, (side, side))
 
-    def render_apps(self, listing=None):
+    def render_apps(self, listing=None, *, preserve_scroll=False):
         if listing is None:
             listing = self.active_app_list()
         if listing is None:
@@ -6147,9 +6203,9 @@ class Assistant(wx.Frame):
             size = app_cache_size(item) if deep else app_storage_size(item)[0]
             return size < 0, -size if listing.descending else size
 
+        scroll = view.GetViewStart() if preserve_scroll else (0, 0)
         view.Freeze()
         try:
-            view.Scroll(0, 0)
             rows.Clear(True)
             for item in sorted(items, key=by_capacity):
                 package, name = item["package"], item["name"] or item["package"]
@@ -6226,6 +6282,7 @@ class Assistant(wx.Frame):
             view.FitInside()
             view.Layout()
             listing.align()
+            view.Scroll(*scroll)
         finally:
             view.Thaw()
 
@@ -6335,7 +6392,7 @@ class Assistant(wx.Frame):
         return True
 
     def begin_content_loading(self, future, scope):
-        if self.closing or self.pending is not future or future.done() or not self.book.IsShown():
+        if self.closing or (self.pending is not future and self.apps_request is not future) or future.done() or not self.book.IsShown():
             return
         page = self.loading_page(scope)
         if not page:
@@ -6789,6 +6846,7 @@ class Assistant(wx.Frame):
             self.direct_status_pending = True
             state = self.auto_status
             args["usbToken"] = (state.get("autoToken") or state.get("token") or "") if state.get("usb") else ""
+            args["verifyPairing"] = self.current_pairing_needs_repair()
             args["wirelessToken"] = (state.get("token") or "") if state.get("online") else ""
         else:
             self.direct_busy = True
@@ -6827,7 +6885,7 @@ class Assistant(wx.Frame):
                 else:
                     self.request_test_awake()
             paired_headset = self.direct_state.get("headsetToken")
-            if paired_headset and self.direct_state.get("paired") and self.direct_state.get("online"):
+            if paired_headset and self.direct_state.get("paired") and (self.direct_state.get("online") or self.direct_state.get("usbPairingVerified")):
                 key = "repairedHeadset/" + paired_headset
                 if self.prefs.ReadBool(key, False):
                     self.prefs.DeleteEntry(key)
@@ -7153,7 +7211,8 @@ class Assistant(wx.Frame):
         self.clear_content_loading()
         self.pending_quiet_status = False
         if self.closing:
-            self.Destroy()
+            if not self.apps_request:
+                self.Destroy()
             return
         s, message, failed, info, targets = result.result()
         if s is not None:
@@ -7287,6 +7346,10 @@ class Assistant(wx.Frame):
         if message and (not companion_token or failed or repaired) and (not quiet or message != self.last_error):
             self.toast(message, failed)
         self.last_error = message if failed else ""
+        if self.apps_request:
+            self.pending = self.apps_request
+            self.set_apps_enabled(False)
+            self.begin_content_loading(self.apps_request, "apps")
         action, self.quiet_status_action = self.quiet_status_action, None
         if action is not None:
             action()
@@ -7393,6 +7456,7 @@ class Assistant(wx.Frame):
         self.direct_pool.submit(self.direct_session.close)
         self.direct_pool.shutdown(wait=False)
         self.close_file_preview()
+        self.apps_worker.shutdown(wait=False, cancel_futures=True)
         self.awake_worker.shutdown(wait=False, cancel_futures=True)
         self.thumb_worker.shutdown(wait=False, cancel_futures=True)
         self.update_worker.shutdown(wait=False, cancel_futures=True)

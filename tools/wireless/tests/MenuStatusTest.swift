@@ -25,7 +25,7 @@ import Combine
         ]
         for (paired,online,waiting,other,repair,checking,failed,pair,helper) in cases {
             let state = paired.map { DirectSession.Status(awakeRevision:nil,paired:$0,online:online,host:"",
-                awaitingConfirmation:waiting,pairingHint:nil,headsetToken:nil,headsetAddress:nil) }
+                awaitingConfirmation:waiting,usbPairingVerified:nil,pairingHint:nil,headsetToken:nil,headsetAddress:nil) }
             let labels = DirectSession.labels(state,other:other,repair:repair,checkingHelper:checking,failed:failed)
             precondition(labels == (pair,helper))
             print(pair,helper)

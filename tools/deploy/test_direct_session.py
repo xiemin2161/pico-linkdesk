@@ -129,6 +129,139 @@ class PairingTests(unittest.TestCase):
             self.assertTrue(session.handle("status")["paired"])
             self.assertEqual(original, d.CONFIG.read_bytes())
 
+    def test_restore_permission_requires_enabled_setting_and_trusted_headset(self):
+        session = d.Session()
+        token = "a" * 64
+        with patch.object(d.w, "auto_state", return_value={"enabled": False}), \
+             patch.object(d.w, "shell") as shell:
+            self.assertEqual(session.restore_wireless_permission(token), "")
+            shell.assert_not_called()
+        with patch.object(d.w, "auto_state", return_value={"enabled": True}), \
+             patch.object(d.w, "run", return_value=(token, "B3110", 5037, "usb")), \
+             patch.object(d.w, "verify_auto_peer", return_value="B3110"), \
+             patch.object(d.w, "supports_wireless_setup", return_value=True), \
+             patch.object(d.w, "supports_wireless_control", return_value=True), \
+             patch.object(d.w, "companion_state", return_value="ready"), \
+             patch.object(d.w, "shell", side_effect=["permission missing", "", "android.permission.WRITE_SECURE_SETTINGS: granted=true"]) as shell:
+            self.assertEqual(session.restore_wireless_permission(token), "")
+            self.assertEqual(shell.call_args_list[1].args[1:3], ("pm", "grant"))
+        with patch.object(d.w, "auto_state", return_value={"enabled": True}), \
+             patch.object(d.w, "run", return_value=("other", "B3110", 5037, "usb")), \
+             patch.object(d.w, "shell") as shell:
+            self.assertEqual(session.restore_wireless_permission(token), "")
+            shell.assert_not_called()
+
+    def test_restore_rejects_untrusted_assistant_and_reports_failed_grant(self):
+        session = d.Session()
+        token = "a" * 64
+        common = [patch.object(d.w, "auto_state", return_value={"enabled": True}),
+                  patch.object(d.w, "run", return_value=(token, "B3110", 5037, "usb")),
+                  patch.object(d.w, "verify_auto_peer", return_value="B3110"),
+                  patch.object(d.w, "supports_wireless_setup", return_value=True),
+                  patch.object(d.w, "supports_wireless_control", return_value=True)]
+        for item in common:
+            item.start()
+            self.addCleanup(item.stop)
+        with patch.object(d.w, "companion_state", return_value="unknown"), patch.object(d.w, "shell") as shell:
+            self.assertIn("未能核验", session.restore_wireless_permission(token))
+            shell.assert_not_called()
+        with patch.object(d.w, "companion_state", return_value="ready"), \
+             patch.object(d.w, "shell", side_effect=["missing", "", "still missing"]):
+            self.assertIn("重新设置", session.restore_wireless_permission(token))
+
+    def test_existing_pair_restores_once_per_usb_connection(self):
+        session = d.Session()
+        token = "a" * 64
+        session.peer = {"headsetToken": token, "host": "127.0.0.1", "token": "c" * 64}
+        session.bridge = Mock()
+        session.bridge.status.return_value = {"online": False}
+        with patch.object(d.w, "auto_state", return_value={"enabled": True}), \
+             patch.object(session, "verify_paired_usb", return_value=True) as verify, \
+             patch.object(session, "restore_wireless_permission", return_value="") as restore:
+            self.assertTrue(session.handle("status", usbToken=token)["usbPairingVerified"])
+            self.assertFalse(session.handle("status", usbToken=token)["usbPairingVerified"])
+            verify.assert_called_once_with(token)
+            restore.assert_called_once_with(token)
+            session.handle("status", usbToken="")
+            self.assertTrue(session.handle("status", usbToken=token)["usbPairingVerified"])
+            self.assertEqual(restore.call_count, 2)
+
+    def test_direct_usb_device_switch_resets_recovery_attempts(self):
+        session = d.Session()
+        a, b = "a" * 64, "b" * 64
+        session.peer = {"headsetToken": a, "host": "127.0.0.1", "token": "c" * 64}
+        session.bridge = Mock()
+        session.bridge.status.return_value = {"online": False}
+        with patch.object(d.w, "auto_state", return_value={"enabled": True}), \
+             patch.object(session, "verify_paired_usb", return_value=False) as verify:
+            for _ in range(3):
+                session.restore_retry_at = 0
+                session.handle("status", usbToken=a)
+            self.assertEqual(session.restore_attempts, 3)
+            session.handle("status", usbToken=b)
+            self.assertEqual(session.restore_attempts, 0)
+            session.handle("status", usbToken=a)
+            self.assertEqual(session.restore_attempts, 1)
+            self.assertEqual(verify.call_count, 4)
+
+    def test_permission_restore_retries_transient_but_not_denial(self):
+        token = "a" * 64
+        session = d.Session()
+        session.peer = {"headsetToken": token, "host": "127.0.0.1", "token": "c" * 64}
+        session.bridge = Mock()
+        session.bridge.status.return_value = {"online": False}
+        def transient(_):
+            session.restore_retryable = True
+            return "头显连接暂时不可用"
+        with patch.object(d.w, "auto_state", return_value={"enabled": True}), \
+             patch.object(session, "verify_paired_usb", return_value=True), \
+             patch.object(session, "restore_wireless_permission", side_effect=transient) as restore, \
+             patch.object(d.time, "monotonic", side_effect=[100] * 20 + [107] * 20 + [120] * 20 + [150] * 20):
+            for _ in range(20):
+                session.handle("status", usbToken=token)
+            self.assertEqual(restore.call_count, 3)
+        session.restore_usb_checked = ""
+        session.restore_attempts = 0
+        session.restore_retry_at = 0
+        def denied(_):
+            session.restore_retryable = False
+            return "无法恢复头显助手权限"
+        with patch.object(d.w, "auto_state", return_value={"enabled": True}), \
+             patch.object(session, "verify_paired_usb", return_value=True), \
+             patch.object(session, "restore_wireless_permission", side_effect=denied) as restore:
+            for _ in range(4):
+                session.handle("status", usbToken=token)
+            restore.assert_called_once_with(token)
+
+    def test_pairing_verification_exhaustion_reports_recovery_without_trusting(self):
+        token = "a" * 64
+        session = d.Session()
+        session.peer = {"headsetToken": token, "host": "127.0.0.1", "token": "c" * 64}
+        session.bridge = Mock()
+        session.bridge.status.return_value = {"online": False}
+        with patch.object(d.w, "auto_state", return_value={"enabled": True}), \
+             patch.object(session, "verify_paired_usb", return_value=False), \
+             patch.object(session, "restore_wireless_permission") as restore:
+            for _ in range(3):
+                session.restore_retry_at = 0
+                result = session.handle("status", usbToken=token)
+            self.assertFalse(result["usbPairingVerified"])
+            self.assertIn("无法核验", result["pairingHint"])
+            restore.assert_not_called()
+
+    def test_existing_pairing_requires_matching_usb_and_confirmed_receipt(self):
+        session = d.Session()
+        headset = "a" * 64
+        session.peer = {"headsetToken": headset, "token": "c" * 64}
+        session.pin = "b" * 64
+        with patch.object(d.w, "run", return_value=(headset, "pico", 5037, "usb")) as run, \
+             patch.object(d.w, "verify_auto_peer", return_value=True), \
+             patch.object(d.w, "confirm_pairing", side_effect=[False, True]):
+            self.assertFalse(session.verify_paired_usb("d" * 64))
+            run.assert_not_called()
+            self.assertFalse(session.verify_paired_usb(headset))
+            self.assertTrue(session.verify_paired_usb(headset))
+
     def test_usb_receipt_confirms_same_attempt_without_marking_lan_online(self):
         import tempfile
         from pathlib import Path

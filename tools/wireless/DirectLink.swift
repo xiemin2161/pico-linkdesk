@@ -7,6 +7,7 @@ private struct DirectRequest: Encodable {
     var token: String? = nil
     var usbToken: String? = nil
     var wirelessToken: String? = nil
+    var verifyPairing: Bool? = nil
 }
 
 private struct DirectReply<Value: Decodable>: Decodable {
@@ -82,12 +83,13 @@ final class DirectSession: ObservableObject {
         let awakeRevision: String?
         let paired: Bool, online: Bool, host: String
         let awaitingConfirmation: Bool?
+        let usbPairingVerified: Bool?
         let pairingHint: String?
         let headsetToken: String?
         let headsetAddress: String?
         var hasPairing: Bool { paired || awaitingConfirmation == true }
         var verifiedHeadsetToken: String? {
-            guard paired, online, let headsetToken, !headsetToken.isEmpty else { return nil }
+            guard paired, (online || usbPairingVerified == true), let headsetToken, !headsetToken.isEmpty else { return nil }
             return headsetToken
         }
     }
@@ -146,16 +148,16 @@ final class DirectSession: ObservableObject {
     func pairingText(_ model: Model) -> String { labels(model).pair }
     func connectionText(_ model: Model) -> String { labels(model).assistant }
 
-    func refresh(_ link: Link? = nil, retry: Bool = true) {
+    func refresh(_ link: Link? = nil, retry: Bool = true, verifyPairing: Bool = false) {
         guard !checking, pending == nil else { return }
         checking = true
-        request(DirectRequest(op:"status", usbToken:link.map { $0.usbConnected ? ($0.target ?? "") : "" }, wirelessToken:link.map { $0.wifiConnected ? ($0.target ?? "") : "" }),Status.self) { result in
+        request(DirectRequest(op:"status", usbToken:link.map { $0.usbConnected ? ($0.target ?? "") : "" }, wirelessToken:link.map { $0.wifiConnected ? ($0.target ?? "") : "" }, verifyPairing:verifyPairing),Status.self) { result in
             self.checking = false
             switch result {
             case .success(let status):
                 self.status = status
             case .failure:
-                if retry { self.refresh(link, retry:false) }
+                if retry { self.refresh(link, retry:false, verifyPairing:verifyPairing) }
                 else { self.status = nil }
             }
         }
@@ -173,7 +175,7 @@ final class DirectSession: ObservableObject {
                 done?()
             case .failure(let error): model.toast(error.localizedDescription,error:true)
             }
-            self.refresh(model.link)
+            self.refresh(model.link, verifyPairing:model.currentPairingNeedsRepair)
         }
     }
 

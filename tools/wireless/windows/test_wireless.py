@@ -109,7 +109,7 @@ class WirelessTests(unittest.TestCase):
         props = {"ro.serialno": self.remote_serial if args[1] == self.network_target else self.serial,
                  "ro.product.model": self.model, "ro.product.manufacturer": self.manufacturer,
                  "ro.product.brand": self.manufacturer, "ro.adb.secure": "1",
-                 "service.adb.tcp.port": self.tcp_port}
+                 "service.adb.tcp.port": self.tcp_port, "ro.build.version.sdk": "29"}
         if command == (wireless.IDENTITY_COMMAND,):
             return "\n".join([props[part.split()[1]] for part in command[0].split("; ")[:-1]] + ["END"])
         if command == (wireless.SPACE_PRO_IDENTITY_COMMAND,):
@@ -164,7 +164,7 @@ class WirelessTests(unittest.TestCase):
             spatial = wireless.supports_wireless_setup("usb", None, "PICO4ULTRA")
         self.assertFalse(spatial)
         self.assertEqual(wireless.companion_apk(spatial).name, "LinkDeskCompanion.apk")
-        with patch.object(wireless, "shell", side_effect=["6.3.1", "36"]):
+        with patch.object(wireless, "shell", return_value="36"):
             spatial = wireless.supports_wireless_setup("usb", None, "B3110")
         self.assertTrue(spatial)
         self.assertEqual(wireless.companion_apk(spatial).name, "LinkDeskCompanion.apk")
@@ -196,74 +196,27 @@ class WirelessTests(unittest.TestCase):
         self.serial = "other-usb"
         self.assertTrue(self.run_mode("status")["autoOffer"])
 
-    def test_wireless_setup_uses_the_complete_connected_bssid_without_scan(self):
+    def test_wireless_setup_verifies_permission_without_silent_network_authorization(self):
         with patch.object(wireless, "verify_auto_peer", return_value="B3110"), \
              patch.object(wireless, "peers", return_value=[["usb-device0", "device", "usb:1"]]), \
-             patch.object(wireless, "via") as via, \
-             patch.object(wireless, "shell", side_effect=lambda device, *args, **kwargs: {
-                 ("cmd", "wifi", "status"): 'Wifi is connected to "Test Wifi"\nBSSID: aa:bb:cc:dd:ee:ff',
-                 ("pm", "grant", wireless.COMPANION_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS"): "",
-                 ("dumpsys", "package", wireless.COMPANION_PACKAGE): "android.permission.WRITE_SECURE_SETTINGS: granted=true",
-                 ("service", "call", "adb", "4", "i32", "1", "s16", "aa:bb:cc:dd:ee:ff"): "Parcel(00000000 )",
-             }[args]), patch.object(wireless.time, "sleep") as sleep:
+             patch.object(wireless, "shell", side_effect=["", "android.permission.WRITE_SECURE_SETTINGS: granted=true"]) as shell:
             wireless.configure_wireless("usb-device0", None, TOKEN)
-            sleep.assert_not_called()
-            via.assert_not_called()
+            self.assertEqual([call.args[1:3] for call in shell.call_args_list], [("pm", "grant"), ("dumpsys", "package")])
 
-    def test_wireless_setup_reports_masked_bssid_scan_timeout_explicitly(self):
-        with patch.object(wireless, "shell", side_effect=[
-             'Wifi is connected to "Test Wifi"\nBSSID: aa:bb:**:**:ee:ff', subprocess.TimeoutExpired("adb", 12),
-        ]):
-            with self.assertRaisesRegex(RuntimeError, "扫描头显 Wi-Fi 接入点超时"):
+    def test_wireless_setup_rejects_changed_usb_before_grant(self):
+        with patch.object(wireless, "verify_auto_peer", return_value=""), \
+             patch.object(wireless, "peers", return_value=[["usb-device0", "device", "usb:1"]]), \
+             patch.object(wireless, "shell") as shell:
+            with self.assertRaisesRegex(RuntimeError, "USB 头显已变化"):
                 wireless.configure_wireless("usb-device0", None, TOKEN)
+            shell.assert_not_called()
 
-    def test_masked_wifi_matching_preserves_utf8_and_rejects_invalid_scan_bytes(self):
-        expected_trust = ("service", "call", "adb", "4", "i32", "1", "s16", "aa:bb:cc:dd:ee:ff")
-        status = 'Wifi is connected to "办公室网络"\r\nBSSID: aa:bb:**:**:ee:ff'.encode("utf-8")
-        scan = "aa:bb:cc:dd:ee:ff 5180 -41 0.300 办公室网络 [WPA2]\r\n".encode("utf-8")
-        for scan_bytes in (scan, scan.replace("室".encode(), b"\xff")):
-            with self.subTest(valid=scan_bytes == scan):
-                commands = []
-                outputs = {
-                    ("cmd", "wifi", "status"): status,
-                    ("cmd", "wifi", "start-scan"): b"",
-                    ("cmd", "wifi", "list-scan-results"): scan_bytes,
-                    ("pm", "grant", wireless.COMPANION_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS"): b"",
-                    ("dumpsys", "package", wireless.COMPANION_PACKAGE): b"android.permission.WRITE_SECURE_SETTINGS: granted=true",
-                    expected_trust: b"Parcel(00000000 )",
-                }
-
-                def run(argv, **kwargs):
-                    if argv[1:] == ["devices", "-l"]:
-                        return Mock(stdout=b"List of devices attached\r\nusb-device0 device usb:1\r\n")
-                    command = tuple(argv[4:])
-                    commands.append(command)
-                    payload = outputs[command]
-                    if kwargs.get("text") or kwargs.get("encoding"):
-                        payload = payload.decode(kwargs.get("encoding") or "gbk", kwargs.get("errors") or "strict")
-                    return Mock(stdout=payload)
-
-                with patch.object(wireless, "verify_auto_peer", return_value="B3110"), \
-                     patch.object(subprocess, "run", side_effect=run), patch.object(wireless.time, "sleep"):
-                    if scan_bytes == scan:
-                        wireless.configure_wireless("usb-device0", None, TOKEN)
-                        self.assertIn(expected_trust, commands)
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, "读取头显 Wi-Fi 扫描结果.*UTF-8"):
-                            wireless.configure_wireless("usb-device0", None, TOKEN)
-                        self.assertFalse(any(command[:2] == ("pm", "grant") for command in commands))
-                        self.assertNotIn(expected_trust, commands)
-
-    def test_wireless_setup_does_not_grant_trust_to_a_changed_access_point(self):
+    def test_wireless_setup_fails_when_permission_not_granted(self):
         with patch.object(wireless, "verify_auto_peer", return_value="B3110"), \
              patch.object(wireless, "peers", return_value=[["usb-device0", "device", "usb:1"]]), \
-             patch.object(wireless, "shell", side_effect=[
-                 'Wifi is connected to "Test Wifi"\nBSSID: aa:bb:cc:dd:ee:ff',
-                 'Wifi is connected to "Test Wifi"\nBSSID: aa:bb:cc:dd:ee:fe',
-             ]) as shell:
-            with self.assertRaisesRegex(RuntimeError, "无法唯一确认当前 Wi-Fi 接入点"):
+             patch.object(wireless, "shell", side_effect=["", "granted=false"]):
+            with self.assertRaisesRegex(RuntimeError, "未授予"):
                 wireless.configure_wireless("usb-device0", None, TOKEN)
-            self.assertEqual(shell.call_count, 2)
 
     def test_companion_state_checks_signer_version_and_activity(self):
         package = "package:" + wireless.COMPANION_PACKAGE
