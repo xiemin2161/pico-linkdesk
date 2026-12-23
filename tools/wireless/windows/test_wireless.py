@@ -159,6 +159,16 @@ class WirelessTests(unittest.TestCase):
         folder_patch.start()
         self.addCleanup(folder_patch.stop)
 
+    def test_pico4_ultra_and_space_pro_share_universal_companion(self):
+        with patch.object(wireless, "shell", return_value="34"):
+            spatial = wireless.supports_wireless_setup("usb", None, "PICO4ULTRA")
+        self.assertFalse(spatial)
+        self.assertEqual(wireless.companion_apk(spatial).name, "LinkDeskCompanion.apk")
+        with patch.object(wireless, "shell", side_effect=["6.3.1", "36"]):
+            spatial = wireless.supports_wireless_setup("usb", None, "B3110")
+        self.assertTrue(spatial)
+        self.assertEqual(wireless.companion_apk(spatial).name, "LinkDeskCompanion.apk")
+
     def test_auto_opt_in_requires_same_usb_identity_and_launches_companion(self):
         self.auto_workspace()
         self.usb = True

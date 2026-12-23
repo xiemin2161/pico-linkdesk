@@ -20,7 +20,7 @@ if [[ ! -f "$LINKDESK_SPATIAL_APK" ]]; then
     mkdir -p "$work"
     python3.12 -B tools/wireless/companion/spatial_build.py "$work/release-$version.apk"
     stamp=$(date -u +%Y%m%d-%H%M%S)
-    for old in dist/VR-LinkDesk-PICO-arm64-*.apk; do
+    for old in dist/VR-LinkDesk-PICO-arm64-*.apk dist/VR-LinkDesk-PICO-Standard-*.apk; do
         [[ -f "$old" ]] || continue
         mv "$old" "dist/history/$(basename "${old%.apk}")-$stamp.apk"
     done
@@ -29,4 +29,8 @@ fi
 export LINKDESK_SPATIAL_APK
 [[ -f "$mac" ]] || bash tools/wireless/build.sh
 [[ -f "$win" ]] || python3.12 -B tools/wireless/windows/build.py
-shasum -a 256 "$mac" "$win" "$LINKDESK_SPATIAL_APK"
+(
+    cd dist
+    shasum -a 256 "${mac##*/}" "${win##*/}" "${LINKDESK_SPATIAL_APK##*/}" > SHA256SUMS.txt
+    shasum -a 256 -c SHA256SUMS.txt
+)

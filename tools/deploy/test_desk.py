@@ -1,7 +1,6 @@
 import os
 import shlex
 from contextlib import nullcontext
-from threading import Event
 import unittest
 from unittest.mock import patch, Mock
 
@@ -214,110 +213,7 @@ class DeepCleaningTests(unittest.TestCase):
                 desk.deep(token,pkg)
 
 
-class LiveCaptureTests(unittest.TestCase):
-    png = desk.base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aNVMRAAAAAElFTkSuQmCC")
-
-    @staticmethod
-    def rgb_png(rgb):
-        def chunk(kind, data):
-            payload = kind + data
-            return len(data).to_bytes(4, "big") + payload + desk.zlib.crc32(payload).to_bytes(4, "big")
-        dimensions = b"\x00\x00\x00\x01" * 2 + b"\x08\x02\x00\x00\x00"
-        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", dimensions)
-                + chunk(b"IDAT", desk.zlib.compress(b"\x00" + rgb)) + chunk(b"IEND", b""))
-
-    def test_stopping_a_preview_does_not_request_another_frame(self):
-        stop = Event()
-        adb = Mock(return_value=self.png)
-        with patch.object(desk, "bind", return_value=("key", "quest", adb)) as bind:
-            frames = desk.live_frames("key", stop)
-            self.assertEqual(next(frames), self.png)
-            stop.set()
-            self.assertEqual(list(frames), [])
-        self.assertEqual(bind.call_args.args[0], "key")
-        adb.assert_called_once_with("exec-out", "screencap", "-p", verify=True, timeout=5)
-
-    def test_truncated_frames_stop_the_preview(self):
-        adb = Mock(return_value=self.png[:-8])
-        with patch.object(desk, "bind", return_value=("key", "quest", adb)):
-            with self.assertRaisesRegex(RuntimeError, "无法读取实时画面"):
-                next(desk.live_frames("key", Event()))
-
-    def test_pico_spatial_frame_strips_rom_status(self):
-        stop = Event()
-        image = self.rgb_png(b"\x05\xa1\xe7")
-        adb = Mock(return_value=image + b"Spatial capture succeeded, raw image written to stdout.\n")
-        with patch.object(desk, "bind", return_value=("key", "pico", adb)):
-            frames = desk.live_frames("key", stop)
-            self.assertEqual(next(frames), image)
-            stop.set()
-            self.assertEqual(list(frames), [])
-        self.assertEqual(adb.call_count, 1)
-        self.assertEqual(adb.call_args.args, ("exec-out", "screencap", "--spatial", "--size", "640x360", "-p"))
-
-    def test_spatial_stdout_failure_uses_and_removes_its_own_file(self):
-        image = self.rgb_png(b"\x05\xa1\xe7")
-        adb = Mock(side_effect=[RuntimeError("unsupported"), "", image, ""])
-        self.assertEqual(desk._spatial_preview(adb), (image, False))
-        capture, read, remove = [call.args for call in adb.call_args_list[1:]]
-        self.assertEqual(capture[:-1], ("shell", "screencap", "--spatial", "--size", "1280x720", "-p"))
-        self.assertRegex(capture[-1], r"^/data/local/tmp/linkdesk-preview-[a-f0-9]{32}[.]png$")
-        self.assertEqual(read, ("exec-out", "cat", capture[-1]))
-        self.assertEqual(remove, ("shell", "rm", "-f", capture[-1]))
-        adb = Mock(side_effect=["", image, ""])
-        self.assertEqual(desk._spatial_preview(adb, False), (image, False))
-        self.assertEqual(adb.call_args_list[0].args[:2], ("shell", "screencap"))
-
-    def test_black_pico_frame_uses_native_jpeg_and_removes_only_new_image(self):
-        black = self.rgb_png(b"\0\0\0")
-        jpeg = b"\xff\xd8fixture\xff\xd9"
-        old = "Screenshot_2026.12.20-12.33.56.jpeg"
-        new = "Screenshot_2026.12.20-12.34.56.jpeg"
-        both = old + "\n" + new
-        stop = Event()
-        adb = Mock(side_effect=[black, old,
-                               '{"androidAppfunctionsReturnValue":[{"success":[true],"code":[0]}]}',
-                               both, str(len(jpeg)), jpeg, both, ""])
-        with patch.object(desk, "bind", return_value=("key", "pico", adb)), \
-                patch.object(desk, "_screenshot_lock", return_value=nullcontext()):
-            frames = desk.live_frames("key", stop)
-            self.assertEqual(next(frames), jpeg)
-            stop.set()
-            self.assertEqual(list(frames), [])
-        self.assertEqual(adb.call_args.args,
-                         ("shell", "rm", "-f", "/sdcard/DCIM/Screenshots/" + new))
-        self.assertIn(desk._APP_FUNCTION_SCREENSHOT, adb.call_args_list[2].args)
-
-    def test_close_during_native_capture_finishes_cleanup_without_a_frame(self):
-        stop = Event()
-        name = "Screenshot_2026.12.20-12.34.56.jpeg"
-        result = '{"androidAppfunctionsReturnValue":[{"success":[true],"code":[0]}]}'
-        jpeg = b"\xff\xd8fixture\xff\xd9"
-        replies = iter([RuntimeError("unsupported"), RuntimeError("unsupported"), "", "", result, name, len(jpeg), jpeg, name, ""])
-        bound = {}
-
-        def invoke(*args, **kwargs):
-            reply = next(replies)
-            if isinstance(reply, Exception):
-                raise reply
-            if args[:2] == ("exec-out", "cat"):
-                stop.set()
-                self.assertFalse(bound["cancelled"]())
-            return reply
-
-        adb = Mock(side_effect=invoke)
-
-        def bind(_, cancelled):
-            bound["cancelled"] = cancelled
-            return "key", "pico", adb
-
-        with patch.object(desk, "bind", side_effect=bind), \
-                patch.object(desk, "_screenshot_lock", return_value=nullcontext()):
-            self.assertEqual(list(desk.live_frames("key", stop)), [])
-        self.assertEqual(adb.call_args.args, ("shell", "rm", "-f", "/sdcard/DCIM/Screenshots/" + name))
-        self.assertTrue(bound["cancelled"]())
-
+class ScreenshotSafetyTests(unittest.TestCase):
     def test_preview_keeps_gallery_files_when_origin_is_ambiguous(self):
         result = '{"androidAppfunctionsReturnValue":[{"success":[true],"code":[0]}]}'
         gallery = "Screenshot_2026.12.20-12.34.56.jpeg\nScreenshot_2026.12.20-12.34.57.jpeg"

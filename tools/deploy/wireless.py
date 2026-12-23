@@ -914,7 +914,7 @@ def configure_wireless(device, server, token):
 
 
 def companion_apk(setup):
-    return Path(__file__).with_name("LinkDeskSpatial.apk" if setup else "LinkDeskCompanion.apk")
+    return Path(__file__).with_name("LinkDeskCompanion.apk")
 
 
 @lru_cache(maxsize=2)

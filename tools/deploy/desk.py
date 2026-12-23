@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import zlib
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -853,102 +852,6 @@ def capture(token):
     return qr(token, preserve=True)
 
 
-def _preview_png(image):
-    return (isinstance(image, bytes) and image.startswith(b"\x89PNG\r\n\x1a\n")
-            and image.endswith(b"IEND\xaeB`\x82"))
-
-
-def _black_preview_png(image):
-    # An opaque black RGB/RGBA image has zero RGB residuals for every PNG row filter.
-    # Limit the check to small files so colorful frames never need a second full decode.
-    if len(image) < 33 or len(image) > 32768 or image[24:26] not in (b"\x08\x02", b"\x08\x06") or image[28] != 0:
-        return False
-    width = int.from_bytes(image[16:20], "big")
-    height = int.from_bytes(image[20:24], "big")
-    channels = 4 if image[25] == 6 else 3
-    stride = 1 + width * channels
-    if width < 1 or height < 1 or stride * height > 30 * 1024 * 1024:
-        return False
-    offset = 8
-    idat = bytearray()
-    while offset + 12 <= len(image):
-        length = int.from_bytes(image[offset:offset+4], "big")
-        if length > len(image) - offset - 12:
-            return False
-        if image[offset+4:offset+8] == b"IDAT":
-            idat.extend(image[offset+8:offset+8+length])
-        offset += length + 12
-    try:
-        data = zlib.decompressobj().decompress(idat, stride * height + 1)
-    except zlib.error:
-        return False
-    return len(data) == stride * height and all(
-        not data[row+1+channel:row+stride:channels].strip(b"\0")
-        for row in range(0, len(data), stride) for channel in range(3))
-
-
-def _spatial_preview(adb, use_stdout=True):
-    if use_stdout:
-        try:
-            image = adb("exec-out", "screencap", "--spatial", "--size", "640x360", "-p", verify=True, timeout=5)
-            # Some PICO ROMs append this status line to the PNG on stdout.
-            suffix = b"Spatial capture succeeded, raw image written to stdout.\n"
-            if isinstance(image, bytes) and image.endswith(suffix):
-                image = image[:-len(suffix)]
-            if _preview_png(image):
-                return image, True
-        except (RuntimeError, OSError, subprocess.SubprocessError):
-            pass
-    path = "/data/local/tmp/linkdesk-preview-" + uuid.uuid4().hex + ".png"
-    try:
-        adb("shell", "screencap", "--spatial", "--size", "1280x720", "-p", path, verify=True, timeout=5)
-        return adb("exec-out", "cat", path, verify=True, timeout=5), False
-    finally:
-        try:
-            adb("shell", "rm", "-f", path, timeout=5)
-        except (RuntimeError, OSError, subprocess.SubprocessError):
-            pass
-
-
-def live_frames(token, stop):
-    native_in_progress = False
-    spatial_stdout = True
-    key, kind, adb = bind(token, lambda: stop.is_set() and not native_in_progress)
-    mode = "spatial" if kind == "pico" else "standard"
-    while not stop.is_set():
-        started = time.monotonic()
-        try:
-            if mode == "native":
-                with _screenshot_lock(key):
-                    if stop.is_set():
-                        return
-                    # Complete the ROM capture and remove its gallery artifact before closing.
-                    native_in_progress = True
-                    try:
-                        image, _ = _app_function_screenshot(adb, temporary=True)
-                    finally:
-                        native_in_progress = False
-            else:
-                if mode == "spatial":
-                    image, spatial_stdout = _spatial_preview(adb, spatial_stdout)
-                else:
-                    image = adb("exec-out", "screencap", "-p", verify=True, timeout=5)
-                if not _preview_png(image) or (kind == "pico" and _black_preview_png(image)):
-                    raise RuntimeError("头显未返回可用画面。")
-        except (RuntimeError, OSError, subprocess.SubprocessError):
-            if stop.is_set():
-                return
-            if mode != "standard":
-                mode = "native" if mode == "spatial" else "standard"
-                continue
-            raise RuntimeError("无法读取实时画面，请检查头显连接并保持唤醒。") from None
-        if stop.is_set():
-            return
-        yield image
-        interval = 1.25 if mode == "native" else .1
-        stop.wait(max(0, interval - (time.monotonic() - started)))
-
-
 def _pico_record(adb, root):
     directory = "/sdcard/DCIM/ScreenRecording"
 
@@ -1102,14 +1005,7 @@ DESK_TASKS = {
 
 
 def main(op, *args):
-    if op == "live":
-        stop = threading.Event()
-        signal.signal(signal.SIGTERM, lambda *_: stop.set())
-        for image in live_frames(*args, stop):
-            sys.stdout.buffer.write(len(image).to_bytes(4, "big"))
-            sys.stdout.buffer.write(image)
-            sys.stdout.buffer.flush()
-    elif op in ("install", "install-original"):
+    if op in ("install", "install-original"):
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         def report(percent, message):

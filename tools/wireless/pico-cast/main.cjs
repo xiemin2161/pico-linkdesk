@@ -41,7 +41,7 @@ function bringForward() {
   if (!window || window.isDestroyed()) return;
   if (window.isMinimized()) window.restore();
   window.show();
-  app.focus({ steal: true });
+  if (process.platform === 'darwin') app.focus({ steal: true });
   window.focus();
 }
 
@@ -94,9 +94,9 @@ input.on('close', () => quit());
 
 app.whenReady().then(() => {
   if (quitting) return;
-  app.setActivationPolicy('accessory');
+  if (process.platform === 'darwin') app.setActivationPolicy('accessory');
   window = new BaseWindow({ title: '实时画面', width: 960, height: 640,
-    minWidth: 480, minHeight: 330, show: false });
+    minWidth: 480, minHeight: 330, autoHideMenuBar: true, show: false });
   const preferences = { sandbox: true, contextIsolation: true, nodeIntegration: false,
     devTools: false, webSecurity: true, webviewTag: false };
   const castSession = session.fromPartition('linkdesk-pico-cast');

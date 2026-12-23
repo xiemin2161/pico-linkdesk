@@ -66,7 +66,10 @@ class CastMedia {
     const image = Buffer.from(encoded, 'base64');
     if (!image.subarray(0, 8).equals(PNG)) throw new Error('invalid frame');
     await mkdir(this.folder, { recursive: true, mode: 0o700 });
-    const path = join(this.folder, randomUUID() + '.png');
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+    const filename = process.platform === 'win32'
+      ? `截图-${stamp}-${randomUUID().slice(0, 8)}.png` : randomUUID() + '.png';
+    const path = join(this.folder, filename);
     const temporary = path + '.partial';
     const file = await open(temporary, 'wx', 0o600);
     try {

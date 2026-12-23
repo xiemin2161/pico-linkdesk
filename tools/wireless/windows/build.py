@@ -115,17 +115,25 @@ subprocess.run([compiler, "cc", "-target", "x86_64-windows-gnu", "-Os",
                 "-lshell32", "-luser32", "-o", close_helper],
                cwd=work, env=env, check=True)
 subprocess.run(["bash", src.parent/"catalog.sh", work/"catalog"], check=True)
-spatial = work / "LinkDeskSpatial.apk"
-subprocess.run(["python3.12", "-B", src.parent/"companion/spatial_build.py", spatial], check=True)
 companion = work / "LinkDeskCompanion.apk"
-subprocess.run(["python3.12", "-B", src.parent/"companion/build.py", companion], check=True)
+subprocess.run(["python3.12", "-B", src.parent/"companion/spatial_build.py", companion], check=True)
+electron = fetch("electron-v45.0.0-win32-x64.zip",
+                 "https://github.com/electron/electron/releases/download/v45.0.0/electron-v45.0.0-win32-x64.zip",
+                 "ae53887a23bb640369c93dbd38c408a2af5c0deb86f2fa76c6c244cb444b7f47")
 stage = work / "payload.zip"
 with zipfile.ZipFile(stage, "w", zipfile.ZIP_DEFLATED) as out:
+    with zipfile.ZipFile(electron) as cast:
+        for item in cast.namelist():
+            if not item.endswith("/"):
+                out.writestr("runtime/PicoCast/runtime/" + item, cast.read(item))
+    for file in (src.parent / "pico-cast").iterdir():
+        if file.suffix in (".cjs", ".js", ".css", ".html"):
+            out.write(file, "runtime/PicoCast/component/" + file.name)
+    out.write(src / "cast_bridge.py", "runtime/cast_bridge.py")
     with zipfile.ZipFile(jre) as runtime:
         for item in runtime.namelist():
             if not item.endswith("/"):
                 out.writestr("runtime/jre/" + item.split("/", 1)[1], runtime.read(item))
-    out.write(spatial, "runtime/LinkDeskSpatial.apk")
     out.write(companion, "runtime/LinkDeskCompanion.apk")
     out.write(work/"catalog/classes.dex", "runtime/catalog.dex")
     out.write(work/"launcher.exe", "VR LinkDesk.exe")
@@ -155,7 +163,7 @@ with zipfile.ZipFile(stage, "w", zipfile.ZIP_DEFLATED) as out:
 with zipfile.ZipFile(stage) as z:
     if z.testzip() or len(set(z.namelist())) != len(z.namelist()):
         raise SystemExit("压缩包校验失败。")
-    for file in ("VR LinkDesk.exe", "runtime/pythonw.exe"):
+    for file in ("VR LinkDesk.exe", "runtime/pythonw.exe", "runtime/PicoCast/runtime/electron.exe"):
         data = z.read(file)
         pe = int.from_bytes(data[60:64], "little")
         if data[pe+4:pe+6] != b'\x64\x86' or data[pe+92:pe+94] != b'\x02\x00':

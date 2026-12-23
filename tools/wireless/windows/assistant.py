@@ -2913,167 +2913,6 @@ class TrayPopup(wx.PopupTransientWindow):
             event.Skip()
 
 
-class LiveCaptureWindow(wx.Frame):
-    def __init__(self, assistant, token):
-        super().__init__(assistant, title="实时画面")
-        self.assistant = assistant
-        self.token = token
-        self.stop = Event()
-        self.latest = deque(maxlen=1)
-        self.reader = None
-        self.frame = None
-        self.preview = wx.Panel(self)
-        self.preview.SetName("头显实时画面")
-        self.preview.SetBackgroundStyle(wx.BG_STYLE_PAINT)
-        self.preview.Bind(wx.EVT_PAINT, self.paint_frame)
-        self.preview.Bind(wx.EVT_SIZE, self.resize_frame)
-        self.notice = assistant.make_notice(self)
-        self.Bind(wx.EVT_MOVE, self.dismiss_notice)
-        self.Bind(wx.EVT_ICONIZE, self.dismiss_notice)
-        footer = wx.Panel(self)
-        footer.SetBackgroundColour(assistant.panel.GetBackgroundColour())
-        actions = wx.BoxSizer(wx.HORIZONTAL)
-        footer.SetSizer(actions)
-        dip = self.FromDIP
-        self.screenshot = DeskButton(footer, "截图", kind="primary")
-        self.screenshot.Bind(wx.EVT_BUTTON, self.take_screenshot)
-        self.record = DeskButton(footer, "开始录制")
-        self.record.SetToolTip("每次最多录制 3 分钟")
-        self.record.Bind(wx.EVT_BUTTON, self.toggle_recording)
-        self.retry = DeskButton(footer, "重试")
-        self.retry.Disable()
-        self.retry.Bind(wx.EVT_BUTTON, self.retry_preview)
-        close = DeskButton(footer, "退出")
-        close.Bind(wx.EVT_BUTTON, lambda _: self.Close())
-        actions.Add(self.screenshot, 0, wx.ALL, dip(12))
-        actions.Add(self.record, 0, wx.TOP | wx.BOTTOM, dip(12))
-        actions.AddStretchSpacer()
-        actions.Add(self.retry, 0, wx.TOP | wx.BOTTOM, dip(12))
-        actions.Add(close, 0, wx.ALL, dip(12))
-        layout = wx.BoxSizer(wx.VERTICAL)
-        self.SetSizer(layout)
-        layout.Add(self.preview, 1, wx.EXPAND)
-        layout.Add(footer, 0, wx.EXPAND)
-        self.SetSize(dip((840, 570)))
-        self.SetMinSize(dip((480, 330)))
-        self.CenterOnParent()
-        self.Bind(wx.EVT_CLOSE, self.close_preview)
-        self.timer = wx.Timer(self)
-        self.Bind(wx.EVT_TIMER, self.present_frame, self.timer)
-        self.timer.Start(100)
-        self.start_preview()
-
-    def start_preview(self):
-        self.stop.clear()
-        self.latest.clear()
-        self.retry.Disable()
-        self.preview_task = events.Task("截图、录屏与投屏", "查看头显实时画面")
-        self.preview_ready = False
-        self.preview_task.emit("连接画面", "running", "PREVIEW_CONNECT", "正在接收头显画面。")
-        self.reader = Thread(target=self.read_frames, daemon=True)
-        self.reader.start()
-
-    def retry_preview(self, _):
-        if self.assistant.token == self.token and self.stop.is_set() and not self.reader.is_alive():
-            self.start_preview()
-            self.assistant.toast("正在连接头显画面…", info=True)
-
-    def read_frames(self):
-        try:
-            for frame in desk.live_frames(self.token, self.stop):
-                self.latest.append(("frame", frame))
-        except (OSError, RuntimeError):
-            self.latest.append(("error", None))
-
-    def present_frame(self, _):
-        assistant = self.assistant
-        connected = assistant.token == self.token
-        if not connected and not self.stop.is_set():
-            self.stop.set()
-            self.preview_task.finish("failed", "PREVIEW_TARGET_CHANGED", "实时画面的原头显已断开。",
-                                     "重新连接同一头显后重试。")
-            self.frame = None
-            self.preview.Refresh()
-            assistant.toast("头显已断开或切换。重新连接同一头显后可重试。", True)
-        session = assistant.recording_session
-        label = "保存中…" if assistant.recording_stopping else "停止录制" if session else "开始录制"
-        if self.record.GetLabel() != label:
-            self.record.SetLabel(label)
-            self.record.Refresh()
-        self.screenshot.Enable(connected and not assistant.capture_in_progress)
-        self.record.Enable(connected and not assistant.recording_stopping and
-                           (session is None or session[0] == self.token))
-        self.retry.Enable(connected and self.stop.is_set() and not self.reader.is_alive())
-        if self.stop.is_set() or not self.latest:
-            return
-        kind, frame = self.latest.pop()
-        if kind == "frame":
-            with wx.LogNull():
-                image_type = wx.BITMAP_TYPE_JPEG if frame.startswith(b"\xff\xd8") else wx.BITMAP_TYPE_PNG
-                image = wx.Image(BytesIO(frame), image_type)
-            if image.IsOk():
-                if not self.preview_ready:
-                    self.preview_task.emit("连接画面", "succeeded", "PREVIEW_FRAME_READY", "收到首张可显示的头显画面。")
-                    self.preview_ready = True
-                self.frame = image
-                self.preview.Refresh()
-                return
-        self.stop.set()
-        self.preview_task.finish("failed", "PREVIEW_FAILED", "无法读取头显画面。",
-                                 "请检查头显连接并保持唤醒。")
-        self.frame = None
-        self.preview.Refresh()
-        assistant.toast("无法读取实时画面，请检查头显连接并保持唤醒。", True)
-
-    def resize_frame(self, event):
-        self.preview.Refresh()
-        self.dismiss_notice(event)
-
-    def dismiss_notice(self, event):
-        self.notice.Hide()
-        event.Skip()
-
-    def paint_frame(self, _):
-        dc = wx.AutoBufferedPaintDC(self.preview)
-        dc.SetBackground(wx.Brush(wx.BLACK))
-        dc.Clear()
-        if not self.frame:
-            return
-        w, h = self.preview.GetClientSize()
-        source_w, source_h = self.frame.GetSize()
-        scale = min(w / source_w, h / source_h)
-        if scale <= 0:
-            return
-        width, height = max(1, round(source_w * scale)), max(1, round(source_h * scale))
-        image = self.frame.Scale(width, height, wx.IMAGE_QUALITY_NORMAL)
-        dc.DrawBitmap(wx.Bitmap(image), (w - width) // 2, (h - height) // 2)
-
-    def take_screenshot(self, event):
-        if self.assistant.token == self.token:
-            self.assistant.capture_headset(event)
-
-    def toggle_recording(self, event):
-        if self.assistant.token == self.token:
-            self.assistant.toggle_headset_recording(event)
-            self.present_frame(None)
-
-    def close_preview(self, event):
-        assistant = self.assistant
-        session = assistant.recording_session
-        if event.CanVeto() and not assistant.closing and session and session[0] == self.token == assistant.token:
-            assistant.toast("请先停止录制，等待保存完成后再退出。", info=True)
-            event.Veto()
-            return
-        self.stop.set()
-        if self.preview_ready:
-            self.preview_task.finish(code="PREVIEW_CLOSED", message="已关闭实时画面。")
-        else:
-            self.preview_task.finish("cancelled", "PREVIEW_CANCELLED", "已停止等待头显画面。")
-        self.timer.Stop()
-        assistant.live_capture = None
-        self.Destroy()
-
-
 class Assistant(wx.Frame):
     def __init__(self, login_background=False):
         version = Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
@@ -3905,7 +3744,7 @@ class Assistant(wx.Frame):
         self.recording_button.SetToolTip("每次最多录制 3 分钟")
         folder = action(capture_row, "查看全部", self.open_media_folder, icon="folder")
         folder.SetToolTip("打开本机截图与录屏文件夹")
-        action(capture_row, "实时画面", self.open_live_capture, True, icon="video")
+        action(capture_row, "实时画面", self.open_live_capture, icon="video")
         self.recent_media = wx.Panel(scroller)
         recent_body = wx.BoxSizer(wx.VERTICAL)
         self.recent_media.SetSizer(recent_body)
@@ -4262,14 +4101,79 @@ class Assistant(wx.Frame):
             self.transfer_clipboard(token, False)
 
     def open_live_capture(self, event):
+        from cast_bridge import Receiver, cast_url, verified_address
         if self.live_capture:
-            self.live_capture.Raise()
+            self.live_capture.command("raise")
             return
-        token = self.available_other_target(allow_quiet_status=True)
-        if token:
-            self.live_capture = LiveCaptureWindow(self, token)
-            self.live_capture.Show()
-            self.toast("正在连接头显画面…", info=True)
+        address = verified_address(self.auto_status, self.direct_state)
+        if not address:
+            with wx.TextEntryDialog(self, "输入头显显示的局域网投屏地址，例如 192.168.1.8:3342/cast",
+                                    "连接 PICO 实时画面") as dialog:
+                dialog.FindWindow(wx.ID_OK).SetLabel("连接")
+                dialog.FindWindow(wx.ID_CANCEL).SetLabel("取消")
+                if dialog.ShowModal() != wx.ID_OK:
+                    return
+                address = cast_url(dialog.GetValue())
+                if not address:
+                    self.toast("请检查头显投屏地址，端口应为 3342。", True)
+                    return
+        task = events.Task("截图、录屏与投屏", "查看头显实时画面")
+        task.emit("连接画面", "running", "CAST_CONNECT", "正在连接 PICO 视频投屏。")
+        try:
+            receiver = Receiver(address, self.media_folder,
+                                lambda source, action: wx.CallAfter(self.cast_event, source, action))
+        except (OSError, ValueError, KeyError):
+            task.finish("failed", "CAST_START_FAILED", "视频接收器启动失败。")
+            self.toast("视频接收器启动失败，请检查安装文件和本机存储权限。", True)
+            return
+        self.live_capture = receiver
+        receiver.tasks["cast"] = task
+        self.toast("正在连接头显视频，请留意头显中的投屏确认提示。", info=True)
+        wx.CallLater(20000, self.cast_start_timeout, receiver)
+
+    def cast_start_timeout(self, receiver):
+        if self and self.live_capture is receiver and not receiver.ready and receiver.process.poll() is None:
+            receiver.process.terminate()
+
+    def cast_event(self, receiver, action):
+        if not self or self.live_capture is not receiver:
+            return
+        tasks = receiver.tasks
+        if action == "ready":
+            receiver.ready = True
+        elif action == "close":
+            receiver.command("close")
+        elif action == "cast-release-unconfirmed":
+            self.toast("未能确认投屏已结束，请在头显中查看投屏状态。", True)
+        elif action == "exited":
+            self.live_capture = None
+            failed = not receiver.ready or receiver.process.returncode != 0
+            for key, task in tasks.items():
+                if key == "cast" and not failed:
+                    task.finish("cancelled", "CAST_CANCELLED", "已停止等待头显画面。")
+                else:
+                    task.finish("failed", "CAST_EXIT", "视频接收器已退出，操作未完成。")
+            if receiver.exiting:
+                self.exit_application()
+            elif failed:
+                self.toast("视频接收器异常退出，请重新打开实时画面。", True)
+        else:
+            kind, _, state = action.partition("-")
+            label = {"screenshot": "实时画面截图", "recording": "实时画面录屏", "cast": "头显投屏"}.get(kind)
+            if not label:
+                return
+            if state == "started":
+                tasks[kind] = events.Task("截图、录屏与投屏", label)
+                tasks[kind].emit(label, "running", "CAST_STARTED", label + "已开始。")
+            elif state in ("playing", "saved", "interrupted", "failed"):
+                task = tasks.pop(kind, None) or events.Task("截图、录屏与投屏", label)
+                if state in ("interrupted", "failed"):
+                    task.finish("failed", "CAST_" + state.upper(), label + "未完成，请重试。")
+                elif state == "playing":
+                    task.finish(code="CAST_PLAYING", message="已收到头显视频。")
+                else:
+                    task.finish(code="CAST_SAVED", message=label + "已保存到电脑。")
+                    self.refresh_media_previews()
 
     def capture_headset(self, event):
         if self.capture_in_progress:
@@ -6549,8 +6453,6 @@ class Assistant(wx.Frame):
 
     def hide_notice(self, event):
         self.notice.Hide()
-        if self.live_capture:
-            self.live_capture.notice.Hide()
 
     def make_notice(self, owner):
         notice = wx.PopupWindow(owner, flags=wx.BORDER_NONE)
@@ -6573,12 +6475,12 @@ class Assistant(wx.Frame):
             draw_text(dc, line, dip(20) + icon.GetWidth(), dip(10) + index * self.notice_line_height)
 
     def toast(self, text, error=False, *, info=False):
-        owner = self.live_capture if self.live_capture and self.live_capture.IsActive() else self
+        owner = self
         if not text or not owner.IsShownOnScreen() or owner.IsIconized():
             return
         self.hide_notice(None)
         notice = owner.notice
-        anchor = owner.preview if owner is self.live_capture else self.panel
+        anchor = self.panel
         self.notice_text = text
         self.notice_style = self.notice_styles["error" if error else "info" if info else "success"]
         dc = wx.ClientDC(anchor)
@@ -6746,7 +6648,7 @@ class Assistant(wx.Frame):
     def can_install_update(self):
         return not (self.closing or self.pending or self.queue or self.active or self.cleanup.busy
                     or self.file_drag or self.file_picker_open or self.file_thumb_pending or self.file_preview
-                    or self.recording_session)
+                    or self.recording_session or self.live_capture)
 
     def install_update(self, event):
         available = self.available_update
@@ -7466,6 +7368,12 @@ class Assistant(wx.Frame):
             self.toast("请先停止录制，等待视频保存后再关闭。", info=True)
             event.Veto()
             return
+        if self.live_capture:
+            self.live_capture.exiting = True
+            self.live_capture.command("close")
+            if event.CanVeto():
+                event.Veto()
+                return
         self.poll.Stop()
         self.expiry.Stop()
         self.spin_timer.Stop()
@@ -7476,8 +7384,6 @@ class Assistant(wx.Frame):
             self.save_records()
         self.closing = True
         self.wifi_timer.Stop()
-        if self.live_capture:
-            self.live_capture.Close()
         self.clear_content_loading()
         if self.tray:
             self.tray.RemoveIcon()

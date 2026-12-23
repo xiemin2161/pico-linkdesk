@@ -9,7 +9,7 @@ android {
     compileSdk = 36
     defaultConfig {
         applicationId = namespace
-        minSdk = 35
+        minSdk = 30
         targetSdk = 36
         versionName = file("../../../../VERSION").readText().trim()
         versionCode = versionName!!.split(".").fold(0) { n, s -> n * 1000 + s.toInt() }

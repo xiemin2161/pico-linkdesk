@@ -1,5 +1,30 @@
 # 更新日志
 
+## [0.83.6](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.83.6) · 通用头显助手与视频投屏
+
+- 普通界面和空间界面合并为同一个 ARM64 APK，最低 API 30。Mac 和 Windows 内置同一份文件，按机型和系统版本选择界面。
+
+- Windows 与 Mac 统一使用 PICO 网页视频流，Quest 不支持此投屏入口。
+
+### 设备兼容性
+
+| 设备 | 预期界面与验证范围 |
+| --- | --- |
+| PICO Space Pro | B3110 或 PICO Space Pro 且 API 36 及以上使用空间界面。自动开启无线调试针对 B3110 的 OS 6.3.1。 |
+| PICO 4、4 Ultra、Neo3 | 普通界面。已模拟识别，安装、启动和配对待真机验证。 |
+| Quest 2、3、3S、Pro | 普通界面。已模拟识别，需启用开发者模式并授权 USB 调试。尚未完成真机验证。 |
+| PICO 4 Pro 及其他机型 | 满足系统和架构要求时默认使用普通界面，具体型号与功能待验证。 |
+
+APK 已通过 API 30、32、34、36 的签名检查。设备策略、调试权限和厂商服务仍会影响实际可用功能。
+
+## 0.83.5 · Windows 视频投屏
+
+- Windows 与 Mac 共用 PICO 网页投屏接收器。实时画面仅使用视频流，连接中断可重试。保留手动截图和录屏。
+
+## 0.83.4 · PICO 4 Ultra 安装兼容性
+
+- 为 [Issue #2](https://github.com/xiemin2161/vr-linkdesk/issues/2) 单独提供普通版头显助手（PICO-Standard，最低 API 30），供 Android 14 / API 34 等设备手动安装。空间版仍要求 API 35 及以上和相应空间运行环境。
+
 ## [0.83.3](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.83.3) · 设备连接、操作日志与实时画面
 
 ### 从 0.72.1 升级

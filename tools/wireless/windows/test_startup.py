@@ -264,6 +264,11 @@ class StartupTests(unittest.TestCase):
         tray.RemoveIcon.assert_not_called()
         self.assertFalse(window.exit_requested)
         window.recording_session = False
+        window.live_capture = Mock()
+        methods["exit_application"](window)
+        window.live_capture.command.assert_called_once_with("close")
+        tray.RemoveIcon.assert_not_called()
+        window.live_capture = None
         methods["exit_application"](window)
         tray.RemoveIcon.assert_called_once()
         tray.Destroy.assert_called_once()

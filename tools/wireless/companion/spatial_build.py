@@ -25,6 +25,10 @@ def build_spatial(output):
         app.remove(activity)
         overlay = ET.parse(root / "src/main/AndroidManifest.xml").find("application")
         app.attrib.update(overlay.attrib)
+        tools = "{http://schemas.android.com/tools}"
+        ET.register_namespace("tools", tools[1:-1])
+        app.set(ANDROID + "appComponentFactory", "com.picoforge.linkdesk.companion.HeadsetFactory")
+        app.set(tools + "replace", "android:appComponentFactory")
         app.extend(overlay)
         # Older desktop releases send USB pairing intents to this explicit component.
         ET.SubElement(app, "activity-alias", {
