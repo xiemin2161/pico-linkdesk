@@ -142,6 +142,39 @@ class LocalServer(ThreadingHTTPServer):
         pass
 
 
+class UpdateGate:
+    def __init__(self):
+        self.lock = Lock()
+        self.active = 0
+        self.handoff = False
+
+    def enter(self):
+        with self.lock:
+            if self.handoff:
+                return False
+            self.active += 1
+            return True
+
+    def leave(self):
+        with self.lock:
+            self.active -= 1
+
+    def begin(self):
+        with self.lock:
+            if self.active or self.handoff:
+                return False
+            self.handoff = True
+            return True
+
+    def end(self):
+        with self.lock:
+            self.handoff = False
+
+    def in_handoff(self):
+        with self.lock:
+            return self.handoff
+
+
 class Bridge:
     def __init__(self, host, token, cert_path, key_path):
         candidate = ipaddress.IPv4Address(host)
@@ -156,6 +189,7 @@ class Bridge:
         self.changed = Condition()
         self.lifecycle = Lock()
         self.awake_lock = Lock()
+        self.work_gate = UpdateGate()
         self.awake_action = None
         self.disconnect_action = None
         self.usb_seen = None
@@ -202,20 +236,32 @@ class Bridge:
                 thread.join()
 
     def awake(self, server, action):
-        if not self.awake_lock.acquire(blocking=False):
-            raise ProtocolError(409, "正在读取或设置头显状态，请稍后重试。")
+        writing = action != "status"
+        if writing and not self.work_gate.enter():
+            raise ProtocolError(409, "电脑正在准备更新，请稍后重试。")
         try:
-            if self.server is not server or self.awake_action is None:
-                raise ProtocolError(503, "当前直连服务无法设置头显常亮。")
-            return self.awake_action(action)
+            if not self.awake_lock.acquire(blocking=False):
+                raise ProtocolError(409, "正在读取或设置头显状态，请稍后重试。")
+            try:
+                if self.server is not server or self.awake_action is None:
+                    raise ProtocolError(503, "当前直连服务无法设置头显常亮。")
+                return self.awake_action(action)
+            finally:
+                self.awake_lock.release()
         finally:
-            self.awake_lock.release()
+            if writing:
+                self.work_gate.leave()
 
     def disconnect_wifi(self, server):
-        with self.awake_lock:
-            if self.server is not server or self.disconnect_action is None:
-                raise ProtocolError(503, "当前直连服务无法断开无线连接。")
-            return self.disconnect_action()
+        if not self.work_gate.enter():
+            raise ProtocolError(409, "电脑正在准备更新，请稍后重试。")
+        try:
+            with self.awake_lock:
+                if self.server is not server or self.disconnect_action is None:
+                    raise ProtocolError(503, "当前直连服务无法断开无线连接。")
+                return self.disconnect_action()
+        finally:
+            self.work_gate.leave()
 
     def online(self):
         return (self.server is not None and self.last_seen is not None

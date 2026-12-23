@@ -18,7 +18,7 @@ if __name__ == "__main__":
 import wireless as w
 import desk
 import task_events as events
-from direct_link import Bridge, HEX_ID, ProtocolError
+from direct_link import Bridge, HEX_ID, ProtocolError, UpdateGate
 
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 HOME = w.DIRECT_FOLDER
@@ -101,6 +101,7 @@ def launch(server, device, peer, host, pin, token):
 class Session:
     def __init__(self):
         self.bridge = None
+        self.work_gate = UpdateGate()
         self.pending = None
         self.peer = json.loads(CONFIG.read_text("utf-8")) if CONFIG.is_file() else None
         self.pin = ""
@@ -123,6 +124,7 @@ class Session:
         self.pin = pin
         w.address(peer["host"])
         bridge = Bridge(peer["host"], peer["token"], cert, key)
+        bridge.work_gate = self.work_gate
         bridge.computer_name = w.computer_name()
         bridge.awake_action = lambda action: self.awake(peer, bridge, action)
         bridge.disconnect_action = lambda: self.disconnect_wifi(peer, bridge)
@@ -309,8 +311,11 @@ class Session:
 
     def handle(self, op, token="", path="", id="", wirelessToken=None, usbToken=None, verifyPairing=False):
         pending_before = self.pending
-        if op not in ("pair", "unpair"):
-            self.advance_pairing(usbToken if op == "status" else None)
+        if op not in ("pair", "unpair") and self.pending and self.work_gate.enter():
+            try:
+                self.advance_pairing(usbToken if op == "status" else None)
+            finally:
+                self.work_gate.leave()
         if op == "unpair":
             current = self.pending or self.peer or {}
             bound = current.get("headsetToken") or self.verified_legacy_usb
@@ -410,6 +415,7 @@ class Session:
                 self.restore_attempts = 0
             should_restore = bool(usbToken and self.peer and usbToken == self.peer.get("headsetToken")
                                   and self.restore_usb_checked != usbToken and self.restore_attempts < 3
+                                  and not self.work_gate.in_handoff()
                                   and w.auto_state(usbToken).get("enabled", False)
                                   and time.monotonic() >= self.restore_retry_at)
             if should_restore:
@@ -420,16 +426,19 @@ class Session:
                 or ((verifyPairing is True or should_restore) and self.verify_paired_usb(usbToken))))
             if should_restore and not usb_verified and self.restore_attempts >= 3:
                 self.pairing_hint = hint = "无法核验头显配对，请重新连接 USB 并在电脑端重新配对。"
-            if usb_verified and (should_restore or pending_before is self.peer):
-                permission_hint = self.restore_wireless_permission(usbToken)
-                if not self.restore_retryable:
-                    self.restore_usb_checked = usbToken
-                if self.restore_retryable and self.restore_attempts >= 3:
-                    permission_hint = "头显连接未恢复，请重新连接 USB 并在电脑端重新设置无线自动重连。"
-                if permission_hint:
-                    self.pairing_hint = hint = permission_hint
-                elif self.pairing_hint.startswith("头显连接暂时不可用"):
-                    self.pairing_hint = hint = ""
+            if usb_verified and (should_restore or pending_before is self.peer) and self.work_gate.enter():
+                try:
+                    permission_hint = self.restore_wireless_permission(usbToken)
+                    if not self.restore_retryable:
+                        self.restore_usb_checked = usbToken
+                    if self.restore_retryable and self.restore_attempts >= 3:
+                        permission_hint = "头显连接未恢复，请重新连接 USB 并在电脑端重新设置无线自动重连。"
+                    if permission_hint:
+                        self.pairing_hint = hint = permission_hint
+                    elif self.pairing_hint.startswith("头显连接暂时不可用"):
+                        self.pairing_hint = hint = ""
+                finally:
+                    self.work_gate.leave()
             return dict(paired=bool(self.peer) and self.pending is None, awaitingConfirmation=bool(self.pending),
                         usbPairingVerified=usb_verified,
                         pairingHint=hint,
@@ -452,6 +461,15 @@ class Session:
         raise RuntimeError("不支持此操作。")
 
     def request(self, args):
+        op = args.get("op")
+        if op == "begin-update-handoff":
+            return dict(ok=True, data=self.work_gate.begin())
+        if op == "end-update-handoff":
+            self.work_gate.end()
+            return dict(ok=True, data=True)
+        guarded = op in ("pair", "unpair", "send", "receive", "delete")
+        if guarded and not self.work_gate.enter():
+            return dict(ok=False, error="电脑正在准备更新，请稍后重试。")
         try:
             title = {"unpair": "解除头显配对", "send": "发送文件到头显", "receive": "接收头显文件",
                      "delete": "删除头显共享文件", "list": "读取头显共享目录"}.get(args.get("op"))
@@ -462,6 +480,9 @@ class Session:
         except Exception as exc:
             message = str(exc) if isinstance(exc, RuntimeError) and re.search("[一-龥]", str(exc)) else "直连操作失败，请检查网络、文件及头显授权。"
             return dict(ok=False, error=message)
+        finally:
+            if guarded:
+                self.work_gate.leave()
 
 
 if __name__ == "__main__":

@@ -553,6 +553,17 @@ class StartupTests(unittest.TestCase):
         update(window)
         window.direct_pair_label.SetLabel.assert_called_with("未配对")
 
+    def test_pairing_wait_disables_repeat_without_changing_label(self):
+        update = self.setup_methods(None)["update_direct_pair_label"]
+        window = Mock(auto_status={"usb": True, "token": "A"}, direct_busy=False,
+                      direct_state={"paired": False, "awaitingConfirmation": True, "headsetToken": "A"},
+                      checking_companion=False, companion_check_failed=False,
+                      current_pairing_needs_repair=Mock(return_value=False))
+        update(window)
+        window.direct_pair.SetLabel.assert_not_called()
+        window.direct_pair.Enable.assert_called_once_with(False)
+        window.direct_pair_label.SetLabel.assert_called_once_with("等待确认")
+
     def test_sidebar_pairing_and_helper_statuses(self):
         update = self.setup_methods(None)["update_direct_pair_label"]
         cases = [
@@ -1186,6 +1197,74 @@ class DesktopLayoutTests(unittest.TestCase):
         window.loading_page.assert_not_called()
         window.show_content_indicator.assert_not_called()
 
+    def test_update_arrow_frames_render_inside_circle_without_svg_clip(self):
+        import math
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "update_arrow_segments"]
+        scope = {"sqrt": math.sqrt}
+        exec(compile(tree, str(source), "exec"), scope)
+        frames = []
+        for phase in range(30):
+            segments = scope["update_arrow_segments"](phase)
+            self.assertTrue(segments)
+            pixels = set()
+            for x1, y1, x2, y2 in segments:
+                for i in range(101):
+                    x, y = x1 + (x2 - x1) * i / 100, y1 + (y2 - y1) * i / 100
+                    for dx in range(-8, 9):
+                        for dy in range(-8, 9):
+                            if dx * dx + dy * dy <= 8 * 8:
+                                px, py = round(x * 10) + dx, round(y * 10) + dy
+                                pixels.add((px, py))
+            self.assertTrue(all((x - 120) ** 2 + (y - 120) ** 2 < 92 ** 2 for x, y in pixels))
+            frames.append(pixels)
+        self.assertNotEqual(frames[0], frames[15])
+        self.assertNotEqual(frames[15], frames[29])
+        self.assertEqual(scope["update_arrow_segments"](0), scope["update_arrow_segments"](30)[-3:])
+
+    def test_shared_button_colors_cover_primary_secondary_and_danger(self):
+        source = Path(__file__).with_name("assistant.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in ("action_surface", "action_border")]
+        scope = {}
+        exec(compile(tree, str(source), "exec"), scope)
+        surface = scope["action_surface"]
+        self.assertEqual([surface("#E4ECFF", hover, pressed) for hover, pressed in ((False, False), (True, False), (True, True))],
+                         ["#E4ECFF", "#D2E0FF", "#BCCFFF"])
+        self.assertEqual([scope["action_border"]("#E4ECFF", hover, pressed) for hover, pressed in ((False, False), (True, False), (True, True))],
+                         ["#B9C9FA", "#96AEF2", "#738FE5"])
+        self.assertEqual([surface("#FDE9E9", True, pressed) for pressed in (False, True)], ["#F9D8DB", "#F4C7CB"])
+        self.assertEqual([surface("#EFEFF0", True, pressed) for pressed in (False, True)], ["#E0EBFF", "#CFDEFF"])
+
+    def test_pairing_spinner_tracks_wait_success_and_failure(self):
+        methods = self.methods("Assistant", {"direct_done"})
+        window = Mock(closing=False, direct_busy=False, direct_state={}, test_awake_future=None,
+                      setup_pair_token=None)
+        for result, expected in (({"ok": True, "data": {"awaitingConfirmation": True}}, True),
+                                 ({"ok": True, "data": {"paired": True}}, False),
+                                 ({"ok": False, "error": "失败"}, False)):
+            methods["direct_done"](window, "status", result)
+            window.set_connection_loading.assert_called_with(window.direct_pair, expected)
+        methods["direct_done"](window, "pair", {"ok": False, "error": "失败"})
+        window.set_connection_loading.assert_called_with(window.direct_pair, False)
+
+    def test_connection_spinner_does_not_change_button_label_or_width(self):
+        methods = self.methods("Assistant", {"set_connection_loading", "animate_connection_loading"})
+        methods.update(ACTION_ICON_SIZE=16, CHECK_PATH="spinner", icon_bitmap=Mock(return_value="frame"))
+        button = Mock(FromDIP=lambda size: size)
+        window = Mock(connection_loading=set(), connection_loading_frame=0)
+        window.animate_connection_loading.side_effect = lambda event: methods["animate_connection_loading"](window, event)
+        methods["set_connection_loading"](window, button, True)
+        self.assertEqual(button.loading_icon, "frame")
+        self.assertIn(button, window.connection_loading)
+        button.SetLabel.assert_not_called()
+        button.SetMinSize.assert_not_called()
+        methods["set_connection_loading"](window, button, False)
+        self.assertIsNone(button.loading_icon)
+        self.assertFalse(window.connection_loading)
+        window.connection_loading_timer.Stop.assert_called_once()
+
     def test_update_check_loading_stays_on_button(self):
         methods = self.methods("Assistant", {"check_updates", "spin_update"})
         methods.update(monotonic=lambda:1, events=Mock(), updater=Mock())
@@ -1204,8 +1283,8 @@ class DesktopLayoutTests(unittest.TestCase):
         updater = Mock()
         methods.update(monotonic=lambda:1.5, updater=updater, update_progress_bitmap=bitmap)
         update = SimpleNamespace(version="0.77.0")
-        window = Mock(closing=False, updating=False, checking_update=False, available_update=update,
-                      FromDIP=lambda n:n)
+        window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False, available_update=update,
+                      pending=None, update_blocking_reason=Mock(return_value=""), FromDIP=lambda n:n)
         start, draw = methods["install_update"], methods["spin_update"]
         start(window, None)
         start(window, None)
@@ -1216,11 +1295,11 @@ class DesktopLayoutTests(unittest.TestCase):
         report = updater.download.call_args.kwargs["progress"]
         report(5, 10)
         draw(window, None)
-        bitmap.assert_called_with(30, 0, 180)
+        bitmap.assert_called_with(30, 0, 180, 0)
         report(0, None)
         methods["monotonic"] = lambda:2.0
         draw(window, None)
-        bitmap.assert_called_with(30, 180, 84)
+        bitmap.assert_called_with(30, 180, 84, 12)
         finish(None, "更新下载失败")
         self.assertFalse(window.updating)
         window.spin_timer.Stop.assert_called_once()
@@ -1229,6 +1308,126 @@ class DesktopLayoutTests(unittest.TestCase):
         window.check_update_button.SetName.assert_called_with("更新至 v0.77.0")
         window.begin_content_loading.assert_not_called()
         updater.launch.assert_not_called()
+
+    def test_download_handoff_launches_once_and_rechecks_real_work(self):
+        methods = self.methods("Assistant", {"install_update"})
+        updater = Mock()
+        methods.update(monotonic=lambda: 1, events=Mock(), updater=updater)
+        for blocker in ("", "空间管理任务正在执行"):
+            with self.subTest(blocker=blocker):
+                updater.reset_mock()
+                window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
+                              available_update=SimpleNamespace(version="1.0.0"), pending=None,
+                              update_blocking_reason=Mock(side_effect=["", blocker]))
+                methods["install_update"](window, None)
+                methods["install_update"](window, None)
+                window.submit.assert_called_once()
+                done = window.submit.call_args.args[1]
+                done("installer.exe", "")
+                if blocker:
+                    updater.discard.assert_not_called()
+                    updater.launch.assert_not_called()
+                    window.log_update_blocked.assert_called_once_with("启动安装向导", blocker)
+                    window.exit_application.assert_not_called()
+                else:
+                    updater.launch.assert_called_once_with("installer.exe", window.available_update)
+                    window.exit_application.assert_called_once()
+
+    def test_update_handoff_does_not_interrupt_direct_work_and_releases_on_launch_failure(self):
+        methods = self.methods("Assistant", {"install_update"})
+        updater = Mock(UpdateError=RuntimeError)
+        events = Mock()
+        methods.update(monotonic=lambda: 1, events=events, updater=updater)
+        for claim in (False, True):
+            with self.subTest(claim=claim):
+                updater.reset_mock()
+                updater.launch.side_effect = OSError("not available")
+                window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
+                              available_update=SimpleNamespace(version="1.0.0"), pending=None,
+                              update_blocking_reason=Mock(return_value=""))
+                window.direct_session.request.return_value = {"ok": True, "data": claim}
+                methods["install_update"](window, None)
+                window.submit.call_args.args[1]("installer.exe", "")
+                if claim:
+                    self.assertEqual([call.args[0]["op"] for call in window.direct_session.request.call_args_list],
+                                     ["begin-update-handoff", "end-update-handoff"])
+                    window.exit_application.assert_not_called()
+                else:
+                    updater.launch.assert_not_called()
+                    window.log_update_blocked.assert_called_once_with("启动安装向导", "头显直连操作正在执行")
+
+    def test_update_wait_does_not_stick_if_status_future_fails(self):
+        methods = self.methods("Assistant", {"finish"})
+        result = Future()
+        result.set_exception(RuntimeError("transport failed"))
+        window = Mock(closing=False, apps_request=None, update_waiting=True, pending=result, quiet_status_action=None)
+        methods["finish"](window, result, True)
+        self.assertFalse(window.update_waiting)
+        self.assertIsNone(window.pending)
+        window.check_update_button.Enable.assert_called_once()
+        window.install_update.assert_called_once_with(None)
+        window.log_update_blocked.assert_not_called()
+        window.schedule_refresh.assert_not_called()
+
+    def test_failed_status_with_queued_action_does_not_start_update(self):
+        methods = self.methods("Assistant", {"finish"})
+        result = Future()
+        result.set_exception(RuntimeError("transport failed"))
+        action = Mock()
+        window = Mock(closing=False, apps_request=None, update_waiting=True, pending=result, quiet_status_action=action)
+        methods["finish"](window, result, True)
+        action.assert_not_called()
+        window.install_update.assert_not_called()
+        window.log_update_blocked.assert_called_once_with("准备下载", "设备状态检查失败，待执行操作未完成")
+        self.assertFalse(window.update_waiting)
+
+    def test_update_waits_for_quiet_poll_and_starts_once(self):
+        methods = self.methods("Assistant", {"install_update"})
+        methods.update(monotonic=lambda: 1, events=Mock(), updater=Mock())
+        window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
+                      available_update=SimpleNamespace(version="1.0.0"), pending=Future(),
+                      pending_quiet_status=True, quiet_status_action=None,
+                      update_blocking_reason=Mock(return_value=""))
+        window.install_update.side_effect = lambda event: methods["install_update"](window, event)
+        methods["install_update"](window, None)
+        methods["install_update"](window, None)
+        window.submit.assert_not_called()
+        self.assertIsNone(window.quiet_status_action)
+        window.pending = None
+        window.update_waiting = False
+        window.install_update(None)
+        window.submit.assert_called_once()
+        self.assertTrue(window.updating)
+        self.assertFalse(window.update_waiting)
+
+    def test_update_block_records_reason_and_failed_filter(self):
+        import task_events
+        emitted = []
+        methods = self.methods("Assistant", {"update_blocking_reason", "log_update_blocked", "install_update"})
+        methods.update(events=task_events, monotonic=lambda: 1, updater=Mock())
+        window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
+                      available_update=SimpleNamespace(version="1.0.0"), pending=None, queue=[], active=None,
+                      cleanup=SimpleNamespace(busy=False), file_drag=False, file_picker_open=False,
+                      file_thumb_pending=True, file_preview=None, recording_session=None, live_capture=None,
+                      direct_busy=False, test_awake_future=None)
+        window.update_blocking_reason.side_effect = lambda: methods["update_blocking_reason"](window)
+        window.log_update_blocked.side_effect = lambda stage, reason: methods["log_update_blocked"](window, stage, reason)
+        self.assertEqual(window.update_blocking_reason(), "")
+        window.file_preview = object()
+        with patch.object(task_events, "_listener", emitted.append):
+            methods["install_update"](window, None)
+        window.submit.assert_not_called()
+        self.assertEqual((emitted[0]["category"], emitted[0]["state"], emitted[0]["stage"]),
+                         ("更新与设置", "failed", "准备下载"))
+        self.assertIn("文件预览", emitted[0]["message"])
+        self.assertTrue(emitted[0]["terminal"])
+        record = self.methods("Assistant", {"add_task_event", "task_record_contents", "record_category"})
+        record.update(events=task_events, strftime=strftime, localtime=localtime)
+        record["wx"].CallLater = Mock(return_value=object())
+        log = Mock(closing=False, entries=[], live_task_ids=set(), keep=False, saved_task_batch=None)
+        record["add_task_event"](log, emitted[0])
+        self.assertEqual(record["record_category"](log.entries[0]), "更新与设置")
+        self.assertEqual(record["task_record_contents"](log, log.entries[0])[3], "failed")
 
     def test_old_application_record_is_enriched_and_survives_reopening(self):
         import task_events

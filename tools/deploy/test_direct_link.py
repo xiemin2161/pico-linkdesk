@@ -128,6 +128,16 @@ class DirectLinkTests(unittest.TestCase):
                 awake.assert_called_with(action)
         self.assertEqual(self.request("POST", "/v1/awake", {"action": "status"})[0], 503)
 
+    def test_update_handoff_keeps_poll_and_read_only_awake_but_blocks_writes(self):
+        with patch.object(self.bridge, "awake_action", return_value={"supported": True, "enabled": False, "message": ""}) as action:
+            self.assertTrue(self.bridge.work_gate.begin())
+            self.assertIsNone(self.poll())
+            self.assertEqual(self.request("POST", "/v1/awake", {"action": "status"})[0], 200)
+            self.assertEqual(self.request("POST", "/v1/awake", {"action": "on"})[0], 409)
+            action.assert_called_once_with("status")
+            self.bridge.work_gate.end()
+            self.assertEqual(self.request("POST", "/v1/awake", {"action": "on"})[0], 200)
+
     def test_parallel_awake_requests_do_not_overlap_or_block_file_polling(self):
         entered, release = Event(), Event()
 

@@ -7,6 +7,35 @@ with patch.dict(os.environ, FORGE_ROOT=os.environ.get("LINKDESK_TEST_WORK", ".")
     import direct_session as d
 
 
+class UpdateHandoffTests(unittest.TestCase):
+    def test_guard_blocks_new_writes_and_releases_after_failure(self):
+        session = d.Session()
+        with patch.object(session, "handle", return_value="done") as handle:
+            self.assertTrue(session.request({"op": "begin-update-handoff"})["data"])
+            self.assertFalse(session.request({"op": "send", "path": "/tmp/file"})["ok"])
+            self.assertEqual(session.request({"op": "status"})["data"], "done")
+            self.assertEqual(handle.call_count, 1)
+            session.request({"op": "end-update-handoff"})
+            self.assertTrue(session.request({"op": "send", "path": "/tmp/file"})["ok"])
+
+    def test_running_transfer_prevents_handoff_until_finished(self):
+        from threading import Event, Thread
+        session = d.Session()
+        entered, release = Event(), Event()
+        def run(**kwargs):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return "done"
+        with patch.object(session, "handle", side_effect=run):
+            thread = Thread(target=lambda: session.request({"op": "send", "path": "/tmp/file"}))
+            thread.start()
+            self.assertTrue(entered.wait(2))
+            self.assertFalse(session.request({"op": "begin-update-handoff"})["data"])
+            release.set()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(session.request({"op": "begin-update-handoff"})["data"])
+
 class PairingTests(unittest.TestCase):
     def test_awake_callback_requires_confirmed_current_peer_and_bound_headset(self):
         token = "a" * 64

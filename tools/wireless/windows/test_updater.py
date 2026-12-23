@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -126,12 +127,112 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=4-")
             self.assertEqual(installer.read_bytes(), b"installer")
 
-    def test_launch_runs_only_the_gui_installer(self):
-        installer = Path("test") / "VR-LinkDesk-Windows-x64-0.23.0-Setup.exe"
-        with patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), patch.object(subprocess, "Popen") as spawn:
-            updater.launch(installer)
-        spawn.assert_called_once_with([str(installer), "/LINKDESKUPDATE"], cwd=installer.parent, creationflags=0x08000000,
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def test_verified_legacy_installer_reused_after_process_restart_without_network(self):
+        update = updater.select_update(release(), "0.22.0")
+        with TemporaryDirectory() as parent:
+            folder = Path(parent) / "VR-LinkDesk-Update-legacy"
+            folder.mkdir()
+            (folder / update.name).write_bytes(b"installer")
+            script = """import pathlib, sys, updater
+u = updater.Update(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6])
+updater.update_cache = lambda: pathlib.Path(sys.argv[1])
+def no_network(*args, **kwargs): raise AssertionError('unexpected package request')
+updater.build_opener = no_network
+print(updater.download(u))
+"""
+            result = subprocess.run([sys.executable, "-c", script, parent, update.version, update.name,
+                                     update.url, str(update.size), update.digest], capture_output=True, text=True,
+                                    cwd=Path(updater.__file__).parent, check=True)
+            self.assertEqual(Path(result.stdout.strip()), folder / update.name)
+
+    def test_resume_and_corruption_recovery_in_fresh_process(self):
+        update = updater.select_update(release(), "0.22.0")
+        script = """import io, json, pathlib, sys, updater
+u = updater.Update(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6])
+updater.update_cache = lambda: pathlib.Path(sys.argv[1])
+seen = []
+class Reply(io.BytesIO): pass
+class Opener:
+    def open(self, request, timeout):
+        position = request.get_header('Range')
+        seen.append(position)
+        response = Reply(b'aller' if position else b'installer')
+        response.status = 206 if position else 200
+        response.headers = {'Content-Range': 'bytes 4-8/9'} if position else {}
+        return response
+updater.build_opener = lambda *args: Opener()
+path = updater.download(u)
+print(json.dumps({'range': seen, 'data': path.read_text()}))
+"""
+        for partial, expected in ((b"inst", "bytes=4-"), (b"tampered!", None)):
+            with self.subTest(partial=partial), TemporaryDirectory() as parent:
+                (Path(parent) / (update.digest + ".part")).write_bytes(partial)
+                result = subprocess.run([sys.executable, "-c", script, parent, update.version, update.name,
+                                         update.url, str(update.size), update.digest], capture_output=True, text=True,
+                                        cwd=Path(updater.__file__).parent, check=True)
+                self.assertEqual(json.loads(result.stdout), {"range": [expected], "data": "installer"})
+
+    def test_damaged_or_wrong_version_installer_is_not_reused(self):
+        update = updater.select_update(release(), "0.22.0")
+        with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), \
+             patch.object(updater, "build_opener") as opener:
+            folder = Path(parent) / "VR-LinkDesk-Update-legacy"
+            folder.mkdir()
+            (folder / update.name).write_bytes(b"tampered!")
+            (folder / "VR-LinkDesk-Windows-x64-9.9.9-Setup.exe").write_bytes(b"installer")
+            opener.return_value.open.return_value = Response(b"installer")
+            selected = updater.download(update)
+            opener.return_value.open.assert_called_once()
+            self.assertNotEqual(selected.parent, folder)
+            self.assertEqual(selected.read_bytes(), b"installer")
+
+    def test_complete_valid_partial_is_reused_without_network(self):
+        update = updater.select_update(release(), "0.22.0")
+        with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), \
+             patch.object(updater, "build_opener") as opener:
+            (Path(parent) / (update.digest + ".part")).write_bytes(b"installer")
+            installer = updater.download(update)
+            opener.assert_not_called()
+            self.assertEqual(installer.read_bytes(), b"installer")
+
+    def test_linked_legacy_directory_is_not_reused(self):
+        update = updater.select_update(release(), "0.22.0")
+        with TemporaryDirectory() as parent, TemporaryDirectory() as outside, \
+             patch.object(updater, "update_cache", return_value=Path(parent)), patch.object(updater, "build_opener") as opener:
+            (Path(outside) / update.name).write_bytes(b"installer")
+            (Path(parent) / "VR-LinkDesk-Update-link").symlink_to(outside, target_is_directory=True)
+            opener.return_value.open.return_value = Response(b"installer")
+            installer = updater.download(update)
+            opener.return_value.open.assert_called_once()
+            self.assertNotEqual(installer.parent.name, "VR-LinkDesk-Update-link")
+
+    def test_corrupt_completed_partial_redownloads_from_start(self):
+        update = updater.select_update(release(), "0.22.0")
+        with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), \
+             patch.object(updater, "build_opener") as opener:
+            (Path(parent) / (update.digest + ".part")).write_bytes(b"tampered!")
+            opener.return_value.open.return_value = Response(b"installer")
+            installer = updater.download(update)
+            self.assertIsNone(opener.return_value.open.call_args.args[0].get_header("Range"))
+            self.assertEqual(installer.read_bytes(), b"installer")
+
+    def test_launch_rechecks_cached_installer_before_running(self):
+        update = updater.select_update(release(), "0.22.0")
+        with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), \
+             patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), patch.object(subprocess, "Popen") as spawn:
+            directory = Path(parent) / "VR-LinkDesk-Update-test"
+            directory.mkdir()
+            installer = directory / update.name
+            installer.write_bytes(b"installer")
+            updater.launch(installer, update)
+            spawn.assert_called_once_with([str(installer), "/LINKDESKUPDATE"], cwd=installer.parent, creationflags=0x08000000,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            spawn.reset_mock()
+            installer.write_bytes(b"tampered!")
+            with self.assertRaises(updater.UpdateError):
+                updater.launch(installer, update)
+            spawn.assert_not_called()
+
 
 
 if __name__ == "__main__":

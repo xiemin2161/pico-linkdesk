@@ -7,8 +7,6 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import java.io.File
 import org.json.JSONObject
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,7 +52,7 @@ class SpatialActivity : SpatialLaunchActivity() {
         super.onResume()
         panel.install = { MainActivity.installFile(this, it, panel::showNotice) }
         panel.installUpdate = { MainActivity.installUpdate(this, panel::showNotice) }
-        panel.checkUpdate(manual = false)
+        panel.attachUpdate()
         panel.offerPairing(intent)
         panel.changeWireless { Wireless.resume(this) }
         DirectJob.resume(this)
@@ -73,10 +71,20 @@ class SpatialActivity : SpatialLaunchActivity() {
         handler.removeCallbacks(refresh)
         panel.setAwakePolling(false)
         panel.install = null
+        panel.detachUpdate()
         panel.installUpdate = null
         super.onPause()
     }
 }
+
+internal data class UpdateState(
+    val available: Boolean,
+    val busy: Boolean,
+    val downloading: Boolean,
+    val startedAt: Long,
+    val progress: Float,
+    val description: String,
+)
 
 class SpatialApplication : Application() {
     private data class AwakeContact(val peer: Pairing, val network: Network)
@@ -215,66 +223,32 @@ class SpatialApplication : Application() {
     internal var install: ((TransferFolder.Entry) -> Unit)? = null
     internal var installUpdate: (() -> Unit)? = null
     internal val currentVersion by lazy { CompanionUpdate.current(this) }
-    internal var availableUpdate by mutableStateOf<CompanionUpdate?>(null)
+    private val update = UpdateAction.INSTANCE
+    internal var updateState by mutableStateOf(UpdateState(false, false, false, 0L, -1f, "检查更新"))
         private set
-    internal var updateBusy by mutableStateOf(false)
-        private set
-    private var checkedAt: Long? = null
-    private var verifiedUpdate: Pair<String, File>? = null
 
-    internal fun checkUpdate(manual: Boolean) {
-        if (updateBusy) return
-        val now = SystemClock.elapsedRealtime()
-        if (!manual && checkedAt?.let { now - it < 60_000 } == true) return
-        checkedAt = now
-        updateBusy = true
-        if (manual) showNotice("正在检查更新。")
-        Thread({
-            val result = runCatching { CompanionUpdate.check(this) }
-            handler.post {
-                updateBusy = false
-                result.onSuccess { update ->
-                    availableUpdate = update
-                    if (update != null) showNotice("发现新版本 " + update.version + "。")
-                    else if (manual) showNotice("当前已是最新版本。")
-                }.onFailure { error ->
-                    if (error is CompanionUpdate.NoHeadsetPackage) {
-                        availableUpdate = null
-                        if (manual) showNotice("新版本暂无可用头显安装包。")
-                    } else if (manual) {
-                        showNotice("无法检查更新，请检查网络后重试。")
-                    }
-                }
-            }
-        }, "linkdesk-update-check").start()
-    }
-
-    internal fun downloadUpdate() {
-        if (updateBusy) return
-        val update = availableUpdate ?: return
-        val ready = verifiedUpdate
-        if (ready != null && ready.first == update.version && ready.second.isFile) {
-            installUpdate?.invoke()
-            return
+    private val updateObserver = object : UpdateAction.Observer {
+        override fun changed() {
+            updateState = UpdateState(update.available(), update.busy(), update.downloading(),
+                update.startedAt(), update.progress(), update.description())
         }
-        verifiedUpdate = null
-        updateBusy = true
-        showNotice("正在下载并验证更新。")
-        Thread({
-            val result = runCatching { update.download(this) }
-            handler.post {
-                updateBusy = false
-                result.onSuccess { file ->
-                    verifiedUpdate = update.version to file
-                    val launchInstaller = installUpdate
-                    if (launchInstaller != null) launchInstaller()
-                    else showNotice("更新已下载，请点击更新继续安装。")
-                }.onFailure {
-                    showNotice("下载或验证更新失败，请重试。")
-                }
-            }
-        }, "linkdesk-update-download").start()
+
+        override fun notice(message: String) = showNotice(message)
+
+        override fun install() {
+            installUpdate?.invoke()
+        }
     }
+
+    internal fun attachUpdate() {
+        update.attach(updateObserver)
+        update.check(this, updateObserver, false)
+    }
+
+    internal fun detachUpdate() = update.detach(updateObserver)
+
+    internal fun updateClicked() = update.click(this, updateObserver)
+
     internal var helpOpen by mutableStateOf(false)
     internal var filesOpen by mutableStateOf(false)
     internal var selected by mutableStateOf<TransferFolder.Entry?>(null)

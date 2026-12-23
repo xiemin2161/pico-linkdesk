@@ -2,7 +2,7 @@
 
 在 Mac 和 Windows 上连接 PICO 或 Quest 头显，安装应用、传输文件、清理存储空间。支持 PICO 网页投屏的头显还可以把画面传到电脑上，直接截图或录屏。
 
-[下载安装](#下载-08310) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
+[下载安装](#下载-08312) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
 
 ## 头显实时投屏
 
@@ -12,27 +12,27 @@
 
 本文图片均为 Mac 客户端 0.83.3 连接 PICO Space Pro 时的实拍截图。后续版本的界面可能已有调整。
 
-## 下载 0.83.10
+## 下载 0.83.12
 
 头显助手为通用 APK，最低要求 Android 11（API 30）和 ARM64。使用桌面端时通常无需手动下载。
 
 | 平台 | 安装包 |
 | --- | --- |
-| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.83.10.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.10/VR-LinkDesk-macOS-arm64-0.83.10.dmg) |
-| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.83.10-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.10/VR-LinkDesk-Windows-x64-0.83.10-Setup.exe) |
-| 通用头显助手 | [VR-LinkDesk-PICO-arm64-0.83.10.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.10/VR-LinkDesk-PICO-arm64-0.83.10.apk) |
+| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.83.12.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.12/VR-LinkDesk-macOS-arm64-0.83.12.dmg) |
+| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.83.12-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.12/VR-LinkDesk-Windows-x64-0.83.12-Setup.exe) |
+| 通用头显助手 | [VR-LinkDesk-PICO-arm64-0.83.12.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.12/VR-LinkDesk-PICO-arm64-0.83.12.apk) |
 
-查看 [0.83.10 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.83.10)。电脑端通过 USB 连接后会检查内置头显助手，缺少时可按提示安装。
+查看 [0.83.12 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.83.12)。电脑端通过 USB 连接后会检查内置头显助手，缺少时可按提示安装。
 
 SHA-256：
 
-- Mac DMG：da194128038b9781e9d89b84a1df0712d1d22e80080b3056b83e753389fe86f7
-- Windows 安装包：b80035ac9a26dc7a8720d22b59bca3fcdc8ecb2352ebae1c0b55f05aaee38e9c
-- 通用助手 APK：72d62ebfe6964e0305ae4efa096fa7fc0ffe880cc88838896f2901ec1a94b54a
+- Mac DMG：37e8c281256260245f40c21391c49a80eb973ca8dd2dc44795d3aa9ab79943e1
+- Windows 安装包：8871da28b3dd2fe60d44cb3807a9072612e787f054efb0ec12c5632c1463a944
+- 通用助手 APK：234f2cd3c3cb4613ffca848fac420e326826d584eae13bb12cf5a4504e61f3ee
 
 Mac DMG 使用 Apple Development 签名，未经 Apple 公证。Gatekeeper 可能阻止它在未信任该开发证书的 Mac 上启动。请保持系统安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 
-[查看完整更新日志](CHANGELOG.md) · [下载 SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.10/SHA256SUMS.txt)
+[查看完整更新日志](CHANGELOG.md) · [下载 SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.12/SHA256SUMS.txt)
 
 ## 设备兼容性
 
@@ -54,6 +54,7 @@ APK 已通过 API 30、32、34、36 的签名检查。设备策略、调试权�
 1. 在头显开启开发者模式和 USB 调试。Quest 用户可参考 [Meta 开发者模式指南](https://developers.meta.com/vr/documentation/android-apps/enable-developer-mode/)。
 2. 用支持数据传输的 USB 线连接电脑，戴上头显，允许这台电脑进行调试。在「我的设备」确认型号和 USB 调试状态。
 3. 按提示打开头显助手，在头显里确认电脑配对。需要无线连接时，让两台设备接入同一可信局域网，在「Wi-Fi 无线调试」中连接。
+   配对与 Wi-Fi 操作进行时，正在处理的行会在原位显示加载图标。请等待操作完成，必要时按提示重试。
 4. 等到「Wi-Fi 无线调试」显示「已连接」后再拔线。「已配对」表示电脑已获配对确认，Wi-Fi 是否连通要单独看。
 
 **重启后如何免插线？** 在系统允许无线调试的设备上，首次通过 USB 完成授权和配对，在电脑端设置无线连接，并在头显系统弹窗中确认当前 Wi-Fi 的调试授权。随后在头显助手中开启「自动开启无线调试」。保留授权和配对信息，重启后打开助手，保持电脑客户端运行。如果没有自动连上，回到「我的设备」点击连接。
@@ -92,6 +93,10 @@ APK 已通过 API 30、32、34、36 的签名检查。设备策略、调试权�
 - **截图与录屏**　在实时画面窗口保存 PNG 截图或 MP4 视频。单次录屏最长 3 分钟。清除本机文件会移到回收站或废纸篓，清除头显文件则会永久删除对应内容。
 - **二维码与剪贴板**　先在头显中显示二维码，再点击「显示二维码」。双向剪贴板可以传递文本，Mac 还可以发送图片到头显。
 
+## 界面操作
+
+Mac、Windows 和 Android 普通与空间界面的蓝色操作按钮使用浅蓝底、蓝字和蓝色描边。悬停时会增强反馈。
+
 ## 操作日志
 
 按功能分类后，再选「成功」或「失败」缩小范围。右上角「清空日志」会清除所有分类已结束的本机记录，包括被筛选隐藏的条目。进行中的任务和确认期间新增的记录会保留。
@@ -99,6 +104,12 @@ APK 已通过 API 30、32、34、36 的签名检查。设备策略、调试权�
 ![操作日志与结果筛选](docs/screenshots/0.83.7/mac-logs.png)
 
 ## 设置
+
+从 0.83.12 起，Mac、Windows 和头显助手会复用大小与 SHA-256 校验通过的完整安装包。下载中断后可再次点击更新续传，服务器不支持续传时会重新下载。更新交接会检查正在执行的操作，失败原因可在操作日志查看。
+
+更新入口的向上箭头配合圆环显示进度。空间头显界面使用双层箭头，滚入中心后绕竖直 Y 轴立体自转，再滚出。普通界面的箭头连续向上移动。
+
+**旧版点击更新提示任务占用？** 关闭正在执行的操作后重试。若仍被拦截，退出客户端，从本页顶部手动下载 0.83.12 安装包覆盖更新。Mac 请先退出应用再替换，Windows 使用原安装目录。更新失败原因可在新版「操作日志」查看。
 
 **更新客户端**　Mac 检测到新版时，点击绿色版本标签旁的圆形箭头，外圈会显示下载进度。下载失败时可在「操作日志」查看原因。
 

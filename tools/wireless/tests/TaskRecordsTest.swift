@@ -46,6 +46,12 @@ import Foundation
         precondition(!unsafe.safe && !TaskRecordStore.merge([unsafe],into:&history))
         let secret = event("e","阶段","failed",103,String(repeating:"f",count:64),true)
         precondition(!secret.safe)
+        let blocked = TaskRecordEvent(id:String(repeating:"3",count:32),taskId:String(repeating:"4",count:32),
+            category:"更新与设置",task:"更新应用",stage:"准备更新",state:"failed",code:"UPDATE_BLOCKED",
+            message:"文件操作尚未结束。",action:"请等待当前操作结束后重试。",at:103,startedAt:100,elapsedMs:3000,terminal:true)
+        var updateHistory:[Record] = []
+        precondition(blocked.safe && TaskRecordStore.merge([blocked],into:&updateHistory))
+        precondition(updateHistory[0].recordCategory == "更新与设置" && updateHistory[0].logOutcome == "failed")
         let encoded = try JSONEncoder().encode(history)
         let restored = try JSONDecoder().decode([Record].self,from:encoded)
         precondition(restored.count == 2 && restored[0].events?.count == 2)

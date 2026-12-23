@@ -96,9 +96,23 @@ final class DirectSession: ObservableObject {
 
     @Published private(set) var status: Status?
     @Published private(set) var pending: String?
+    @Published private(set) var pendingOperation: String?
+    @Published private(set) var pairingAwaitingStatus = false
     private let queue = DispatchQueue(label:"com.picoforge.wireless.direct",qos:.userInitiated)
     private var worker: DirectLinkProcess?
     private var checking = false
+
+    @MainActor func beginUpdateHandoff() async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            request(DirectRequest(op:"begin-update-handoff"),Bool.self) { continuation.resume(with:$0) }
+        }
+    }
+
+    @MainActor func endUpdateHandoff() async throws {
+        let _:Bool = try await withCheckedThrowingContinuation { continuation in
+            request(DirectRequest(op:"end-update-handoff"),Bool.self) { continuation.resume(with:$0) }
+        }
+    }
 
     private func request<Value: Decodable>(_ request: DirectRequest, _ type: Value.Type, completion: @escaping (Result<Value,Error>) -> Void) {
         queue.async {
@@ -156,21 +170,25 @@ final class DirectSession: ObservableObject {
             switch result {
             case .success(let status):
                 self.status = status
+                self.pairingAwaitingStatus = false
             case .failure:
                 if retry { self.refresh(link, retry:false, verifyPairing:verifyPairing) }
-                else { self.status = nil }
+                else { self.status = nil; self.pairingAwaitingStatus = false }
             }
         }
     }
 
     private func perform(_ request: DirectRequest, pending title: String, model: Model, done: (() -> Void)? = nil) {
-        guard pending == nil else { return }
+        guard pending == nil, !model.installingUpdate, model.installedUpdateVersion == nil else { return }
         model.notice = ""
         pending = title
+        pendingOperation = request.op
         self.request(request,String.self) { result in
             self.pending = nil
+            self.pendingOperation = nil
             switch result {
             case .success(let message):
+                if request.op == "pair" { self.pairingAwaitingStatus = true }
                 model.toast(message)
                 done?()
             case .failure(let error): model.toast(error.localizedDescription,error:true)
@@ -211,11 +229,12 @@ struct DirectLinkRows: View {
                 Text(status)
                     .foregroundStyle(deviceStatusColor(status))
                     .help(hint)
-                DeskAction(hasPairing ? "重新配对" : "USB 配对",icon:"link") { model.showDirectPairing() }
-                    .disabled(!model.ready || !model.link.usbConnected)
+                DeskAction(hasPairing ? "重新配对" : "USB 配对",icon:"link",loading:session.pendingOperation == "pair" || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true) { model.showDirectPairing() }
+                    .frame(width:100)
+                    .disabled(!model.ready || !model.link.usbConnected || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true)
                     .help(hint)
                 if hasPairing {
-                    DeskAction("解除配对",icon:"link.badge.minus",role:.destructive) { confirmingUnpair = true }
+                    DeskAction("解除配对",icon:"link.badge.minus",role:.destructive,loading:session.pendingOperation == "unpair") { confirmingUnpair = true }
                 }
             }
             if hasPairing && !model.link.usbConnected {

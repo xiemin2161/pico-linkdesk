@@ -17,7 +17,7 @@ import android.net.Uri;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -61,6 +61,23 @@ public final class MainActivity extends Activity {
         }
     };
     private TextView notice;
+    private final UpdateAction update = UpdateAction.INSTANCE;
+    private View updateButton;
+    private final UpdateAction.Observer updateObserver = new UpdateAction.Observer() {
+        @Override public void changed() {
+            updateButton.setEnabled(!update.busy());
+            updateButton.setContentDescription(update.description());
+            updateButton.invalidate();
+        }
+
+        @Override public void notice(String message) {
+            showNotice(message);
+        }
+
+        @Override public void install() {
+            installUpdate(MainActivity.this, MainActivity.this::showNotice);
+        }
+    };
     private boolean updatingSwitch;
     private final Runnable hideNotice = () -> notice.setVisibility(View.GONE);
 
@@ -99,7 +116,34 @@ public final class MainActivity extends Activity {
         headings.addView(title);
         TextView version = text("版本 " + CompanionUpdate.current(this), 13);
         version.setTextColor(0xff747b84);
-        add(headings, version, 0);
+        LinearLayout versionRow = new LinearLayout(this);
+        versionRow.setGravity(Gravity.CENTER_VERTICAL);
+        versionRow.addView(version);
+        UpdateGlyph glyph = new UpdateGlyph(this);
+        updateButton = new View(this) {
+            @Override protected void onDraw(android.graphics.Canvas canvas) {
+                int saved = canvas.save();
+                canvas.translate((getWidth() - dp(32)) / 2f, (getHeight() - dp(32)) / 2f);
+                glyph.draw(canvas, dp(32), update.available(), update.busy(), update.downloading(),
+                        update.startedAt(), android.os.SystemClock.uptimeMillis(), update.progress(), isPressed() ? ActionColors.PRESSED
+                                : isHovered() || isFocused() ? ActionColors.HOVERED : ActionColors.NORMAL);
+                canvas.restoreToCount(saved);
+                if (update.busy()) postInvalidateOnAnimation();
+            }
+
+            @Override protected void drawableStateChanged() {
+                super.drawableStateChanged();
+                invalidate();
+            }
+
+            @Override public CharSequence getAccessibilityClassName() {
+                return Button.class.getName();
+            }
+        };
+        updateButton.setFocusable(true);
+        updateButton.setOnClickListener(view -> update.click(this, updateObserver));
+        versionRow.addView(updateButton, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        headings.addView(versionRow);
         body.addView(header);
         separator(body, 24);
         section(body, "无线调试", "line_wireless");
@@ -193,6 +237,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        update.attach(updateObserver);
+        update.check(this, updateObserver, false);
         try {
             Wireless.resume(this);
         } catch (IllegalStateException error) {
@@ -205,6 +251,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        update.detach(updateObserver);
         directStatus.removeCallbacks(refresh);
         super.onPause();
     }
@@ -282,19 +329,16 @@ public final class MainActivity extends Activity {
         return page;
     }
 
-    private void footer(LinearLayout panel, String cancel, String confirm, Runnable accept) {
+    private void footer(LinearLayout panel, String cancel, String confirm, boolean danger, Runnable accept) {
         LinearLayout bar = new LinearLayout(this);
         Button back = button(cancel, this::closePage);
-        if (accept != null && !cancel.equals("返回列表")) {
-            back.setBackground(buttonBackground(false));
-            back.setTextColor(0xff0068da);
-        }
         bar.addView(back, new LinearLayout.LayoutParams(0, dp(46), 1));
         if (accept != null) {
             Button next = button(confirm, () -> {
                 accept.run();
                 if (panel == page) closePage();
             });
+            styleButton(next, danger);
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(46), 1);
             params.leftMargin = dp(12);
             bar.addView(next, params);
@@ -311,7 +355,7 @@ public final class MainActivity extends Activity {
         info.setPadding(0, dp(20), 0, dp(16));
         scroll.addView(info);
         panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        footer(panel, cancel, action, run);
+        footer(panel, cancel, action, icon.equals("trash") || icon.equals("unpair"), run);
     }
 
     private void filePage(String location, List<TransferFolder.Entry> files) {
@@ -374,8 +418,9 @@ public final class MainActivity extends Activity {
                         icon.setImageResource(iconId(kind));
                         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
                         icon.setPadding(dp(9), dp(9), dp(9), dp(9));
-                        icon.setColorFilter(kind.equals("trash") ? 0xffca3030 : 0xff0068da);
-                        icon.setBackground(new RippleDrawable(ColorStateList.valueOf(0x220068da), flatSurface(), null));
+                        boolean danger = kind.equals("trash");
+                        icon.setImageTintList(buttonInk(danger));
+                        icon.setBackground(buttonBackground(danger));
                         lift(icon);
                         row.addView(icon, new LinearLayout.LayoutParams(dp(44), dp(44)));
                     }
@@ -409,19 +454,18 @@ public final class MainActivity extends Activity {
             }
         });
         list.setOnItemClickListener((parent, view, position, id) -> openFile(files.get(position), false));
-        footer(panel, "返回", null, null);
+        footer(panel, "返回", null, false, null);
     }
 
     private Button button(String label, Runnable action) {
         Button button = new Button(this);
         button.setText(label);
         button.setTextSize(15);
-        button.setTextColor(Color.WHITE);
         button.setAllCaps(false);
         button.setMinHeight(dp(46));
         button.setMinimumHeight(dp(46));
         button.setPadding(dp(12), 0, dp(12), 0);
-        button.setBackground(buttonBackground(true));
+        styleButton(button, false);
         button.setOnClickListener(view -> action.run());
         lift(button);
         return button;
@@ -491,7 +535,7 @@ public final class MainActivity extends Activity {
         refreshComputerRows();
         scroll.addView(rows);
         panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        footer(panel, "返回", null, null);
+        footer(panel, "返回", null, false, null);
     }
 
     private void refreshComputerRows() {
@@ -530,9 +574,7 @@ public final class MainActivity extends Activity {
         directStatus.setText("等待连接".equals(state) ? "未连接" : state);
         directDetail.setText(paired ? (online ? "头显助手已连接电脑" : "头显助手尚未连接电脑") : "请在电脑上用 USB 配对这台头显。");
         setDot(directDot, online);
-        directAction.setBackground(buttonBackground(paired));
-        directAction.setTextColor(paired ? Color.WHITE : 0xff293039);
-        directAction.setCompoundDrawableTintList(ColorStateList.valueOf(directAction.getCurrentTextColor()));
+        styleButton(directAction, active);
         directAction.setText(active ? "断开连接" : "连接电脑");
         directAction.setEnabled(paired);
         forgetComputer.setEnabled(paired);
@@ -623,9 +665,7 @@ public final class MainActivity extends Activity {
         automaticRow.setEnabled(supported);
         wirelessAction.setEnabled(supported);
         wirelessAction.setText(enabled ? "关闭无线调试" : "立即开启");
-        wirelessAction.setBackground(buttonBackground(supported));
-        wirelessAction.setTextColor(supported ? Color.WHITE : 0xff293039);
-        wirelessAction.setCompoundDrawableTintList(ColorStateList.valueOf(wirelessAction.getCurrentTextColor()));
+        styleButton(wirelessAction, enabled && supported);
     }
 
     private int iconId(String name) {
@@ -708,26 +748,51 @@ public final class MainActivity extends Activity {
 
     private Button rowButton(String label, String icon, Runnable action) {
         Button result = button(label, action);
-        result.setTextColor(0xff293039);
         result.setMinHeight(dp(49));
         result.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        result.setPadding(0, 0, dp(4), 0);
+        result.setPadding(dp(12), 0, dp(12), 0);
         result.setCompoundDrawablePadding(dp(12));
-        android.graphics.drawable.Drawable drawable = roundGlyph(icon);
+        android.graphics.drawable.Drawable drawable = getDrawable(iconId(icon)).mutate();
+        drawable.setBounds(0, 0, dp(24), dp(24));
         android.graphics.drawable.Drawable chevron = getDrawable(iconId("chevron")).mutate();
-        chevron.setTint(0xffaeb4bb);
         chevron.setBounds(0, 0, dp(24), dp(24));
         result.setCompoundDrawables(drawable, null, chevron, null);
-        result.setBackground(new RippleDrawable(ColorStateList.valueOf(0x222982dc), flatSurface(), null));
         return result;
     }
 
-    private RippleDrawable buttonBackground(boolean primary) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(primary ? 0xff0068da : Color.WHITE);
-        shape.setCornerRadius(dp(8));
-        shape.setStroke(dp(1), primary ? 0xff0068da : 0xffd6d9dd);
-        return new RippleDrawable(ColorStateList.valueOf(primary ? 0x44ffffff : 0x222982dc), shape, null);
+    private static final int[][] BUTTON_STATES = {
+            {-android.R.attr.state_enabled}, {android.R.attr.state_pressed},
+            {android.R.attr.state_hovered}, {android.R.attr.state_focused}, {}
+    };
+    private static final int[] BUTTON_COLORS = {ActionColors.DISABLED, ActionColors.PRESSED,
+            ActionColors.HOVERED, ActionColors.HOVERED, ActionColors.NORMAL};
+
+    private void styleButton(Button button, boolean danger) {
+        if (Boolean.valueOf(danger).equals(button.getTag())) return;
+        button.setTag(danger);
+        ColorStateList ink = buttonInk(danger);
+        button.setTextColor(ink);
+        button.setCompoundDrawableTintList(ink);
+        button.setBackground(buttonBackground(danger));
+    }
+
+    private ColorStateList buttonInk(boolean danger) {
+        int[] colors = new int[BUTTON_COLORS.length];
+        for (int i = 0; i < colors.length; i++) colors[i] = ActionColors.ink(danger, BUTTON_COLORS[i]);
+        return new ColorStateList(BUTTON_STATES, colors);
+    }
+
+    private StateListDrawable buttonBackground(boolean danger) {
+        StateListDrawable states = new StateListDrawable();
+        for (int i = 0; i < BUTTON_STATES.length; i++) {
+            int state = BUTTON_COLORS[i];
+            GradientDrawable shape = new GradientDrawable();
+            shape.setColor(ActionColors.fill(danger, state));
+            shape.setCornerRadius(dp(8));
+            shape.setStroke(dp(1), ActionColors.border(danger, state));
+            states.addState(BUTTON_STATES[i], shape);
+        }
+        return states;
     }
 
     private TextView text(String value, int size) {

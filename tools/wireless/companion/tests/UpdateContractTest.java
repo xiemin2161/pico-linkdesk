@@ -33,7 +33,50 @@ public final class UpdateContractTest {
         release.put("assets", new JSONArray());
         assertNoHeadsetPackage(release);
         assert CompanionUpdate.select(release, "0.50.0") == null;
-        System.out.println("升级元数据回归通过");
+        assert CompanionUpdate.acceptedOffset(200, null, 42, 0, 42) == 0;
+        assert CompanionUpdate.acceptedOffset(200, null, 42, 20, 42) == 0;
+        assert CompanionUpdate.acceptedOffset(206, "bytes 20-41/42", 22, 20, 42) == 20;
+        assert CompanionUpdate.acceptedOffset(206, "bytes 20-41/42", -1, 20, 42) == 20;
+        assertInvalidRange(206, "bytes 0-21/42", 22);
+        assertInvalidRange(206, "bytes 20-41/43", 22);
+        assertInvalidRange(206, "bytes 20-41/42", 21);
+        assertInvalidRange(200, null, 41);
+        assertInvalidRange(416, "bytes */42", 0);
+        assert UpdateMotion.spatialOffset(0) == 26;
+        assert UpdateMotion.spatialOffset(225) == 13;
+        assert UpdateMotion.spatialOffset(450) == 0;
+        assert UpdateMotion.spatialOffset(1350) == 0;
+        assert UpdateMotion.spatialOffset(1575) == -13;
+        assert UpdateMotion.spatialOffset(1800) == 26;
+        assert UpdateMotion.spatialAngle(450) == 0;
+        assert UpdateMotion.spatialAngle(675) == Math.PI / 2;
+        assert UpdateMotion.spatialAngle(900) == Math.PI;
+        assert UpdateMotion.spatialAngle(1125) == Math.PI * 1.5;
+        assert UpdateMotion.spatialAngle(1350) == 0;
+        float[] near = new float[9];
+        float[] far = new float[9];
+        UpdateMotion.projectLayer(near, 0, 1, -1.8f);
+        UpdateMotion.projectLayer(far, 0, 1, 1.8f);
+        assert near[2] == -1.8f && far[2] == 1.8f; // Visible thickness at 90°.
+        assert near[4] == 1 && near[6] < 0; // Upright Y with perspective.
+        assert ActionColors.fill(false, ActionColors.NORMAL) == 0xffe4ecff;
+        assert ActionColors.fill(false, ActionColors.HOVERED) == 0xffd2e0ff;
+        assert ActionColors.fill(false, ActionColors.PRESSED) == 0xffbccfff;
+        assert ActionColors.border(false, ActionColors.NORMAL) == 0xffb9c9fa;
+        assert ActionColors.border(false, ActionColors.HOVERED) == 0xff96aef2;
+        assert ActionColors.border(false, ActionColors.PRESSED) == 0xff738fe5;
+        assert ActionColors.ink(false, ActionColors.NORMAL) == 0xff2549f8;
+        assert ActionColors.fill(true, ActionColors.HOVERED) == 0xfff9d8db;
+        assert ActionColors.fill(true, ActionColors.PRESSED) == 0xfff4c7cb;
+        assert ActionColors.fill(true, ActionColors.DISABLED) == ActionColors.fill(false, ActionColors.DISABLED);
+        System.out.println("升级元数据、断点续传、空间箭头关键帧及按钮颜色回归通过");
+    }
+
+    private static void assertInvalidRange(int status, String range, long length) throws Exception {
+        try {
+            CompanionUpdate.acceptedOffset(status, range, length, 20, 42);
+            throw new AssertionError("异常响应不得写入更新缓存");
+        } catch (IOException expected) { }
     }
 
     private static void assertNoHeadsetPackage(JSONObject release) throws Exception {

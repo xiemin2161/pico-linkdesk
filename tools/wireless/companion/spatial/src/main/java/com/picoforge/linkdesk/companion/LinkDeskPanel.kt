@@ -8,7 +8,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -41,6 +43,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -67,6 +72,14 @@ private val Blue = Color(0xFF0089FF)
 private val Divider = Color(0xFFD4D6D9)
 private val Disabled = Color(0xFF858B91)
 private val ControlShape = RoundedCornerShape(8.dp)
+private val LocalActionState = compositionLocalOf { ActionColors.NORMAL }
+
+@Composable
+private fun Modifier.actionSurface(shape: androidx.compose.ui.graphics.Shape, danger: Boolean = false): Modifier {
+    val state = LocalActionState.current
+    return background(Color(ActionColors.fill(danger, state)), shape)
+        .border(1.dp, Color(ActionColors.border(danger, state)), shape)
+}
 
 @Composable
 internal fun LinkDeskPanel(
@@ -89,16 +102,7 @@ internal fun LinkDeskPanel(
                     Label("VR LinkDesk 头显助手", 23, weight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Label("版本 " + app.currentVersion, 13, Secondary)
-                        val update = app.availableUpdate
-                        val action = if (update == null) "检查更新" else "更新到 " + update.version
-                        LiftedControl(
-                            Modifier.size(44.dp).semantics { contentDescription = action },
-                            enabled = !app.updateBusy,
-                            onClick = { if (update == null) app.checkUpdate(manual = true) else app.downloadUpdate() },
-                        ) { back, front ->
-                            RoundGlyph(if (update == null) R.drawable.refresh else R.drawable.line_download,
-                                enabled = !app.updateBusy, back = back, front = front)
-                        }
+                        UpdateButton(app.updateState, app::updateClicked)
                     }
                 }
             }
@@ -147,8 +151,8 @@ internal fun LinkDeskPanel(
                 Section("已配对设备（${state.computers.size} 台）", R.drawable.line_computer, compact = true)
                 LiftedControl(Modifier.size(44.dp).semantics { contentDescription = "头显助手连接说明" },
                     true, onClick = { app.helpOpen = true }) { back, front ->
-                    Box(back.size(30.dp).background(Color(0xFFEAF3FF), RoundedCornerShape(50)))
-                    Label("?", 18, Blue, FontWeight.SemiBold, front)
+                    Box(back.size(30.dp).actionSurface(CircleShape))
+                    Label("?", 18, Color(ActionColors.ink(false, LocalActionState.current)), FontWeight.SemiBold, front)
                 }
             }
             if (state.computers.isEmpty()) Label("请在电脑上用 USB 配对这台头显。", 15, Secondary)
@@ -193,12 +197,7 @@ private fun AssistantGuide(close: () -> Unit) {
             Label("用不到以上功能时，可以在头显上退出助手，无需让它一直在后台运行。", 15)
             Label("只要 USB 或 Wi-Fi 调试已连接，仍可在电脑上安装和卸载应用、管理文件、清理空间、截图和录屏。", 15, Secondary)
         }
-        LiftedControl(Modifier.fillMaxWidth().height(46.dp), true, onClick = close) { back, front ->
-            Box(back.fillMaxSize().background(Blue, ControlShape))
-            Box(front.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Label("知道了", 15, Color.White, FontWeight.Medium)
-            }
-        }
+        ActionButton("知道了", action = close)
     }
 }
 
@@ -242,22 +241,17 @@ private fun SwitchTrack(checked: Boolean, back: Modifier, front: Modifier) {
 }
 
 @Composable
-private fun ActionButton(title: String, icon: Int, enabled: Boolean,
-                         destructive: Boolean = icon == R.drawable.link_broken, action: () -> Unit) {
-    val ink = if (enabled) Color.White else Disabled
-    val fill = when {
-        !enabled -> Color(0xFFEEF1F5)
-        destructive -> Color(0xFFCF2335)
-        else -> Color(0xFF0068DA)
-    }
+private fun ActionButton(title: String, icon: Int? = null, enabled: Boolean = true,
+                         destructive: Boolean = icon == R.drawable.link_broken || icon == R.drawable.trash, action: () -> Unit) {
     LiftedControl(Modifier.fillMaxWidth().height(46.dp), enabled, onClick = action) { back, front ->
-        Box(back.fillMaxSize().background(fill, ControlShape))
+        val ink = Color(ActionColors.ink(destructive, LocalActionState.current))
+        Box(back.fillMaxSize().actionSurface(ControlShape, destructive))
         Row(
             front.fillMaxSize(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         ) {
-            ControlGlyph(icon, ink)
+            if (icon != null) ControlGlyph(icon, ink)
             Label(title, 15, ink, FontWeight.Medium)
         }
     }
@@ -280,15 +274,43 @@ private fun Label(
 }
 
 @Composable
+private fun UpdateButton(update: UpdateState, onClick: () -> Unit) {
+    val context = LocalContext.current
+    val glyph = remember(context) { UpdateGlyph(context) }
+    val frame = remember { mutableStateOf(android.os.SystemClock.uptimeMillis()) }
+    LaunchedEffect(update.busy) {
+        if (update.busy) while (true) withFrameNanos { frame.value = android.os.SystemClock.uptimeMillis() }
+    }
+    LiftedControl(
+        Modifier.size(44.dp).semantics { contentDescription = update.description },
+        enabled = !update.busy,
+        keepRaised = update.downloading,
+        onClick = onClick,
+    ) { back, front ->
+        val colorState = if (update.busy) ActionColors.NORMAL else LocalActionState.current
+        Canvas(back.size(32.dp)) {
+            val now = if (update.busy && update.progress < 0) frame.value else update.startedAt
+            drawIntoCanvas {
+                glyph.drawSpatialDisk(it.nativeCanvas, size.minDimension, update.busy,
+                    update.startedAt, now, update.progress, colorState)
+            }
+        }
+        Canvas(front.size(32.dp)) {
+            val now = if (update.downloading) frame.value else update.startedAt
+            drawIntoCanvas {
+                glyph.drawSpatialSymbol(it.nativeCanvas, size.minDimension, update.available,
+                    update.downloading, update.startedAt, now)
+            }
+        }
+    }
+}
+
+@Composable
 private fun RoundGlyph(icon: Int, enabled: Boolean = true, danger: Boolean = false,
                        back: Modifier = Modifier, front: Modifier = Modifier) {
-    val background = if (danger) Color(0xFFFFEEEE) else Color(0xFFEAF3FF)
-    val ink = when {
-        !enabled -> Disabled
-        danger -> Color(0xFFCA3030)
-        else -> Color(0xFF0068DA)
-    }
-    Box(back.size(32.dp).background(background, CircleShape))
+    val state = if (enabled) LocalActionState.current else ActionColors.DISABLED
+    val ink = Color(ActionColors.ink(danger, state))
+    Box(back.size(32.dp).actionSurface(CircleShape, danger))
     Box(front.size(32.dp), contentAlignment = Alignment.Center) {
         ControlGlyph(icon, ink)
     }
@@ -313,6 +335,7 @@ private fun LiftedControl(
     modifier: Modifier,
     enabled: Boolean,
     checked: Boolean? = null,
+    keepRaised: Boolean = false,
     onClick: () -> Unit,
     content: @Composable (Modifier, Modifier) -> Unit,
 ) {
@@ -330,9 +353,22 @@ private fun LiftedControl(
         target.toggleable(checked, input, null, enabled, Role.Switch) { onClick() }
     }
     Box(action, contentAlignment = Alignment.Center) {
-        RaisedPlanes(enabled && spatial, group, forceRaised, if (checked != null) 44 else 37, content)
+        val frontDepth = if (checked != null) 44 else 37
+        val actionState = when {
+            !enabled && !keepRaised -> ActionColors.DISABLED
+            pressed -> ActionColors.PRESSED
+            focused || hovered -> ActionColors.HOVERED
+            else -> ActionColors.NORMAL
+        }
+        CompositionLocalProvider(LocalActionState provides actionState) {
+            if (keepRaised && spatial) content(controlPlane(20), controlPlane(frontDepth))
+            else RaisedPlanes(enabled && spatial, group, forceRaised, frontDepth, content)
+        }
     }
 }
+
+private fun controlPlane(depth: Int): Modifier = if (depth == 0) Modifier
+    else Modifier.zOffset { depth.dp.toPx() }.clearAndSetSemantics {}
 
 // The stationary hit target controls both poses. No cross-fade: at an oblique
 // angle the two projections can be far enough apart to look like two controls.
@@ -345,8 +381,7 @@ private fun RaisedPlanes(spatial: Boolean, group: SpatialHoverEffectGroup, focus
     }
     val responder = remember(group) { group.behavior(SpatialHoverEffectGroup.Behavior.Responder) }
     fun plane(depth: Int): Modifier {
-        val base = if (depth == 0) Modifier else Modifier.zOffset { depth.dp.toPx() }.clearAndSetSemantics {}
-        return base.spatialHoverEffectGroup(responder).spatialHoverEffect { state ->
+        return controlPlane(depth).spatialHoverEffectGroup(responder).spatialHoverEffect { state ->
             animation(hoverTween(durationMillis = 0, delayMillis = 0)) {
                 alpha(if ((focused || state.isActive) == (depth > 0)) 1f else 0f)
             }
@@ -445,12 +480,7 @@ private fun TransferPage(app: SpatialApplication) {
             }
         }
         Spacer(Modifier.height(16.dp))
-        LiftedControl(Modifier.fillMaxWidth().height(46.dp), true, onClick = app::backFromFiles) { back, front ->
-            Box(back.fillMaxSize().background(Color(0xFF0068DA), ControlShape))
-            Box(front.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Label(if (selected == null) "返回" else "返回列表", 15, Color.White, FontWeight.Medium)
-            }
-        }
+        ActionButton(if (selected == null) "返回" else "返回列表", action = app::backFromFiles)
     }
 }
 
@@ -545,11 +575,7 @@ private fun EditComputerName(app: SpatialApplication) {
             app.saveName(peer, app.draftName.trim())
         }
         ActionButton("恢复默认名称", R.drawable.refresh, peer.hasAlias(app)) { app.saveName(peer, "") }
-        Box(Modifier.fillMaxWidth().height(46.dp).clickable { app.editing = null }) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Label("取消", 15, Blue, FontWeight.Medium)
-            }
-        }
+        ActionButton("取消") { app.editing = null }
     }
 }
 
@@ -573,12 +599,7 @@ private fun PairPage(app: SpatialApplication) {
         ActionButton(if (removing) "解除配对" else "同意配对",
             if (removing) R.drawable.link_broken else R.drawable.line_link, true) { app.confirmPairing(pending, removing) }
         Spacer(Modifier.height(12.dp))
-        LiftedControl(Modifier.fillMaxWidth().height(46.dp), true, onClick = app::cancelConfirmation) { back, front ->
-            Box(back.fillMaxSize().background(Color(0xFF0068DA), ControlShape))
-            Box(front.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Label(if (removing) "取消" else "拒绝", 15, Color.White, FontWeight.Medium)
-            }
-        }
+        ActionButton(if (removing) "取消" else "拒绝", action = app::cancelConfirmation)
     }
 }
 

@@ -314,6 +314,11 @@ private struct UpdateError: LocalizedError {
     var errorDescription: String? { reason }
 }
 
+private struct UpdateHandoffBlocked: LocalizedError {
+    let reason:String
+    var errorDescription:String? { reason }
+}
+
 struct MicrophoneDevice: Identifiable, Hashable {
     let id: AudioDeviceID
     let name: String
@@ -773,10 +778,20 @@ private struct LinkDeskUpdate {
         try helper.run()
     }
 
-    func download(in cache:URL, progress:@escaping @Sendable (Int64,Int64?) -> Void) async throws {
+    func download(in cache:URL, progress:@escaping @Sendable (Int64,Int64?) -> Void,
+                  fetch:@escaping @Sendable (URL,Set<String>,Int64,FileHandle,@escaping @Sendable (Int64,Int64?) -> Void) async throws -> Void = { url,hosts,limit,output,progress in
+                      _ = try await UpdateTransfer.fetch(url,hosts:hosts,limit:limit,output:output,progress:progress)
+                  }) async throws {
         let files = FileManager.default
         try files.createDirectory(at:cache,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-        let partial = cache.appendingPathComponent(digest + ".part")
+        let partial = cache.appendingPathComponent(version + "-" + digest + ".part")
+        let legacy = cache.appendingPathComponent(digest + ".part")
+        if !files.fileExists(atPath:partial.path),
+           let values = try? legacy.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+           values.isRegularFile == true, values.isSymbolicLink != true,
+           let length = values.fileSize, length <= size {
+            try? files.moveItem(at:legacy,to:partial)
+        }
         let fd = open(partial.path,O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,0o600)
         guard fd >= 0 else { throw UpdateError("无法写入更新缓存，请检查磁盘空间及权限。") }
         let output = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
@@ -788,7 +803,7 @@ private struct LinkDeskUpdate {
             progress(offset,size)
             if offset < size {
                 do {
-                    _ = try await UpdateTransfer.fetch(url,hosts:Self.assetHosts,limit:size,output:output,progress:progress)
+                    try await fetch(url,Self.assetHosts,size,output,progress)
                     try output.synchronize()
                 } catch let error as URLError {
                     if attempt == 2 { throw error }
@@ -807,7 +822,7 @@ private struct LinkDeskUpdate {
         throw UpdateError("下载中断，已保留进度。请再次点击更新。")
     }
 
-    func install(progress:@escaping @Sendable (Int64,Int64?) -> Void = { _,_ in }) async throws -> ManualInstall? {
+    func install(progress:@escaping @Sendable (Int64,Int64?) -> Void = { _,_ in }, authorizeHandoff:@escaping @Sendable () async throws -> Void) async throws -> ManualInstall? {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent("vr-linkdesk-\(UUID().uuidString)",isDirectory:true)
         try files.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
@@ -822,10 +837,9 @@ private struct LinkDeskUpdate {
         let cache = try files.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true)
             .appendingPathComponent("VR LinkDesk/Updates",isDirectory:true)
         try await download(in:cache,progress:progress)
-        let partial = cache.appendingPathComponent(digest + ".part")
+        let partial = cache.appendingPathComponent(version + "-" + digest + ".part")
         try files.copyItem(at:partial,to:image)
         try validateImage(image)
-        try? files.removeItem(at:partial)
         var disk: String?
         defer {
             if let disk { try? Self.diskImage(["detach",disk,"-quiet"],timeout:8) }
@@ -862,6 +876,7 @@ private struct LinkDeskUpdate {
         }
         let app = mount.appendingPathComponent(Self.appName,isDirectory:true)
         try verifyApp(app)
+        try await authorizeHandoff()
         do {
             try replaceApp(from:app,in:Self.installDirectory)
             return nil
@@ -1214,8 +1229,20 @@ final class Model: ObservableObject {
     }
 
     private var availableUpdate: LinkDeskUpdate?
+    private var updateHandoffHeld = false
     private var checkedOnStart = false
-    var canInstallUpdate: Bool { !working && jobs.isEmpty && !loadingApps && !polling && !readingInfo && busy.isEmpty && queued == nil }
+    func updateBlockReason(ignoreCurrentUpdate:Bool = false) -> String? {
+        if CaptureSection.blocksExit { return "截图、录屏或投屏任务尚未结束。" }
+        if converterUpdateBusy { return "overport 更新尚未结束。" }
+        if !cleaning.isEmpty && !["auto", "state"].contains(cleaning) { return "空间管理任务尚未结束。" }
+        if fileBusy { return "文件操作尚未结束。" }
+        if removing { return "卸载任务尚未结束。" }
+        if !jobs.isEmpty { return "安装队列尚未结束。" }
+        if pendingAction != nil { return "设备操作尚未结束。" }
+        if loadingApps || !busy.isEmpty || queued != nil { return "设备操作尚未结束。" }
+        if (!ignoreCurrentUpdate && installingUpdate) || installedUpdateVersion != nil { return "应用更新正在进行或等待重启。" }
+        return nil
+    }
 
     private(set) var updateAnimationStart = Date()
 
@@ -1524,8 +1551,14 @@ final class Model: ObservableObject {
         }
     }
 
-    func installUpdate() {
-        guard canInstallUpdate, !checkingUpdate, let update = availableUpdate else { return }
+    @MainActor func installUpdate(direct:DirectSession) {
+        guard !checkingUpdate, let update = availableUpdate else { return }
+        if let reason = direct.pending != nil ? "头显助手操作尚未结束。" : updateBlockReason() {
+            let record = beginRecordedTask("更新与设置","更新应用")
+            recordTaskStep(record,stage:"准备更新",state:"failed",code:"UPDATE_BLOCKED",message:reason,action:"请等待当前操作结束后重试。",terminal:true)
+            toast(reason + "请等待当前操作结束后重试。",error:true)
+            return
+        }
         updateAnimationStart = Date()
         installingUpdate = true
         updateProgress = nil
@@ -1542,11 +1575,25 @@ final class Model: ObservableObject {
             defer { installingUpdate = false; updateProgress = nil; updateProgressID = nil }
             do {
                 let manual = try await Task.detached(priority:.utility) {
-                    try await update.install { received,total in
+                    try await update.install(progress: { received,total in
                         DispatchQueue.main.async { reportProgress(received,total) }
-                    }
+                    }, authorizeHandoff: {
+                        guard try await direct.beginUpdateHandoff() else {
+                            throw UpdateHandoffBlocked(reason:"头显助手操作尚未结束。请等待当前操作结束后重试。")
+                        }
+                        try await MainActor.run {
+                            self.updateHandoffHeld = true
+                            if let reason = direct.pending != nil ? "头显助手操作尚未结束。" : self.updateBlockReason(ignoreCurrentUpdate:true) {
+                                throw UpdateHandoffBlocked(reason:reason + "请等待当前操作结束后重试。")
+                            }
+                        }
+                    })
                 }.value
                 if let manual {
+                    if updateHandoffHeld {
+                        do { try await direct.endUpdateHandoff(); updateHandoffHeld = false }
+                        catch { toast("无法恢复头显助手连接，请重新启动应用。",error:true) }
+                    }
                     recordTaskStep(record,stage:"安装更新",state:"succeeded",code:"UPDATE_MANUAL_REQUIRED",message:"安装包已准备好，等待手动安装。",action:"请退出应用后按提示安装。",terminal:true)
                     NSWorkspace.shared.activateFileViewerSelecting([manual.image])
                     toast("\(manual.reason)请退出 VR LinkDesk，在访达双击安装包，再将新版拖入「应用程序」。",error:true)
@@ -1564,13 +1611,19 @@ final class Model: ObservableObject {
                     }
                 }
             } catch {
+                if updateHandoffHeld {
+                    do { try await direct.endUpdateHandoff(); updateHandoffHeld = false }
+                    catch { toast("无法恢复头显助手连接，请重新启动应用。",error:true) }
+                }
                 let reason: String
-                if let network = error as? URLError {
+                if let blocked = error as? UpdateHandoffBlocked {
+                    reason = blocked.reason
+                } else if let network = error as? URLError {
                     reason = "下载连接失败（\(network.errorCode)），请检查网络后重试，已下载部分可续传。"
                 } else {
                     reason = (error as? UpdateError)?.reason ?? "更新文件处理失败（\((error as NSError).code)），请检查磁盘空间与安装权限。"
                 }
-                recordTaskStep(record,stage:"下载并安装",state:"failed",code:"UPDATE_INSTALL_FAILED",message:reason,action:"请根据提示重试。",terminal:true)
+                recordTaskStep(record,stage:error is UpdateHandoffBlocked ? "准备交接" : "下载并安装",state:"failed",code:error is UpdateHandoffBlocked ? "UPDATE_HANDOFF_BLOCKED" : "UPDATE_INSTALL_FAILED",message:reason,action:"请根据提示重试。",terminal:true)
                 toast(reason,error:true)
             }
         }
@@ -2120,6 +2173,7 @@ final class Model: ObservableObject {
     private var polling = false
     private var lastLinkObservation = ""
     private var queued: (op: String, token: String?, completed: ((Link) -> Void)?)?
+    var connectionOperation: String { queued?.op ?? busy }
     private var expiry: DispatchWorkItem?
     func toast(_ text: String, error: Bool = false, info: Bool = false) {
         informational = info
@@ -2377,15 +2431,14 @@ final class Model: ObservableObject {
                     self.link = current; self.ready = true
                     self.autoReconnectActive = current.autoActive == true
                     if changed { self.appsRequest = UUID(); if self.appsRequestTarget != nil { self.loadingApps = false }; self.appsRequestTarget = nil; self.appsLoadedFor = nil; self.invalidateDirectories(); self.apps = []; self.info = nil; self.report = nil; self.autoTarget = nil; self.storages = [StorageTarget(id:"internal",name:"内部存储",root:"/sdcard",kind:"internal",installLocation:1)]; self.selectedStorageID = "internal" }
-                    if changed, let target = current.target { self.preloadRoot(target) }
-                    self.readInfo()
-                    self.loadStorages()
+                    if changed, let target = current.target, !self.installingUpdate { self.preloadRoot(target) }
+                    if !self.installingUpdate { self.readInfo(); self.loadStorages() }
                     if !message.isEmpty && (op != "repair-companion" || problem || message == "已补装 VR LinkDesk 头显助手。") {
                         self.toast(message, error:problem)
                     }
                     if !problem { completed?(current) }
-                    if let target = current.target { self.cleanup("auto",target:target) }
-                    if changed && self.showingApps { self.loadApps() }
+                    if let target = current.target, !self.installingUpdate { self.cleanup("auto",target:target) }
+                    if changed && self.showingApps && !self.installingUpdate { self.loadApps() }
                 case .failure(let error):
                     self.ready = false
                     self.failedCompanionToken = nil
@@ -2606,7 +2659,7 @@ struct DevicePage: View {
 
     var body: some View {
         let s = model.link
-        let busy = !model.busy.isEmpty
+        let busy = !model.connectionOperation.isEmpty
         ScrollView {
             VStack(alignment:.leading,spacing:16) {
                 HStack {
@@ -2623,13 +2676,14 @@ struct DevicePage: View {
                     Spacer()
                     connectionState(s.wifiConnected)
                     DeskAction(s.wifiConnected ? "断开连接" : "连接",
-                               icon:s.wifiConnected ? "wifi.slash" : "link",prominent:!s.wifiConnected) {
+                               icon:s.wifiConnected ? "wifi.slash" : "link",prominent:!s.wifiConnected,
+                               loading:["on","connect","disconnect"].contains(model.connectionOperation)) {
                         if s.wifiConnected { model.perform("disconnect") }
                         else { model.perform(s.usb ? "on" : "connect") }
-                    }
+                    }.frame(width:98)
                     .disabled(busy || model.working || !model.ready || (!s.wifiConnected && !s.canConnect))
                     .help(s.wifiConnected ? "断开本机 Wi-Fi 调试连接" : "首次连接请先通过 USB 授权，仅在可信网络开启无线调试")
-                    DeskAction("关闭头显无线调试",icon:"power",role:.destructive) { confirmWirelessOff = true }
+                    DeskAction("关闭头显无线调试",icon:"power",role:.destructive,loading:model.connectionOperation == "off") { confirmWirelessOff = true }
                         .disabled(busy || model.working || !model.ready || (!s.online && !s.usb))
                     DeskAction(wirelessExpanded ? "收起" : "更多",icon:"ellipsis.circle") {
                         withAnimation(.easeInOut(duration:0.18)) { wirelessExpanded.toggle() }
@@ -2698,10 +2752,10 @@ private struct AutoReconnectRow: View {
             Text(s.autoEnabled == true ? "已开启" : "未开启")
                 .foregroundStyle(s.autoEnabled == true ? Color.green : Color.red)
             if s.autoEnabled == true {
-                DeskAction("关闭",icon:"power",role:.destructive) { model.perform("auto-off") }
+                DeskAction("关闭",icon:"power",role:.destructive,loading:model.connectionOperation == "auto-off") { model.perform("auto-off") }
                     .accessibilityLabel("关闭自动重连")
             }
-            DeskAction(s.autoEnabled == true ? "重新设置" : "设置",icon:"gearshape") {
+            DeskAction(s.autoEnabled == true ? "重新设置" : "设置",icon:"gearshape",loading:["auto-on","auto-later"].contains(model.connectionOperation)) {
                 model.showAutoSetup(includePairing:s.autoOffer == true && direct.status?.hasPairing == false)
             }
                 .accessibilityLabel("设置自动重连")
@@ -3762,7 +3816,7 @@ private struct CleanupPage: View {
                 ForEach([("明细","storage.details"), ("文件保护","storage.protect"),
                          ("回收站","storage.trash"), ("清理历史","storage.history"),
                          ("设置","storage.settings")], id: \.0) { item, icon in
-                    DeskAction(item,icon:icon,prominent:section == item) { section = item }
+                    DeskAction(item,icon:icon,prominent:section == item,selection:true) { section = item }
                         .accessibilityAddTraits(section == item ? .isSelected : [])
                         .disabled(model.report == nil && item != "文件保护")
                 }
@@ -3856,13 +3910,39 @@ struct DeskControlStyle: ButtonStyle {
     var prominent = false
     var round = false
     var expand = false
+    var selection = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.isFocused) private var focused
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         let destructive = configuration.role == .destructive
-        let ink = destructive ? Color.red : prominent ? Color.white : Color.primary
+        let ink = destructive ? Color.red : prominent ? (selection || !enabled ? Color.white : Color(red:37/255,green:73/255,blue:248/255)) : Color.primary
         let fill = destructive ? Color.red : Color.accentColor
+        let active = enabled && (hovering || configuration.isPressed)
+        let light = colorScheme == .light
+        let background:Color = {
+            if selection { return prominent ? fill : Color.secondary.opacity(0.10) }
+            if prominent && !destructive {
+                if !enabled { return fill }
+                if configuration.isPressed { return Color(red:188/255,green:207/255,blue:1) }
+                if hovering { return Color(red:210/255,green:224/255,blue:1) }
+                return Color(red:228/255,green:236/255,blue:1)
+            }
+            if destructive {
+                if active && light { return configuration.isPressed ? Color(red:244/255,green:199/255,blue:203/255) : Color(red:249/255,green:216/255,blue:219/255) }
+                return fill.opacity(active ? (configuration.isPressed ? 0.25 : 0.18) : 0.10)
+            }
+            if active && light { return configuration.isPressed ? Color(red:207/255,green:222/255,blue:255/255) : Color(red:224/255,green:235/255,blue:1) }
+            return Color.secondary.opacity(active ? (configuration.isPressed ? 0.22 : 0.16) : 0.10)
+        }()
+        let border:Color = {
+            guard prominent && !destructive && enabled && !selection else { return focused ? Color.accentColor : fill.opacity(destructive ? 0.24 : 0.16) }
+            if configuration.isPressed { return Color(red:115/255,green:143/255,blue:229/255) }
+            if hovering { return Color(red:150/255,green:174/255,blue:242/255) }
+            return Color(red:185/255,green:201/255,blue:250/255)
+        }()
         let shape = RoundedRectangle(cornerRadius:round ? Self.height / 2 : 7)
         return configuration.label
             .font(.system(size:13,weight:.medium))
@@ -3872,13 +3952,12 @@ struct DeskControlStyle: ButtonStyle {
             .frame(width:round ? Self.height : nil,height:Self.height)
             .frame(maxWidth:expand ? .infinity : nil)
             .foregroundStyle(ink)
-            .background(prominent && !destructive ? fill : destructive ? fill.opacity(0.10) :
-                        Color.secondary.opacity(0.10),in:shape)
-            .overlay(shape.strokeBorder(focused ? Color.accentColor : fill.opacity(destructive ? 0.24 : 0.16)))
+            .background(background,in:shape)
+            .overlay(shape.strokeBorder(border))
             .contentShape(shape)
-            .deskHover(radius:round ? Self.height / 2 : 7,
-                       tint:prominent && !destructive ? .black.opacity(0.13) : fill.opacity(0.12))
-            .opacity(!enabled ? 0.43 : configuration.isPressed ? 0.66 : 1)
+            .onHover { hovering = $0 }
+            .deskHover(radius:round ? Self.height / 2 : 7,tint:selection ? (prominent ? .black.opacity(0.13) : fill.opacity(0.12)) : .clear)
+            .opacity(!enabled ? 0.43 : selection && configuration.isPressed ? 0.66 : 1)
     }
 }
 
@@ -3903,21 +3982,32 @@ struct DeskAction: View {
     let icon: String?
     let role: ButtonRole?
     let prominent: Bool
+    let loading: Bool
+    let selection: Bool
     let action: () -> Void
 
     init(_ title: String, icon: String? = nil, role: ButtonRole? = nil,
-         prominent: Bool = false, action: @escaping () -> Void) {
+         prominent: Bool = false, loading:Bool = false, selection:Bool = false, action: @escaping () -> Void) {
         self.title = title
         self.icon = icon
         self.role = role
         self.prominent = prominent
+        self.loading = loading
+        self.selection = selection
         self.action = action
     }
 
     var body: some View {
         Button(role:role,action:action) {
-            if let icon { Label(title,deskImage:icon) } else { Text(title) }
-        }.buttonStyle(DeskControlStyle(prominent:prominent))
+            if let icon {
+                Label { Text(title) } icon: {
+                    ZStack {
+                        Image(deskName:icon).opacity(loading ? 0 : 1)
+                        if loading { ProgressView().controlSize(.small).scaleEffect(0.7) }
+                    }.frame(width:16,height:16)
+                }
+            } else { Text(title) }
+        }.buttonStyle(DeskControlStyle(prominent:prominent,selection:selection))
     }
 }
 
@@ -4268,10 +4358,22 @@ private struct Dashboard: View {
                         .background(.green.opacity(0.12),in:RoundedRectangle(cornerRadius:4))
                 }
                 Button {
-                    if model.updateVersion != nil { model.installUpdate() }
+                    if model.updateVersion != nil { model.installUpdate(direct:direct) }
                     else { model.checkForUpdate(manual:true) }
                 } label: {
-                    Image(deskName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up")
+                    Group {
+                        if model.installingUpdate {
+                            TimelineView(.animation) { context in
+                                let phase = context.date.timeIntervalSince(model.updateAnimationStart).truncatingRemainder(dividingBy:1.2) / 1.2
+                                ZStack {
+                                    Image(deskName:"arrow.up").offset(y:-32 * phase)
+                                    Image(deskName:"arrow.up").offset(y:32 - 32 * phase)
+                                }.frame(width:32,height:32).clipShape(Circle())
+                            }
+                        } else {
+                            Image(deskName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up")
+                        }
+                    }
                         .foregroundStyle(model.updateVersion == nil ? Color.primary : Color.accentColor)
                         .frame(width:32,height:32)
                         .background(Color.accentColor.opacity(0.09),in:Circle())
@@ -4281,8 +4383,7 @@ private struct Dashboard: View {
                 .overlay { if model.installingUpdate || model.checkingUpdate { UpdateProgressBorder(progress:model.updateProgress) } }
                 .help(action).accessibilityLabel(action)
                 .accessibilityValue(model.installingUpdate ? model.updateProgress.map { "下载进度 \(Int($0 * 100))%" } ?? "正在下载或验证" : "")
-                .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil ||
-                          (model.updateVersion != nil && !model.canInstallUpdate))
+                .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil)
             }
         }
     }

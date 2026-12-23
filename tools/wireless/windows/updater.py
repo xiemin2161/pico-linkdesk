@@ -115,16 +115,38 @@ def update_cache():
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VR LinkDesk" / "Updates"
 
 
+def is_link_or_junction(path):
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def verified_installer(path, update):
+    if is_link_or_junction(path) or not path.is_file() or path.stat().st_size != update.size:
+        return False
+    digest = sha256()
+    with path.open("rb") as source:
+        while block := source.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest() == update.digest
+
+
 def download(update, *, progress=None):
     cache = update_cache()
     partial = cache / (update.digest + ".part")
     try:
         cache.mkdir(parents=True, exist_ok=True)
-        if partial.is_symlink():
+        if is_link_or_junction(cache):
+            raise UpdateError("更新缓存路径无效。")
+        for directory in cache.glob("VR-LinkDesk-Update-*"):
+            if is_link_or_junction(directory) or not directory.is_dir():
+                continue
+            installer = directory / update.name
+            if verified_installer(installer, update):
+                return installer
+        if is_link_or_junction(partial):
             raise UpdateError("更新缓存路径无效。")
         with partial.open("a+b") as output:
             offset = output.seek(0, 2)
-            if offset > update.size:
+            if offset > update.size or (offset == update.size and not verified_installer(partial, update)):
                 output.truncate(0)
                 offset = output.seek(0)
             if offset < update.size:
@@ -172,6 +194,12 @@ def discard(installer):
         pass
 
 
-def launch(installer):
+def launch(installer, update):
+    installer = Path(installer)
+    cache = update_cache()
+    if (installer.parent.parent != cache or not installer.parent.name.startswith("VR-LinkDesk-Update-")
+            or installer.name != update.name or is_link_or_junction(cache)
+            or is_link_or_junction(installer.parent) or not verified_installer(installer, update)):
+        raise UpdateError("安装包已变化或缓存路径无效，请重新下载。")
     subprocess.Popen([str(installer), "/LINKDESKUPDATE"], cwd=installer.parent, creationflags=subprocess.CREATE_NO_WINDOW,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
