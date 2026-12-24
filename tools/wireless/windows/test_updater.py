@@ -35,6 +35,50 @@ class UpdateTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(updater.UpdateError):
                 updater.select_update(release(tag), "0.22.0")
 
+    def test_release_notes_newer_current_and_missing(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "CURRENT_RELEASE.txt"
+            path.write_text("- 功能：当前版本的变化。", encoding="utf-8")
+            update = updater.select_update(dict(release("v0.24.0"), body="- 新版内容\n- 第二行"), "0.23.0")
+            self.assertEqual(updater.release_notes("0.23.0", update, path),
+                             "v0.24.0\n• 新版内容\n• 第二行\n\nv0.23.0\n• 功能：当前版本的变化。")
+            self.assertEqual(updater.release_notes("0.24.0", update, path).count("v0.24.0"), 1)
+            path.unlink()
+            empty = updater.select_update(dict(release("v0.24.0"), body=None), "0.23.0")
+            self.assertEqual(updater.release_notes("0.23.0", empty, path),
+                             "v0.24.0\n暂无更新日志\n\nv0.23.0\n暂无更新日志")
+
+    def test_release_items_exclude_download_sections_and_footer(self):
+        body = """## VR LinkDesk 0.83.12
+### 更新下载与安装
+- 复用 SHA-256 匹配的**完整安装包**。
+- 阅读 [更新说明](https://example.com)。
+旧版请手动下载安装。
+请用 SHA256SUMS.txt 核对附件。签名说明。
+### 下载
+- 不显示安装包链接
+### 校验信息
+- 不显示哈希
+"""
+        self.assertEqual(updater.extract_release_items(body),
+                         "• 复用 SHA-256 匹配的完整安装包。\n• 阅读 更新说明。")
+        self.assertEqual(updater.extract_release_items(""), "")
+
+    def test_plain_numbered_and_continued_release_notes(self):
+        body = """### 新功能
+新增设备管理功能。
+1. 支持导入应用
+   继续说明导入后如何处理。
+2. 改进更新下载体验，包含 SHA-256 校验。
+### 下载地址
+1. 安装包链接
+### 修复
+修复连接中断问题。
+"""
+        self.assertEqual(updater.extract_release_items(body),
+                         "新增设备管理功能。\n• 支持导入应用\n继续说明导入后如何处理。\n"
+                         "• 改进更新下载体验，包含 SHA-256 校验。\n修复连接中断问题。")
+
     def test_requires_unique_exact_asset_with_trusted_metadata(self):
         for field, value in (("digest", None), ("digest", "sha256:" + "g" * 64),
                              ("size", 0), ("size", updater.MAX_INSTALLER + 1), ("size", True),

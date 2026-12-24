@@ -615,6 +615,7 @@ private struct LinkDeskUpdate {
         let tag_name: String
         let draft, prerelease: Bool
         let assets: [Asset]
+        let body: String?
     }
     private struct Asset: Decodable {
         let name, state: String
@@ -634,11 +635,36 @@ private struct LinkDeskUpdate {
     let url: URL
     let size: Int64
     let digest: String
+    var notes: String? = nil
 
     static func versionParts(_ value:String) -> [Int]? {
         guard value.range(of:"\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z",options:.regularExpression) != nil else { return nil }
         let parts = value.split(separator:".").compactMap { Int($0) }
         return parts.count == 3 ? parts : nil
+    }
+
+    static func displayNotes(_ body:String?) -> String? {
+        guard let body else { return nil }
+        var skipSection = false
+        var items:[String] = []
+        for line in body.components(separatedBy:.newlines) {
+            let trimmed = line.trimmingCharacters(in:.whitespacesAndNewlines)
+            if trimmed.hasPrefix("#") {
+                let title = trimmed.trimmingCharacters(in:CharacterSet(charactersIn:"# ")).lowercased()
+                skipSection = ["下载", "下载地址", "安装包", "文件下载", "校验", "校验信息", "sha256", "sha-256", "checksums", "downloads", "assets"].contains(title)
+                continue
+            }
+            guard !skipSection, !trimmed.isEmpty else { continue }
+            let isItem = trimmed.range(of:"^(?:[-*+]|[0-9]+[.)])\\s+",options:.regularExpression) != nil
+            if !isItem && (trimmed.hasPrefix("旧版无法") || trimmed.hasPrefix("请用 SHA") || trimmed.hasPrefix("请勿绕过") || trimmed.contains("SHA256SUMS")) { continue }
+            var item = trimmed.replacingOccurrences(of:"^(?:[-*+]|[0-9]+[.)])\\s+",with:"",options:.regularExpression)
+            item = item.replacingOccurrences(of:"\\[([^\\]]+)\\]\\([^)]*\\)",with:"$1",options:.regularExpression)
+            item = item.replacingOccurrences(of:"[*`_]",with:"",options:.regularExpression)
+            guard !item.isEmpty else { continue }
+            if !isItem && line.first?.isWhitespace == true && !items.isEmpty { items[items.count - 1] += "\n" + item }
+            else { items.append((isItem ? "• " : "") + item) }
+        }
+        return items.isEmpty ? nil : items.joined(separator:"\n")
     }
 
     static func candidate(_ data:Data, current:String, converter:Bool = false) throws -> Self? {
@@ -656,7 +682,7 @@ private struct LinkDeskUpdate {
               digest.range(of:"\\Asha256:[0-9a-fA-F]{64}\\z",options:.regularExpression) != nil else {
             throw UpdateError("新版缺少可核验的 macOS 安装包或 SHA-256 校验值。")
         }
-        return Self(version:version,url:url,size:asset.size,digest:String(digest.dropFirst(7)).lowercased())
+        return Self(version:version,url:url,size:asset.size,digest:String(digest.dropFirst(7)).lowercased(),notes:displayNotes(release.body))
     }
 
     static func latest(current:String, converter:Bool = false) async throws -> Self? {
@@ -1070,6 +1096,7 @@ final class Model: ObservableObject {
     @Published private(set) var updateProgress: Double?
     private var updateProgressID: UUID?
     @Published private(set) var updateVersion: String?
+    @Published private(set) var updateNotes: String?
     @Published private(set) var installedUpdateVersion: String?
     @Published private(set) var recoveringMicrophone = false
     @Published private(set) var restartingWand = false
@@ -1542,6 +1569,7 @@ final class Model: ObservableObject {
                 let update = try await result
                 availableUpdate = update
                 updateVersion = update?.version
+                updateNotes = update?.notes
                 if let record { recordTaskStep(record,stage:"检查版本",state:"succeeded",code:"UPDATE_CHECKED",message:update == nil ? "当前已是最新版本。" : "发现可用更新。",terminal:true) }
                 if manual { toast(update.map { "发现新版本 v\($0.version)" } ?? "当前已是最新版本") }
             } catch {
@@ -2680,7 +2708,7 @@ struct DevicePage: View {
                                loading:["on","connect","disconnect"].contains(model.connectionOperation)) {
                         if s.wifiConnected { model.perform("disconnect") }
                         else { model.perform(s.usb ? "on" : "connect") }
-                    }.frame(width:98)
+                    }
                     .disabled(busy || model.working || !model.ready || (!s.wifiConnected && !s.canConnect))
                     .help(s.wifiConnected ? "断开本机 Wi-Fi 调试连接" : "首次连接请先通过 USB 授权，仅在可信网络开启无线调试")
                     DeskAction("关闭头显无线调试",icon:"power",role:.destructive,loading:model.connectionOperation == "off") { confirmWirelessOff = true }
@@ -4244,6 +4272,34 @@ private struct DeskWindowDrag: NSViewRepresentable {
     func updateNSView(_ view: Region, context: Context) {}
 }
 
+private struct ReleaseNotesView: View {
+    let current:String
+    let currentNotes:String
+    let latest:String?
+    let latestNotes:String?
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text("更新日志").font(.callout.weight(.medium))
+            ScrollView {
+                VStack(alignment:.leading,spacing:10) {
+                    if let latest = latest, latest != current {
+                        VStack(alignment:.leading,spacing:4) {
+                            Text("v\(latest)（待更新）").fontWeight(.medium)
+                            let notes = latestNotes?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+                            Text(notes.isEmpty ? "暂无更新日志" : notes).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                        }
+                    }
+                    VStack(alignment:.leading,spacing:4) {
+                        Text("v\(current)（当前版本）").fontWeight(.medium)
+                        Text(currentNotes).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            }.frame(maxHeight:160)
+        }.font(.callout).frame(maxWidth:.infinity,alignment:.leading)
+    }
+
+}
+
 private struct Dashboard: View {
     private enum StorageSection {
         case cleanup, deep
@@ -4386,6 +4442,15 @@ private struct Dashboard: View {
                 .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil)
             }
         }
+    }
+
+    private var releaseNotes: some View {
+        let current = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "开发版"
+        let resourceNotes = Bundle.main.url(forResource:"CURRENT_RELEASE",withExtension:"txt")
+            .flatMap { try? String(contentsOf:$0,encoding:.utf8) }?
+            .trimmingCharacters(in:.whitespacesAndNewlines)
+        let currentNotes = LinkDeskUpdate.displayNotes(resourceNotes) ?? "暂无更新日志"
+        return ReleaseNotesView(current:current,currentNotes:currentNotes,latest:model.updateVersion,latestNotes:model.updateNotes)
     }
 
     var body: some View {
@@ -4554,6 +4619,7 @@ private struct Dashboard: View {
                             }.onAppear { model.checkAccessibility() }
                             Section("关于 VR LinkDesk") {
                                 versionRow
+                                releaseNotes
                                 DeskAction("VR LinkDesk 官方主页",icon:"arrow.up.right.square") { NSWorkspace.shared.open(LinkDeskUpdate.homepage) }
                             }
                             Section("关于 overport") {

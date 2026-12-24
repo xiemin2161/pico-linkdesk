@@ -3548,6 +3548,12 @@ class Assistant(wx.Frame):
                                       if self.available_update else self.check_updates(manual=True))
         version_row.Add(self.check_update_button, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
         about.Add(version_row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(6))
+        self.release_notes = wx.TextCtrl(box, value=updater.release_notes(self.current_version),
+                                         style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_NONE)
+        self.release_notes.SetName("更新日志")
+        self.release_notes.SetMinSize(dip((-1, 110)))
+        self.release_notes.SetBackgroundColour(box.GetBackgroundColour())
+        about.Add(self.release_notes, 0, wx.EXPAND | wx.BOTTOM, dip(8))
         about.Add(divider(box), 0, wx.EXPAND)
 
         def add_link(parent, layout, label, url):
@@ -6660,6 +6666,7 @@ class Assistant(wx.Frame):
         except Exception:
             error = "无法检测更新，请稍后重试。"
         available = self.available_update
+        self.release_notes.SetValue(updater.release_notes(self.current_version, available))
         action = f"更新至 v{available.version}" if available else "检测更新"
         self.update_badge.SetLabel(" " + action + " ")
         self.update_badge.Show(bool(available))

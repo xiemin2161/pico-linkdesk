@@ -33,6 +33,47 @@ class Update:
     url: str
     size: int
     digest: str
+    notes: str = ""
+
+
+def extract_release_items(body):
+    lines = []
+    skip = False
+    ignored = {"下载", "下载地址", "安装包", "文件下载", "校验", "校验信息",
+               "sha256", "sha-256", "checksums", "downloads", "assets"}
+    for line in body.splitlines():
+        heading = re.match(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if heading:
+            skip = heading.group(1).strip().lower() in ignored
+            continue
+        text = line.strip()
+        if skip or not text:
+            continue
+        if re.search(r"SHA256SUMS(?:\.txt)?|checksums?\.txt", text, re.I):
+            continue
+        if re.match(r"^(?:旧版.*(?:下载|安装)|请(?:先)?(?:下载|核对|校验)|请用\s*SHA|请勿绕过|Mac 包使用.*签名)", text, re.I):
+            continue
+        item = re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)(.+)$", text)
+        text = item.group(1) if item else text
+        text = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", text)
+        text = text.replace("**", "").replace("__", "").replace("`", "")
+        if not item and line[:1].isspace() and lines:
+            lines[-1] += "\n" + text
+        else:
+            lines.append(("• " if item else "") + text)
+    return "\n".join(lines)
+
+
+def release_notes(current, available=None, path=None):
+    try:
+        current_notes = (path or Path(__file__).with_name("CURRENT_RELEASE.txt")).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        current_notes = ""
+    sections = []
+    if available and available.version != current:
+        sections.append(f"v{available.version}\n{extract_release_items(available.notes) or '暂无更新日志'}")
+    sections.append(f"v{current}\n{extract_release_items(current_notes) or '暂无更新日志'}")
+    return "\n\n".join(sections)
 
 
 class TrustedRedirect(HTTPRedirectHandler):
@@ -96,7 +137,8 @@ def select_update(release, current):
         raise UpdateError("Windows 安装包的发布大小无效。")
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
         raise UpdateError("正式发布未提供有效的 SHA-256 校验值。")
-    return Update(version, name, url, size, digest[7:].lower())
+    return Update(version, name, url, size, digest[7:].lower(),
+                  release.get("body") if isinstance(release.get("body"), str) else "")
 
 
 def check_latest(current):

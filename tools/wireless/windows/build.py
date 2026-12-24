@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import zipfile
 
 src = Path(__file__).resolve().parent
@@ -19,6 +20,7 @@ work.mkdir(parents=True, exist_ok=True)
 (dist / "history").mkdir(parents=True, exist_ok=True)
 if (dist / name).exists():
     raise SystemExit("版本已打包，请先更新 VERSION。")
+current_release = subprocess.check_output([sys.executable, src.parent / "current_release.py"]).decode("utf-8")
 state = dict(taskId="win-pico", status="running", startedAtUtc=datetime.now(timezone.utc).isoformat())
 (work / "cleanup-state.json").write_text(json.dumps(state))
 
@@ -141,6 +143,7 @@ with zipfile.ZipFile(stage, "w", zipfile.ZIP_DEFLATED) as out:
     out.write(work/"AppIcon.iconset/icon_512x512@2x.png", "runtime/LinkDesk.png")
     out.write(src/"使用说明.txt", "使用说明.txt")
     out.write(src/"updater.py", "runtime/updater.py")
+    out.writestr("runtime/CURRENT_RELEASE.txt", current_release.encode("utf-8"))
     out.write(root / "LICENSE", "runtime/zxing_cpp-2.3.0.dist-info/LICENSE")
     for f in [root/"VERSION", src/"assistant.py", src/"start.py", root/"tools/deploy/wireless.py", root/"tools/deploy/direct_session.py", root/"tools/deploy/direct_link.py", root/"tools/deploy/desk.py", root/"tools/deploy/clipboard_image.py", root/"tools/deploy/device_files.py", root/"tools/deploy/cleanup.py", root/"tools/deploy/packages.py", root/"tools/deploy/openxr_port.py", root/"tools/deploy/task_events.py", work/"catalog/linkdesk.jar", work/"catalog/android-notice.txt"]:
         out.write(f, "runtime/" + f.name)

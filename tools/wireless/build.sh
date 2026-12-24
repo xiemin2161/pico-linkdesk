@@ -39,6 +39,7 @@ trap 'if [[ -d "$app" ]]; then mv "$app" "$stage/verified-payload"; fi' EXIT
 mkdir -p "$app/Contents/"{MacOS,Resources} "$stage/AppIcon.iconset"
 cp -R tools/wireless/images "$app/Contents/Resources/"
 resources="$app/Contents/Resources"
+python3.12 -B tools/wireless/current_release.py > "$resources/CURRENT_RELEASE.txt"
 mkdir -p "$resources/PicoCast"
 ditto tools/wireless/pico-cast "$resources/PicoCast/component"
 ditto "$cast_runtime" "$resources/PicoCast/runtime"
