@@ -30,7 +30,7 @@ SHA-256：
 - Windows 安装包：4edb90f13f77ab357654f3c051b4767e52123b80ec319831a6b2b7f26671ff6c
 - 通用助手 APK：319bb424454e105f507e7c0f40fa0fafbed7b40afba858945e3d7baee250be71
 
-Mac DMG 使用 Apple Development 签名，未经 Apple 公证。Gatekeeper 可能阻止它在未信任该开发证书的 Mac 上启动。请保持系统安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+Mac DMG 使用 Apple Development 签名，未附 Apple 公证票据，公证状态尚未确认。Gatekeeper 可能阻止它在未信任该开发证书的 Mac 上启动。请保持系统安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 
 [查看完整更新日志](CHANGELOG.md) · [下载 SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.84.1/SHA256SUMS.txt)
 
