@@ -182,7 +182,25 @@ def connection_label(s):
     return "未连接"
 
 
+def headset_wireless_hint(state, direct):
+    target = state.get("token") if state.get("usb") or state.get("online") else None
+    if not (target and not state.get("wifiPairingRevoked") and direct.get("paired") and direct.get("online")
+            and not direct.get("awaitingConfirmation") and direct.get("headsetToken") == target):
+        direct = {}
+
+    def label(value):
+        return "已开启" if value is True else "已关闭" if value is False else "未知"
+
+    enabled = state.get("headsetWifiEnabled")
+    if not isinstance(enabled, bool):
+        enabled = direct.get("wirelessEnabled")
+    automatic = "不支持" if direct.get("wirelessSupported") is False else label(direct.get("wirelessAutomatic"))
+    return f"头显无线调试：{label(enabled)}，头显自动开启无线调试：{automatic}"
+
+
 def wifi_action(s):
+    if s.get("wifiPairingRevoked"):
+        return None
     if s.get("online"):
         return "disconnect"
     if s.get("usb"):
@@ -697,7 +715,7 @@ def scroll_contents(window, right=CONTENT_RIGHT):
 def action_style(label):
     names = {
         "关闭头显无线调试": "power", "VR LinkDesk 官方主页": "arrow.up.right.square", "查看 overport 项目与许可": "arrow.up.right.square", "设置": "gearshape", "复制地址": "doc.on.doc", "打开": "wifi", "断开": "wifi.slash", "解除配对": "link.badge.minus",
-        "连接": "link", "USB 配对": "link", "重新配对": "link", "移动": "folder.move", "复制": "doc.on.doc",
+        "连接": "link", "USB 配对": "link", "核验配对": "link", "移动": "folder.move", "复制": "doc.on.doc",
         "详情": "info.circle", "诊断": "stethoscope",
         "VR LinkDesk 文件夹": "tray", "根目录": "folder", "返回": "arrow.turn.up.left",
         "返回首页": "chevron.left", "排序": "arrow.up.arrow.down", "新建文件夹": "folder.badge.plus",
@@ -830,7 +848,7 @@ class DeviceStatusLabel(DeskLabel):
             return cls.negative
         if label in ("已连接", "已配对", "已开启", "USB 已连接", "Wi-Fi 已连接"):
             return "#138240"
-        if label in ("等待头显确认", "等待确认", "需要配对", "检查助手", "检测中"):
+        if label in ("等待头显确认", "等待确认", "待核验", "需要配对", "检查助手", "检测中"):
             return "#BC6500"
         return "#747478"
 
@@ -863,6 +881,7 @@ class ConnectionBadge(DeskLabel):
     def colors(text):
         return {"已配对": ("#E7F8EC", "#28B955"), "已连接": ("#E7F8EC", "#28B955"),
                   "检测中": ("#FFF2DD", "#EE8600"),
+                  "待核验": ("#FFF2DD", "#EE8600"),
                   "等待确认": ("#FFF2DD", "#EE8600"),
                   "检查助手": ("#FFF2DD", "#EE8600"),
                   "需要配对": ("#FFF2DD", "#EE8600")}.get(text, ("#FFEBEA", "#FF3B30"))
@@ -2989,7 +3008,6 @@ class Assistant(wx.Frame):
         self.pending_quiet_status = False
         self.quiet_status_action = None
         self.setup_pair_token = None
-        self.setup_pair_restored = False
         self.checked_companion_token = None
         self.checking_companion = False
         self.companion_check_failed = False
@@ -3215,7 +3233,7 @@ class Assistant(wx.Frame):
         self.offline.SetBackgroundColour("#FFFFFF")
         empty = wx.BoxSizer(wx.VERTICAL)
         empty.AddStretchSpacer()
-        mark = headset_mark(dip(52), "#EFEFF0", "#B8B8BA")
+        mark = artwork_bitmap("headset-offline.svg", dip(52))
         empty.Add(wx.StaticBitmap(self.offline, bitmap=mark), 0, wx.ALIGN_CENTER)
         prompt = DeskLabel(self.offline, label="请先连接头显")
         prompt.SetFont(desk_font(15, True))
@@ -3267,7 +3285,10 @@ class Assistant(wx.Frame):
         details.SetBackgroundColour("#FFFFFF")
         details_layout = wx.BoxSizer(wx.VERTICAL)
         details.SetSizer(details_layout)
-        # Keep the two rows at full size while their viewport slides open.
+        self.headset_wifi_hint = DeskLabel(details, label=headset_wireless_hint({}, {}),
+                                          style=wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE)
+        self.headset_wifi_hint.SetForegroundColour("#616165")
+        details_layout.Add(self.headset_wifi_hint, 0, wx.EXPAND | wx.TOP, dip(16))
         body.Add(self.wifi_clip, 0, wx.EXPAND)
         self.wifi_clip.Hide()
         self.wifi_expanded = False
@@ -4150,11 +4171,11 @@ class Assistant(wx.Frame):
             self.transfer_clipboard(token, False)
 
     def open_live_capture(self, event):
-        from cast_bridge import Receiver, cast_url, verified_address
+        from cast_bridge import Receiver, cast_addresses, cast_url
         if self.live_capture:
             self.live_capture.command("raise")
             return
-        address = verified_address(self.auto_status, self.direct_state)
+        address, fallback = cast_addresses(self.auto_status, self.direct_state)
         if not address:
             with wx.TextEntryDialog(self, "输入头显显示的局域网投屏地址，例如 192.168.1.8:3342/cast",
                                     "连接 PICO 实时画面") as dialog:
@@ -4170,7 +4191,7 @@ class Assistant(wx.Frame):
         task.emit("连接画面", "running", "CAST_CONNECT", "正在连接 PICO 视频投屏。")
         try:
             receiver = Receiver(address, self.media_folder,
-                                lambda source, action: wx.CallAfter(self.cast_event, source, action))
+                                lambda source, action: wx.CallAfter(self.cast_event, source, action), fallback=fallback)
         except (OSError, ValueError, KeyError):
             task.finish("failed", "CAST_START_FAILED", "视频接收器启动失败。")
             self.toast("视频接收器启动失败，请检查安装文件和本机存储权限。", True)
@@ -4178,10 +4199,12 @@ class Assistant(wx.Frame):
         self.live_capture = receiver
         receiver.tasks["cast"] = task
         self.toast("正在连接头显视频，请留意头显中的投屏确认提示。", info=True)
-        wx.CallLater(20000, self.cast_start_timeout, receiver)
+        wx.CallLater(30000, self.cast_start_timeout, receiver)
 
     def cast_start_timeout(self, receiver):
-        if self and self.live_capture is receiver and not receiver.ready and receiver.process.poll() is None:
+        if (self and self.live_capture is receiver and not receiver.ready and not receiver.exiting
+                and receiver.process.poll() is None):
+            receiver.start_timed_out = True
             receiver.process.terminate()
 
     def cast_event(self, receiver, action):
@@ -4192,18 +4215,51 @@ class Assistant(wx.Frame):
             receiver.ready = True
         elif action == "close":
             receiver.command("close")
-        elif action == "cast-release-unconfirmed":
-            self.toast("未能确认投屏已结束，请在头显中查看投屏状态。", True)
+        elif action == "cast-closing":
+            receiver.closing = True
+        elif action == "cast-interrupted" and (getattr(receiver, "closing", False) or receiver.exiting):
+            return
+        elif action == "cast-waiting":
+            if "cast" not in tasks:
+                tasks["cast"] = events.Task("截图、录屏与投屏", "实时画面连接")
+            tasks["cast"].emit("等待网页投屏", "running", "CAST_WAITING", "头显暂未接受网页连接，正在自动重连。",
+                               "如果画面打不开，请在头显端开启「投屏至网页」。")
+        elif fullmatch(r"cast-network:ERR_[A-Z0-9_]{1,64}", action):
+            code = action.partition(":")[2]
+            task = tasks.pop("cast", None) or events.Task("截图、录屏与投屏", "实时画面连接")
+            message, advice = {
+                "ERR_CONNECTION_REFUSED": ("头显拒绝网页连接，自动重连已超时。", "如果画面打不开，请在头显端开启「投屏至网页」。"),
+                "ERR_CAST_DECLINED": ("头显未接受投屏请求。", "请重试并留意头显中的确认提示。"),
+                "ERR_CAST_VIDEO_TIMEOUT": ("已打开投屏网页，但等待视频画面超时。", "请检查头显中的投屏确认提示。"),
+            }.get(code, (f"网页投屏连接失败（{code}）。", "请检查头显网页投屏服务、局域网和防火墙。"))
+            task.finish("failed", code, message, advice)
+        elif action == "cast-release-confirmed":
+            task = events.Task("截图、录屏与投屏", "退出实时画面")
+            task.finish(code="CAST_RELEASED", message="投屏网页已返回「建立投屏」页面。")
+        elif action.startswith("cast-release-unconfirmed"):
+            code, message = {
+                "control": ("CAST_RELEASE_CONTROL", "投屏网页未显示「结束投屏」按钮。"),
+                "dialog": ("CAST_RELEASE_DIALOG", "已点击「结束投屏」，网页未显示确认按钮。"),
+                "receipt": ("CAST_RELEASE_RECEIPT", "已请求结束投屏，尚未收到网页确认。"),
+            }.get(action.partition(":")[2], ("CAST_RELEASE_PAGE", "投屏网页不可用，无法确认结束状态。"))
+            advice = "请在头显中查看投屏状态。"
+            task = events.Task("截图、录屏与投屏", "退出实时画面")
+            task.finish("failed", code, message, advice)
+            self.toast(message + advice, True)
         elif action == "exited":
             self.live_capture = None
             failed = not receiver.ready or receiver.process.returncode != 0
             for key, task in tasks.items():
-                if key == "cast" and not failed:
+                if key == "cast" and getattr(receiver, "start_timed_out", False):
+                    task.finish("failed", "CAST_START_TIMEOUT", "视频接收器启动超时，尚未连接头显。")
+                elif key == "cast" and not failed:
                     task.finish("cancelled", "CAST_CANCELLED", "已停止等待头显画面。")
                 else:
                     task.finish("failed", "CAST_EXIT", "视频接收器已退出，操作未完成。")
             if receiver.exiting:
                 self.exit_application()
+            elif getattr(receiver, "start_timed_out", False):
+                self.toast("视频接收器启动超时，请重新打开实时画面。", True)
             elif failed:
                 self.toast("视频接收器异常退出，请重新打开实时画面。", True)
         else:
@@ -4216,7 +4272,9 @@ class Assistant(wx.Frame):
                 tasks[kind].emit(label, "running", "CAST_STARTED", label + "已开始。")
             elif state in ("playing", "saved", "interrupted", "failed"):
                 task = tasks.pop(kind, None) or events.Task("截图、录屏与投屏", label)
-                if state in ("interrupted", "failed"):
+                if kind == "cast" and state == "interrupted":
+                    task.finish("failed", "CAST_INTERRUPTED", "头显视频播放已中断。", "请检查头显投屏状态后重试。")
+                elif state in ("interrupted", "failed"):
                     task.finish("failed", "CAST_" + state.upper(), label + "未完成，请重试。")
                 elif state == "playing":
                     task.finish(code="CAST_PLAYING", message="已收到头显视频。")
@@ -4719,10 +4777,10 @@ class Assistant(wx.Frame):
 
     def show_assistant_guide(self, event):
         self.show_help_dialog("头显助手连接说明", (
-            "“未连接”表示已配对，但这台电脑还没与头显助手建立通信。只要 USB 或 Wi-Fi 调试已连接，仍可安装和卸载应用、管理文件、清理空间、截图和录屏。",
+            "“未连接”表示这台电脑还没与头显助手建立通信。“待核验”表示本机有配对记录，仍需头显确认。只要 USB 或 Wi-Fi 调试已连接，仍可安装和卸载应用、管理文件、清理空间、截图和录屏。",
             "以下操作需要头显助手通信",
-            "• 首次配对或重新配对时，在头显上确认连接。",
-            "• 在头显上切换“保持头显唤醒”，并在多台电脑间同步状态。",
+            "• 每台头显只配对一台电脑。更换电脑前，请在头显助手中解除原配对。",
+            "• 可在头显上切换“保持头显唤醒”。",
             "• 在头显上单独断开这台电脑的 Wi-Fi 调试。",
             "• 在头显上更新电脑名称、系统类型和 USB 调试状态。",
             "用不到以上功能时，可以在头显上退出助手，无需让它一直在后台运行。",
@@ -4884,7 +4942,7 @@ class Assistant(wx.Frame):
         page = self.book.GetSelection()
         devices = page == DEVICE_PAGE
         install = page == APPS_PAGE and self.app_tabs.GetSelection() == INSTALL_TAB
-        offline = not self.token and (page == SPACE_PAGE or (page == APPS_PAGE and not install))
+        offline = not self.token and (page in (FILES_PAGE, SPACE_PAGE) or (page == APPS_PAGE and not install))
         self.book.Show(not offline)
         self.offline.Show(offline)
         self.main_layout.Show(self.device_header, devices or install)
@@ -5566,7 +5624,7 @@ class Assistant(wx.Frame):
         self.file_empty.SetBackgroundColour("#FFFFFF")
         empty = wx.BoxSizer(wx.VERTICAL)
         empty.AddStretchSpacer()
-        self.empty_caption = DeskLabel(self.file_empty, label="")
+        self.empty_caption = DeskLabel(self.file_empty, label="此文件夹为空")
         self.empty_caption.SetFont(desk_font(15, True))
         self.empty_caption.SetForegroundColour("#747478")
         empty.Add(self.empty_caption, 0, wx.ALIGN_CENTER)
@@ -5633,12 +5691,11 @@ class Assistant(wx.Frame):
         self.file_upload.Enable(ready)
         self.file_mkdir.Enable(ready)
         self.file_hint.SetLabel("拖入本机文件或文件夹即可上传。拖动头显内的项目到文件夹即可移动" if connected else "")
-        empty = (not self.file_items and (not connected or ready)
+        empty = (not self.file_items and ready
                  and self.content_loading_page is not self.file_list.GetParent())
         self.file_empty.Show(empty)
         self.file_list.Show(not empty)
         if empty:
-            self.empty_caption.SetLabel("此文件夹为空" if ready else "请通过 USB 或无线调试连接头显")
             self.file_empty.Layout()
         self.file_count.SetLabel(f"{len(self.file_items)} 项" if ready else "")
         self.file_list.GetParent().Layout()
@@ -6928,7 +6985,7 @@ class Assistant(wx.Frame):
             button.Bind(wx.EVT_BUTTON, callback)
             button.Disable()
         self.direct_forget.Hide()
-        self.direct_pair_hint = self.device_hint(panel, body, "USB 连接时才能重新配对。")
+        self.direct_pair_hint = self.device_hint(panel, body, "请连接 USB 以核验配对。")
         self.direct_pair_hint.Hide()
         self.direct_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.refresh_shared_status, self.direct_timer)
@@ -6968,7 +7025,8 @@ class Assistant(wx.Frame):
             self.direct_status_pending = True
             state = self.auto_status
             args["usbToken"] = (state.get("autoToken") or state.get("token") or "") if state.get("usb") else ""
-            args["verifyPairing"] = self.current_pairing_needs_repair()
+            args["verifyPairing"] = self.current_pairing_needs_repair() or bool(self.setup_pair_token)
+            args["wifiVerificationPending"] = bool(state.get("wifiVerificationPending"))
             args["wirelessToken"] = (state.get("token") or "") if state.get("online") else ""
         else:
             self.direct_busy = True
@@ -7011,6 +7069,10 @@ class Assistant(wx.Frame):
             old = self.direct_state
             self.direct_state = result["data"] if result["ok"] else {}
             self.set_connection_loading(self.direct_pair, bool(self.direct_state.get("awaitingConfirmation")))
+            if (result["ok"] and old.get("awaitingConfirmation") and not self.direct_state.get("awaitingConfirmation")
+                    and not (self.direct_state.get("online") or self.direct_state.get("usbPairingVerified"))
+                    and not self.setup_pair_token and self.direct_state.get("pairingHint")):
+                self.toast(self.direct_state["pairingHint"], True)
             if any(old.get(k) != self.direct_state.get(k) for k in ("online", "awakeRevision", "headsetToken")):
                 if self.test_awake_future:
                     self.awake_refresh_pending = True
@@ -7023,6 +7085,8 @@ class Assistant(wx.Frame):
                     self.prefs.DeleteEntry(key)
                     self.prefs.Flush()
         if not result["ok"]:
+            if op == "pair":
+                self.setup_pair_token = None
             self.toast(result["error"], True)
         elif op != "status":
             if op == "unpair":
@@ -7030,6 +7094,7 @@ class Assistant(wx.Frame):
                 self.refresh_after_unpair()
             self.toast(result["data"])
         self.update_direct_pair_label()
+        self.update_headset_wireless_hint()
         self.device_scroller.Layout()
         self.device_scroller.FitInside()
         if op in ("pair", "unpair"):
@@ -7037,6 +7102,14 @@ class Assistant(wx.Frame):
         elif result["ok"]:
             self.finish_setup_pair()
             self.maybe_offer_first_setup()
+
+    def update_headset_wireless_hint(self):
+        hint = headset_wireless_hint(self.auto_status, self.direct_state)
+        self.headset_wifi_hint.SetLabel(hint)
+        self.headset_wifi_hint.SetToolTip(hint)
+        self.wifi_status.SetToolTip(hint)
+        self.off.SetToolTip(hint)
+        self.auto_label.SetToolTip("本机自动重连设置。" + hint)
 
     def current_pairing_needs_repair(self):
         status = self.auto_status
@@ -7047,15 +7120,19 @@ class Assistant(wx.Frame):
         state = self.direct_state
         current = self.auto_status.get("token") or self.auto_status.get("autoToken")
         other = bool(current and state.get("headsetToken") and current != state["headsetToken"])
+        revoked = bool(self.auto_status.get("wifiPairingRevoked"))
         awaiting = bool(state.get("awaitingConfirmation") and not other)
         needs_repair = self.current_pairing_needs_repair()
-        paired = bool(state.get("paired") and not other and not needs_repair and not awaiting)
-        has_pairing = bool(paired or awaiting or (needs_repair and state.get("paired") and not other))
+        paired = bool(state.get("paired") and not other and not revoked and not needs_repair and not awaiting)
+        has_pairing = bool(state.get("paired") and not other and not revoked and not awaiting)
         if not awaiting:
-            self.direct_pair.SetLabel("重新配对" if has_pairing else "USB 配对")
+            self.direct_pair.SetLabel("核验配对" if has_pairing else "USB 配对")
         usb = bool(self.auto_status.get("usb"))
         self.direct_pair.Enable(bool(usb and not self.direct_busy and not self.checking_companion and not awaiting))
-        self.direct_pair_hint.Show(bool(state.get("paired") and not other and not usb))
+        verified = (state.get("online") or (usb and state.get("usbPairingVerified"))
+                    or (current and current == state.get("headsetToken") and self.auto_status.get("pairingVerified")))
+        pending = paired and not verified
+        self.direct_pair_hint.Show(bool(pending and not usb))
         self.direct_forget.Show(has_pairing)
         self.direct_forget.Enable(has_pairing and not self.direct_busy)
         if not state:
@@ -7067,7 +7144,7 @@ class Assistant(wx.Frame):
         elif needs_repair:
             pair = "需要配对"
         else:
-            pair = "已配对" if paired else "未配对"
+            pair = "待核验" if pending else "已配对" if paired else "未配对"
         if self.checking_companion:
             assistant = "检查助手"
         elif self.companion_check_failed:
@@ -7080,7 +7157,9 @@ class Assistant(wx.Frame):
         self.assistant_status.SetLabel(assistant)
         self.pair_badge.SetLabel(pair)
         self.direct_pair_label.SetLabel(pair)
-        hint = "" if other else state.get("pairingHint") or ""
+        if self.auto_status.get("autoPending"):
+            self.auto_label.SetLabel("已开启" if pair == "已配对" else "待核验")
+        hint = (self.auto_status.get("hint") or "") if revoked else "" if other else state.get("pairingHint") or ""
         self.direct_pair_label.SetToolTip(hint)
         self.direct_pair.SetToolTip(hint)
         self.assistant_status.SetToolTip(hint)
@@ -7118,27 +7197,24 @@ class Assistant(wx.Frame):
 
     def finish_setup_pair(self):
         token = self.setup_pair_token
-        if not token or self.direct_busy or self.pending:
+        if not token or self.direct_busy or self.pending or self.direct_state.get("awaitingConfirmation"):
             return
         self.setup_pair_token = None
-        restore, self.setup_pair_restored = self.setup_pair_restored, False
         status = self.auto_status
-        if (not status.get("autoEnabled") or not status.get("autoAvailable")
-                or status.get("autoToken") != token):
-            self.toast("未能核对原 USB 头显，请重新连接后手动配对。", True)
+        state = self.direct_state
+        if (not status.get("autoAvailable") or status.get("autoToken") != token
+                or state.get("headsetToken") != token or not state.get("paired")
+                or not (state.get("online") or state.get("usbPairingVerified"))):
+            self.toast(state.get("pairingHint") or "未能确认头显配对，请重新连接 USB 后再试。", True)
             return
-        if not self.direct_state:
-            self.toast("未能读取配对状态，请稍后手动配对。", True)
-            return
-        if restore or not (self.direct_state.get("paired") or self.direct_state.get("awaitingConfirmation")):
-            self.direct_request("pair", token=token)
+        self.start("auto-on", auto_token=token)
 
     def companion_setup_copy(self, action):
         state = self.auto_status.get("companionState")
         if state == "ready":
             return action, ""
         if state == "update":
-            return "升级并" + action, "将通过 USB 升级 VR LinkDesk 头显助手，升级后可查看各台电脑的连接状态。\n\n"
+            return "升级并" + action, "将通过 USB 升级 VR LinkDesk 头显助手。\n\n"
         if state == "missing":
             return "安装并" + action, "将通过 USB 安装 VR LinkDesk 头显助手。\n\n"
         return "检查并继续", "将先检查 VR LinkDesk 头显助手的状态。\n\n"
@@ -7150,12 +7226,10 @@ class Assistant(wx.Frame):
             return
         if self.direct_busy or self.closing:
             return
-        replace = self.direct_state.get("paired") or self.direct_state.get("awaitingConfirmation")
-        action, setup_note = self.companion_setup_copy("配对")
+        action, setup_note = self.companion_setup_copy("核验配对" if self.direct_state.get("paired") else "配对")
         self.direct_timer.Stop()
         try:
-            with wx.MessageDialog(self, ("确认后将替换当前配对。\n\n" if replace else "") + setup_note +
-                                  "请在头显助手中核对电脑地址并确认配对。",
+            with wx.MessageDialog(self, setup_note + "如头显要求确认，请核对电脑地址后确认。",
                                   "电脑与头显配对？", wx.YES_NO | wx.NO_DEFAULT) as dlg:
                 dlg.SetYesNoLabels(action, "取消")
                 if dlg.ShowModal() == wx.ID_YES:
@@ -7170,12 +7244,12 @@ class Assistant(wx.Frame):
         if self.direct_busy or self.closing:
             return
         state = self.direct_state
-        if not (state.get("paired") or state.get("awaitingConfirmation")):
+        if not state.get("paired") or state.get("awaitingConfirmation"):
             return
         pairing = (state.get("headsetToken") or "", state.get("host") or "")
         self.direct_timer.Stop()
         try:
-            with wx.MessageDialog(self, "将断开这台头显的 Wi-Fi 调试连接，保留自动重连设置。解除后需通过 USB 重新配对。",
+            with wx.MessageDialog(self, "将解除头显与本机的配对，并断开本机的 Wi-Fi 调试。再次使用需通过 USB 配对。",
                                   "解除电脑与头显配对？", wx.YES_NO | wx.NO_DEFAULT) as dlg:
                 dlg.SetYesNoLabels("解除配对", "取消")
                 if dlg.ShowModal() == wx.ID_YES:
@@ -7205,8 +7279,8 @@ class Assistant(wx.Frame):
         self.poll.Stop()
         restore = self.current_pairing_needs_repair()
         first = first or ((status.get("autoOffer") or restore) and token not in self.auto_prompted)
-        pair = restore or bool(first and self.direct_state
-                    and not (self.direct_state.get("paired") or self.direct_state.get("awaitingConfirmation")))
+        pair = (restore or status.get("companionState") == "update"
+                or not (self.direct_state.get("paired") or self.direct_state.get("awaitingConfirmation")))
         if first:
             self.auto_prompted.add(token)
         action, setup_note = self.companion_setup_copy(
@@ -7217,9 +7291,8 @@ class Assistant(wx.Frame):
             "请在头显中按系统提示开启无线调试并完成系统调试授权。"
         )
         repair_note = "头显助手已补装，原有头显端配对需要重新建立。\n\n" if restore else ""
-        replace = "确认新的配对后，本机的原配对会被替换。" if pair and self.direct_state.get("paired") else ""
-        pairing = replace + "随后请在头显上核对电脑地址并确认配对。\n\n" if pair else ""
-        description = repair_note + setup_note + wireless + "\n\n" + pairing + "仅在可信网络使用。请保持电脑端运行，重启头显后请手动打开头显助手。"
+        pairing = "请先在头显上核对电脑地址并确认配对。\n\n" if pair else ""
+        description = repair_note + setup_note + pairing + wireless + "\n\n" + "仅在可信网络使用。请保持电脑端运行，重启头显后请手动打开头显助手。"
         title = "重新配对并开启无线调试自动重连？" if restore else "配对并开启无线调试自动重连？" if pair else "设置无线调试自动重连？"
         self.reconnect_prompt_open = True
         try:
@@ -7230,8 +7303,13 @@ class Assistant(wx.Frame):
         finally:
             self.reconnect_prompt_open = False
         if answer == wx.ID_YES:
-            self.setup_pair_restored = restore
-            self.start("auto-on", auto_token=token, pair_after_setup=pair)
+            if self.direct_state.get("awaitingConfirmation"):
+                self.setup_pair_token = token
+            elif pair:
+                self.setup_pair_token = token
+                self.direct_request("pair", token=token)
+            else:
+                self.start("auto-on", auto_token=token)
         elif first:
             self.start("auto-later", quiet=True, auto_token=token)
         else:
@@ -7275,7 +7353,7 @@ class Assistant(wx.Frame):
         else:
             self.start(quiet=True)
 
-    def start(self, mode="status", quiet=False, auto_token=None, pair_after_setup=False):
+    def start(self, mode="status", quiet=False, auto_token=None):
         connection_button = {"on": self.primary, "connect": self.primary, "disconnect": self.primary,
                              "off": self.off, "auto-on": self.auto_button, "auto-later": self.auto_button,
                              "auto-off": self.auto_stop}.get(mode)
@@ -7331,6 +7409,13 @@ class Assistant(wx.Frame):
                 status, message, failed = request(mode, auto_token)
             if failed and (task := events.current()):
                 task.finish("failed", "DEVICE_STATUS_FAILED", "未能读取头显状态。", "请检查调试服务和目标头显连接。")
+            elif mode == "status" and not quiet and status:
+                problem = next((step for step in status.get("connectionLog", []) if step["state"] == "failed"), None)
+                if problem:
+                    failed = True
+                    message = " ".join(filter(None, (problem["message"], problem["action"]))) or "连接检查失败，请查看日志。"
+                    if task := events.current():
+                        task.finish("failed", problem["code"], problem["message"], problem["action"])
             token = (status or {}).get("token")
             info, targets = {}, None
             if token:
@@ -7347,10 +7432,9 @@ class Assistant(wx.Frame):
         self.pending = (self.worker.submit(events.execute, "连接与配对", "刷新设备状态", read)
                         if mode == "status" and not quiet else self.worker.submit(read))
         self.pending.add_done_callback(lambda result: wx.CallAfter(
-            self.finish, result, quiet, auto_token if pair_after_setup else None,
-            auto_token if mode == "repair-companion" else None))
+            self.finish, result, quiet, auto_token if mode == "repair-companion" else None))
 
-    def finish(self, result, quiet, pair_token=None, companion_token=None):
+    def finish(self, result, quiet, companion_token=None):
         self.pending = None
         self.file_request = None
         self.clear_content_loading()
@@ -7470,6 +7554,8 @@ class Assistant(wx.Frame):
         for status, badge, connected in ((self.usb_status, self.usb_badge, usb),
                                          (self.wifi_status, self.wifi_badge, wifi)):
             label = "已连接" if connected else "未连接"
+            if status is self.wifi_status and state.get("wifiVerificationPending"):
+                label = "待核验"
             status.SetLabel(label)
             badge.SetLabel(label)
         usb_hint = ("USB 调试已授权。" if state.get("usb") else
@@ -7485,11 +7571,13 @@ class Assistant(wx.Frame):
             self.primary.SetBackgroundColour("#F4F4F5" if wifi else "#E4ECFF")
             self.primary.SetForegroundColour("#282828" if wifi else "#2549F8")
         self.primary.SetName(("断开" if wifi else "连接") + " Wi-Fi 无线调试")
-        wifi_hint = ("仅断开本机的 Wi-Fi 连接。" if wifi else
+        revoked = bool(state.get("wifiPairingRevoked"))
+        wifi_hint = (state.get("hint") or "请通过 USB 重新配对。" if revoked else
+                     "仅断开本机的 Wi-Fi 连接。" if wifi else
                      "请在可信网络中使用无线调试。" if action else
                      "请先用 USB 连接头显，并在头显内允许 USB 调试。")
         self.primary.SetToolTip(wifi_hint)
-        self.wifi_status.SetToolTip(wifi_hint)
+        self.update_headset_wireless_hint()
         self.primary.Enable(action is not None)
 
         endpoint = state.get("endpoint")
@@ -7503,12 +7591,13 @@ class Assistant(wx.Frame):
         self.address_source.SetLabel(source)
         self.address_source.GetParent().Layout()
         self.copy.Enable(bool(endpoint))
-        self.off.Enable(bool(wifi or usb))
+        self.off.Enable(bool(wifi or usb) and not revoked)
         auto_enabled = bool(state.get("autoEnabled"))
-        self.auto_label.SetLabel("已开启" if auto_enabled else "未开启")
+        self.auto_label.SetLabel("待核验" if state.get("autoPending") and self.direct_pair_label.GetLabel() != "已配对"
+                                 else "已开启" if auto_enabled else "未开启")
         self.auto_button.SetLabel("重新设置" if auto_enabled else "设置")
         self.auto_button.SetName(self.auto_button.GetLabel() + "无线调试自动重连")
-        self.auto_button.Enable(bool(s))
+        self.auto_button.Enable(bool(s) and not revoked)
         self.auto_stop.Show(auto_enabled)
         self.auto_stop.Enable(auto_enabled)
         self.auto_label.GetParent().Layout()
@@ -7530,11 +7619,6 @@ class Assistant(wx.Frame):
             self.update_waiting = False
             self.check_update_button.Enable()
             self.install_update(None)
-        if pair_token and not failed:
-            self.setup_pair_token = pair_token
-            self.finish_setup_pair()
-        elif pair_token:
-            self.setup_pair_restored = False
         if self.token and previous_token != self.token and not failed:
             self.cleanup.preload_root()
         if not self.maybe_check_companion():

@@ -80,6 +80,7 @@ final class PinnedConnection {
         connection.setReadTimeout(15000);
         connection.setRequestMethod(method);
         connection.setRequestProperty("Authorization", "Bearer " + pairing.token);
+        connection.setRequestProperty("X-LinkDesk-Pairing", "single");
         connection.setRequestProperty("Accept-Encoding", "identity");
         current.set(connection);
         if (closed) {

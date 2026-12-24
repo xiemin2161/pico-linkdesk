@@ -51,6 +51,8 @@ class WirelessSetupCapabilityTests(TestCase):
 
 class PairedTLSRecoveryTests(TestCase):
     def setUp(self):
+        self.enterContext(patch.object(wireless, "paired_peer", return_value={"headsetToken": TOKEN, "token": "b"*64}))
+        self.enterContext(patch.object(wireless, "pairing_status", return_value=1))
         self.folder = MagicMock()
         self.state = self.folder.__truediv__.return_value
         self.state.read_text.side_effect = FileNotFoundError()
@@ -434,7 +436,7 @@ class PairedTLSRecoveryTests(TestCase):
                  patch.object(wireless, "auto_route", side_effect=error), \
                  patch.object(wireless, "save_auto") as save, \
                  patch.object(wireless.time, "time", return_value=100):
-                status = wireless.run("status")
+                status = wireless.run("status", authenticated_peer=wireless.paired_peer())
             self.assertFalse(status["online"])
             self.assertIn("自动连接暂时失败", status["hint"])
             self.assertEqual(save.call_args.kwargs["retry_at"], 110)

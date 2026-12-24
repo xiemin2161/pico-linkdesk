@@ -82,12 +82,61 @@ class DirectLinkTests(unittest.TestCase):
             self.assertEqual((status, json.loads(body)), (200, {"ok": True}))
             action.assert_called_once_with()
 
+    def test_revocation_requires_current_bearer_and_stops_the_session(self):
+        def revoke(acknowledge):
+            self.bridge.revoke()
+            acknowledge()
+
+        self.bridge.revoke_action = revoke
+        self.poll()
+        path = "/v1/revoke-pairing"
+        self.assertEqual(self.request("POST", path, {}, token="c" * 64)[0], 401)
+        self.assertEqual(self.request("POST", path, {"other": True})[0], 400)
+        self.assertTrue(self.bridge.status()["online"])
+        for _ in range(2):
+            status, body = self.request("POST", path, {})
+            self.assertEqual((status, json.loads(body)), (200, {"ok": True}))
+        self.assertFalse(self.bridge.status()["online"])
+        self.assertEqual(self.request("POST", "/v1/poll", SHARED)[0], 401)
+
+    def test_single_pairing_listener_blocks_old_poll_but_accepts_revocation(self):
+        self.bridge.require_single_pairing = True
+        self.assertEqual(self.request("POST", "/v1/poll", SHARED)[0], 403)
+        self.assertFalse(self.bridge.status()["online"])
+        headers = {"X-LinkDesk-Pairing": "single"}
+        self.assertEqual(self.request("POST", "/v1/poll", SHARED, token="c" * 64, headers=headers)[0], 401)
+        self.assertEqual(self.request("POST", "/v1/poll", SHARED, headers=headers)[0], 200)
+        def revoke(acknowledge):
+            self.bridge.revoke()
+            acknowledge()
+        self.bridge.revoke_action = revoke
+        self.assertEqual(self.request("POST", "/v1/revoke-pairing", {})[0], 200)
+        self.assertFalse(self.bridge.status()["online"])
+
     def test_poll_usb_state_expires(self):
         with patch.object(direct_link, "monotonic", return_value=100):
             self.bridge.usb_seen = 90
             self.assertTrue(json.loads(self.request("POST", "/v1/poll", SHARED)[1])["usbConnected"])
         with patch.object(direct_link, "monotonic", return_value=106):
             self.assertFalse(json.loads(self.request("POST", "/v1/poll", SHARED)[1])["usbConnected"])
+
+    def test_wireless_settings_are_fresh_authenticated_booleans(self):
+        manifest = dict(SHARED, wirelessAutomatic=True, wirelessEnabled=False, wirelessSupported=True)
+        with patch.object(direct_link, "monotonic", return_value=100):
+            self.assertEqual(self.request("POST", "/v1/poll", manifest, token="c"*64)[0], 401)
+            self.assertNotIn("wirelessAutomatic", self.bridge.status())
+            self.poll(manifest)
+            state = self.bridge.status()
+            self.assertIs(state["wirelessAutomatic"], True)
+            self.assertIs(state["wirelessEnabled"], False)
+            self.assertIs(state["wirelessSupported"], True)
+        with patch.object(direct_link, "monotonic", return_value=101 + direct_link.ONLINE_SECONDS):
+            self.bridge.last_seen = direct_link.monotonic()
+            self.assertTrue(self.bridge.status()["online"])
+            self.assertNotIn("wirelessEnabled", self.bridge.status())
+        self.poll(dict(SHARED, wirelessAutomatic="false", wirelessEnabled=1))
+        self.assertTrue(self.bridge.status()["online"])
+        self.assertTrue(all(field not in self.bridge.status() for field in direct_link.HEADSET_WIRELESS_FIELDS))
 
     def test_awake_event_is_stable_until_next_change(self):
         self.poll()

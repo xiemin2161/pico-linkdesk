@@ -4,18 +4,44 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.os.SystemClock;
-import java.util.HashMap;
 
 public final class WirelessHeartbeat extends BroadcastReceiver {
-    // Receiver and Spatial panel both run on the main thread. Never persist across boots.
-    private static final HashMap<String, Long> contacts = new HashMap<>();
+    // Receiver and panel both run on the main thread. Never persist across boots.
+    private static String contactPin;
+    private static long lastContact;
 
     static volatile String awakeRevision = "";
 
     @Override public void onReceive(Context context, Intent intent) {
-        if ("com.picoforge.linkdesk.companion.PAIRING_CONFIRMATION".equals(intent.getAction())) {
+        String action = intent.getAction();
+        boolean release = "com.picoforge.linkdesk.companion.PAIRING_RELEASE".equals(action);
+        if (release || "com.picoforge.linkdesk.companion.PAIRING_STATUS".equals(action)) {
+            if (isOrderedBroadcast()) {
+                String pin = intent.getStringExtra("pin");
+                String nonce = intent.getStringExtra("nonce");
+                String proof = intent.getStringExtra("proof");
+                Pairing revoked;
+                int result;
+                synchronized (Pairing.class) {
+                    revoked = release ? Pairing.current(context) : null;
+                    result = release ? Pairing.releasePairing(context, pin, nonce, proof)
+                            : Pairing.pairingStatus(context, pin, nonce, proof);
+                    if (result != 0) setResultData(Pairing.revision(context));
+                    setResultCode(result);
+                }
+                if (revoked != null && result == 1) {
+                    clear(revoked.pin);
+                    DirectJob.stop(context, revoked);
+                    DirectJob.startRevocations(context);
+                }
+            }
+            return;
+        }
+        if ("com.picoforge.linkdesk.companion.PAIRING_CONFIRMATION".equals(action)) {
             if (isOrderedBroadcast() && Pairing.confirmsPairing(context, intent.getStringExtra("pin"),
-                    intent.getStringExtra("nonce"), intent.getStringExtra("proof"))) setResultCode(1);
+                    intent.getStringExtra("nonce"), intent.getStringExtra("proof"), intent.getStringExtra("host"))) {
+                setResultCode(1);
+            }
             return;
         }
         // Only invalidate cached state. Never take a setting value from a broadcast.
@@ -32,17 +58,19 @@ public final class WirelessHeartbeat extends BroadcastReceiver {
         if (!Pairing.acceptHeartbeat(context, pin, timestamp, online, proof,
                 intent.getStringExtra("computerName"), intent.getStringExtra("nameProof"))) return;
         if (online && Wireless.enabled(context)) {
-            contacts.put(pin, SystemClock.elapsedRealtime());
-        } else contacts.remove(pin);
+            contactPin = pin;
+            lastContact = SystemClock.elapsedRealtime();
+        } else clear(pin);
         if (isOrderedBroadcast()) setResultCode(1);
     }
 
-    static void clear(String pin) { contacts.remove(pin); }
-
-    static boolean connected(String pin) {
-        Long last = contacts.get(pin);
-        return last != null && SystemClock.elapsedRealtime() - last < 30_000;
+    static void clear(String pin) {
+        if (pin.equals(contactPin)) reset();
     }
 
-    static void reset() { contacts.clear(); }
+    static boolean connected(String pin) {
+        return pin.equals(contactPin) && SystemClock.elapsedRealtime() - lastContact < 30_000;
+    }
+
+    static void reset() { contactPin = null; }
 }

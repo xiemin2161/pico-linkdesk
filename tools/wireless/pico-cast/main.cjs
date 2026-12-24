@@ -13,7 +13,18 @@ let receiveState;
 let beforeClose;
 let requestClose = () => send('close');
 let current = {};
-const send = action => process.stdout.write(action + '\n');
+const windows = process.platform === 'win32';
+const control = windows ? require('node:net').createConnection({
+  host: '127.0.0.1', port: Number(process.env.LINKDESK_CAST_PORT)
+}) : null;
+if (control) {
+  control.on('error', () => quit(1));
+  control.on('close', () => quit());
+  control.write(process.env.LINKDESK_CAST_TOKEN + '\n');
+  delete process.env.LINKDESK_CAST_TOKEN;
+  delete process.env.LINKDESK_CAST_PORT;
+}
+const send = action => (control ?? process.stdout).write(action + '\n');
 
 async function quit(code = 0) {
   if (quitting) return;
@@ -55,18 +66,23 @@ app.on('before-quit', event => {
   }
 });
 
-const address = new URL(process.argv[2]);
-const profile = process.argv[3];
-const captures = process.argv[4];
-const octets = address.hostname.split('.').map(Number);
-const isPrivate = octets.length === 4 && (
-  octets[0] === 10 ||
-  (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
-  (octets[0] === 192 && octets[1] === 168));
-if (!isPrivate || !['http:', 'https:'].includes(address.protocol) || address.port !== '3342' ||
-    address.pathname !== '/cast' || address.username || address.password || address.search || address.hash) {
-  throw new Error('头显投屏地址无效。');
+const [target, profile, captures, fallback] = process.argv.slice(process.argv[2] === '--' ? 3 : 2);
+function castAddress(value) {
+  const address = new URL(value);
+  const octets = address.hostname.split('.').map(Number);
+  const isPrivate = octets.length === 4 && (
+    octets[0] === 10 ||
+    (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+    (octets[0] === 192 && octets[1] === 168));
+  if (!isPrivate || !['http:', 'https:'].includes(address.protocol) || address.port !== '3342' ||
+      address.pathname !== '/cast' || address.username || address.password || address.search || address.hash) {
+    throw new Error('头显投屏地址无效。');
+  }
+  return address;
 }
+const routes = [castAddress(target)];
+if (fallback && fallback !== target) routes.push(castAddress(fallback));
+let address = routes[0];
 app.setPath('userData', profile);
 app.setPath('sessionData', profile);
 app.setName('VR LinkDesk');
@@ -74,7 +90,7 @@ const controlsFile = join(__dirname, 'toolbar.html');
 const controlsURL = pathToFileURL(controlsFile).href;
 const releaseScript = readFileSync(join(__dirname, 'release-session.js'), 'utf8');
 
-const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const input = createInterface({ input: control ?? process.stdin, crlfDelay: Infinity });
 input.on('line', line => {
   let message;
   try {
@@ -103,6 +119,8 @@ app.whenReady().then(() => {
   castSession.setPermissionCheckHandler(() => false);
   castSession.setPermissionRequestHandler((_, _permission, allow) => allow(false));
   castSession.on('will-download', (event) => event.preventDefault());
+  // The validated private headset address is only reachable on the local network.
+  const directRoute = castSession.setProxy({ mode: 'direct' }).then(() => true, () => false);
   const view = new WebContentsView({ webPreferences: {
     ...preferences, session: castSession, autoplayPolicy: 'no-user-gesture-required'
   } });
@@ -271,7 +289,10 @@ app.whenReady().then(() => {
     clearInterval(drain);
     await recordingWork?.catch(() => {});
     await Promise.all([stopRecording(), screenshotWork]);
-    if (sessionPlayed) send(await releaseSession() ? 'cast-release-confirmed' : 'cast-release-unconfirmed');
+    if (sessionPlayed) {
+      const result = await releaseSession();
+      send(result === 'confirmed' ? 'cast-release-confirmed' : 'cast-release-unconfirmed:' + result);
+    }
   })();
   requestClose = async () => {
     if (askingToClose) return;
@@ -313,26 +334,49 @@ app.whenReady().then(() => {
   let lastFrame = 0;
   let lastCount = 0;
   let opened = 0;
+  let pageReady = false;
+  const webCastHint = '如果画面打不开，请在头显端开启「投屏至网页」。';
   let carriedVideo = false;
   let sessionPlayed = false;
   let videoStyle;
 
   async function releaseSession() {
-    if (browser.isDestroyed() || URL.parse(browser.getURL())?.origin !== address.origin) return false;
     covering = true;
     captureNotice = '';
     castNotice = '正在结束头显投屏…';
     castError = false;
     refreshNotice();
+    let phase = 'page';
+    let done = false;
     let deadline;
+    const finish = async () => {
+      if (videoStyle) await browser.removeInsertedCSS(videoStyle);
+      phase = 'control';
+      while (!done && !browser.isDestroyed()) {
+        // Navigation can replace the JS context while the confirmation is in flight.
+        // Keep the phase here so a fresh document never receives a second click.
+        if (URL.parse(browser.getURL())?.origin !== address.origin) return 'page';
+        try {
+          phase = await browser.executeJavaScriptInIsolatedWorld(47, [{
+            code: releaseScript + '(' + JSON.stringify(phase) + ')'
+          }]);
+          if (phase === 'confirmed') return phase;
+        } catch {
+          if (phase === 'control') return 'page';
+          phase = 'receipt';
+        }
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
+      return 'page';
+    };
     try {
-      return await Promise.race([(async () => {
-        if (videoStyle) await browser.removeInsertedCSS(videoStyle);
-        return browser.executeJavaScriptInIsolatedWorld(47, [{ code: releaseScript }]);
-      })(), new Promise(resolve => { deadline = setTimeout(() => resolve(false), 2200); })]);
+      return await Promise.race([finish(), new Promise(resolve => {
+        deadline = setTimeout(() => resolve(phase), 6500);
+      })]);
     } catch {
-      return false;
+      return 'page';
     } finally {
+      done = true;
       clearTimeout(deadline);
     }
   }
@@ -345,15 +389,16 @@ app.whenReady().then(() => {
     refreshNotice();
   }
 
-  async function interrupt(message) {
+  async function interrupt(message, reason = 'ERR_CAST_PAGE_FAILED') {
+    if (askingToClose || quitting || window.isDestroyed() || (!carriedVideo && !attemptInProgress)) return;
+    send(carriedVideo ? 'cast-interrupted' : 'cast-network:' + reason);
     carriedVideo = false;
-    send('cast-interrupted');
     failure(message);
     await recordingWork?.catch(() => {});
     await stopRecording();
   }
 
-  function connect() {
+  async function connect() {
     covering = true;
     pressed = false;
     carriedVideo = false;
@@ -362,15 +407,74 @@ app.whenReady().then(() => {
     attemptInProgress = true;
     castError = false;
     castNotice = '正在连接头显画面…';
+    pageReady = false;
     opened = Date.now();
     refreshNotice();
     if (videoStyle) {
       void browser.removeInsertedCSS(videoStyle).catch(() => {});
       videoStyle = undefined;
     }
-    browser.loadURL(address.href).catch(() => {
-      if (!window.isDestroyed()) failure('网页投屏连接失败。请在头显开启「投屏至网页」后重试。');
-    });
+    const attempt = opened;
+    const active = () => !quitting && !askingToClose && !window.isDestroyed() &&
+      attemptInProgress && opened === attempt;
+    if (!await directRoute) {
+      if (active()) {
+        failure('无法建立局域网直连，请检查电脑网络设置。');
+        send('cast-network:ERR_PROXY_CONFIGURATION_FAILED');
+      }
+      return;
+    }
+    let route = 0;
+    let refused = false;
+    while (active()) {
+      address = routes[route];
+      let deadline;
+      let timedOut = false;
+      try {
+        // Bound a stale route without a separate HTTP probe or duplicate cast request.
+        deadline = setTimeout(() => {
+          if (active() && !pressed) {
+            timedOut = true;
+            browser.stop();
+          }
+        }, routes.length > 1 ? 3500 : 6500);
+        await browser.loadURL(address.href);
+        if (active()) {
+          pageReady = true;
+          opened = Date.now();
+          castNotice = '正在连接头显画面…';
+          refreshNotice();
+        }
+        return;
+      } catch (error) {
+        if (!active() || pressed) return;
+        const code = timedOut ? 'ERR_TIMED_OUT' :
+          (/^ERR_[A-Z0-9_]+$/.test(error.code) ? error.code : 'ERR_FAILED');
+        const temporary = ['ERR_CONNECTION_REFUSED', 'ERR_CONNECTION_RESET', 'ERR_CONNECTION_CLOSED',
+          'ERR_CONNECTION_TIMED_OUT', 'ERR_ADDRESS_UNREACHABLE', 'ERR_NETWORK_CHANGED',
+          'ERR_TIMED_OUT', 'ERR_EMPTY_RESPONSE', 'ERR_INTERNET_DISCONNECTED'].includes(code);
+        if (!refused && code === 'ERR_CONNECTION_REFUSED') {
+          refused = true;
+          send('cast-waiting');
+        }
+        if (!temporary || Date.now() - opened >= (refused ? 120000 : 15000)) {
+          const detail = code === 'ERR_CONNECTION_REFUSED' ? webCastHint + '开启后请重试。' :
+            code.includes('TIMED_OUT') ? '连接头显超时，请检查局域网隔离和防火墙。' :
+            code === 'ERR_ADDRESS_UNREACHABLE' ? '无法访问头显地址，请检查电脑与头显是否在同一局域网。' :
+            '网页投屏连接失败，请检查电脑网络设置。';
+          failure(detail + '（' + code + '）');
+          send('cast-network:' + code);
+          return;
+        }
+        route = (route + 1) % routes.length;
+        castNotice = refused ? webCastHint + '正在自动重连…' :
+          route ? '正在通过同一头显的助手地址连接…' : '正在重新连接头显网页投屏…';
+        refreshNotice();
+        await new Promise(resolve => setTimeout(resolve, route ? 100 : refused ? 2000 : 800));
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
   }
 
   controls.on('did-finish-load', refreshNotice);
@@ -392,7 +496,7 @@ app.whenReady().then(() => {
   }).catch(failStartup);
   const waitingTimedOut = '等待投屏画面超时。若头显出现确认提示，请选择允许；也可重试。';
   probe = setInterval(async () => {
-    if (probing || browser.isDestroyed() || (!attemptInProgress && !carriedVideo)) return;
+    if (!pageReady || probing || askingToClose || quitting || browser.isDestroyed() || (!attemptInProgress && !carriedVideo)) return;
     probing = true;
     try {
       const observation = await browser.executeJavaScriptInIsolatedWorld(47, [{ code: `
@@ -416,7 +520,7 @@ app.whenReady().then(() => {
               return { requested: true };
             }
           }
-          return { waiting: Boolean(v?.getClientRects().length) };
+          return {};
         })()` }]);
       if (window.isDestroyed() || askingToClose || quitting) return;
       if (observation?.video) {
@@ -432,6 +536,7 @@ app.whenReady().then(() => {
             'visibility:visible!important;position:fixed!important;inset:0!important;width:100%!important;' +
             'height:100%!important;object-fit:contain!important;z-index:2147483647!important}'
           );
+          if (askingToClose || quitting || window.isDestroyed() || !attemptInProgress) return;
           covering = false;
           carriedVideo = true;
           send('cast-playing');
@@ -449,19 +554,19 @@ app.whenReady().then(() => {
           console.error('LinkDeskCastPlayback px=%s×%s seconds=%s frames=%s dropped=%s', ...observation.video);
         }
       } else if (observation?.declined) {
-        await interrupt('头显未接受投屏。请重试，若头显出现确认提示，再选择允许。');
+        await interrupt('头显未接受投屏。请重试，若头显出现确认提示，再选择允许。', 'ERR_CAST_DECLINED');
       } else if (observation?.requested && !pressed) {
         pressed = true;
         castNotice = '正在等待头显画面…';
         refreshNotice();
       } else if (attemptInProgress && Date.now() - opened > 45000) {
-        failure(waitingTimedOut);
-      } else if (carriedVideo && (!observation?.waiting || Date.now() - lastFrame > 5000)) {
+        await interrupt(waitingTimedOut, 'ERR_CAST_VIDEO_TIMEOUT');
+      } else if (carriedVideo && Date.now() - lastFrame > 5000) {
         await interrupt('投屏画面已中断，请重试。');
       }
     } catch {
       if (!window.isDestroyed() && attemptInProgress && Date.now() - opened > 45000) {
-        failure(waitingTimedOut);
+        await interrupt(waitingTimedOut, 'ERR_CAST_VIDEO_TIMEOUT');
       }
     } finally {
       probing = false;

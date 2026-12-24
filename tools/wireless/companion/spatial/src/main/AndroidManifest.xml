@@ -18,7 +18,7 @@
             </intent-filter>
             <meta-data android:name="pico.spatial.windowcontainer.id" android:value="LinkDeskPanel" />
             <meta-data android:name="pico.spatial.windowcontainer.style" android:value="1" />
-            <meta-data android:name="pico.spatial.windowcontainer.defaultsize" android:value="430x850" />
+            <meta-data android:name="pico.spatial.windowcontainer.defaultsize" android:value="430x810" />
             <meta-data android:name="pico.spatial.windowcontainer.defaultsize.unit" android:value="dp" />
             <meta-data android:name="pico.spatial.windowcontainer.resizetype" android:value="2" />
             <meta-data android:name="pico.spatial.windowcontainer.resizerestriction" android:value="1" />

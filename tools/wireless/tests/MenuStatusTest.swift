@@ -15,7 +15,7 @@ import Combine
             (nil,false,false,false,false,false,false,"检测中","检测中"),
             (false,false,false,false,false,false,false,"未配对","未配对"),
             (false,false,true,false,false,false,false,"等待确认","等待确认"),
-            (true,false,false,false,false,false,false,"已配对","未连接"),
+            (true,false,false,false,false,false,false,"待核验","未连接"),
             (true,true,false,false,false,false,false,"已配对","已连接"),
             (true,true,false,true,false,false,false,"未配对","未配对"),
             (true,true,false,false,true,false,false,"需要配对","需要配对"),
@@ -29,6 +29,12 @@ import Combine
             let labels = DirectSession.labels(state,other:other,repair:repair,checkingHelper:checking,failed:failed)
             precondition(labels == (pair,helper))
             print(pair,helper)
+        }
+        let saved = DirectSession.Status(awakeRevision:nil,paired:true,online:false,host:"",
+            awaitingConfirmation:false,usbPairingVerified:true,pairingHint:nil,headsetToken:"A",headsetAddress:nil)
+        for (usb, wifi, expected) in [(true,false,"已配对"),(false,false,"待核验"),(false,true,"已配对")] {
+            precondition(DirectSession.labels(saved,other:false,repair:false,checkingHelper:false,failed:false,
+                                               linkVerified:wifi,usbConnected:usb).pair == expected)
         }
         for (usb,wifi,valid) in [(false,false,true),(false,true,true),(true,true,true),
                                  (true,false,true),(false,false,true),(true,false,true),

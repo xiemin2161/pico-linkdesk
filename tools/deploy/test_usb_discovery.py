@@ -78,10 +78,18 @@ class UsbDiscoveryTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.route({5037: [[DEVICE, "device", "usb:1"], ["other", "device"]]})
 
+    def test_dash_d_ambiguity_does_not_assert_multiple_physical_usb_devices(self):
+        def failed(*_args):
+            raise subprocess.CalledProcessError(1, "adb", stderr=b"error: more than one device/emulator")
+        with self.assertRaises(RuntimeError) as error:
+            self.route({5037: [[DEVICE, "device"]]}, via=failed)
+        self.assertEqual(wireless.usb_diagnostic(str(error.exception))[0], "USB_SELECTION_UNCERTAIN")
+
     def test_network_transports_do_not_count_as_usb(self):
         self.assertEqual(self.route({5037: [[DEVICE, "device", "usb:1"],
                                              ["192.168.1.8:5555", "device"],
-                                             ["adb-some._adb-tls-connect._tcp", "device"]]}),
+                                             ["adb-some._adb-tls-connect._tcp", "device"],
+                                             ["adb-some._adb-tls-connect._tcp.local.", "device"]]}),
                          (TOKEN, "B3110", 5037, DEVICE))
 
     def test_unresponsive_server_does_not_hide_other_route(self):

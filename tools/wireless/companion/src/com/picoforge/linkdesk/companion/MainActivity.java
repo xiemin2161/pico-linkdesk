@@ -32,9 +32,7 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import java.io.IOException;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Locale;
 
 public final class MainActivity extends Activity {
@@ -49,14 +47,13 @@ public final class MainActivity extends Activity {
     private TextView directDetail;
     private View directDot;
     private Button directAction;
-    private Button forgetComputer;
-    private LinearLayout computerListPage;
-    private final Map<Pairing, Button> computerRows = new LinkedHashMap<>();
+    private Button pairedComputer;
+    private LinearLayout pairingPage;
+    private Pairing pairingCandidate;
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             refreshWireless();
             refreshDirectStatus();
-            if (page != null && page == computerListPage) refreshComputerRows();
             directStatus.postDelayed(this, 2000);
         }
     };
@@ -79,6 +76,7 @@ public final class MainActivity extends Activity {
         }
     };
     private boolean updatingSwitch;
+    private boolean wirelessRequestedInNewIntent;
     private final Runnable hideNotice = () -> notice.setVisibility(View.GONE);
 
     @Override
@@ -147,7 +145,7 @@ public final class MainActivity extends Activity {
         body.addView(header);
         separator(body, 24);
         section(body, "无线调试", "line_wireless");
-        add(body, statusRow(true), 16);
+        add(body, statusRow(true), 10);
         automatic = new Switch(this);
         automatic.setContentDescription("自动开启无线调试");
         automatic.setTextColor(Color.rgb(26, 41, 62));
@@ -172,7 +170,7 @@ public final class MainActivity extends Activity {
         });
         automaticRow = new LinearLayout(this);
         automaticRow.setGravity(Gravity.CENTER_VERTICAL);
-        automaticRow.setMinimumHeight(dp(76));
+        automaticRow.setMinimumHeight(dp(68));
         LinearLayout autoLabels = new LinearLayout(this);
         autoLabels.setOrientation(LinearLayout.VERTICAL);
         TextView autoTitle = text("自动开启无线调试", 16);
@@ -185,12 +183,12 @@ public final class MainActivity extends Activity {
         automaticRow.addView(automatic, new LinearLayout.LayoutParams(-2, -2));
         automaticRow.setOnClickListener(view -> { if (automatic.isEnabled()) automatic.toggle(); });
         lift(automaticRow);
-        add(body, automaticRow, 12);
+        add(body, automaticRow, 6);
         wirelessAction = button("立即开启", () -> {
             try {
                 boolean enabled = Wireless.enabled(this);
                 Wireless.setEnabled(this, !enabled);
-                showNotice(enabled ? "无线调试已关闭。" : "无线调试已开启。");
+                showNotice(enabled ? "无线调试已关闭。" : "已请求开启无线调试，请按头显系统提示允许当前 Wi-Fi 网络。");
             } catch (IllegalStateException error) {
                 showNotice(error.getMessage());
             }
@@ -212,8 +210,8 @@ public final class MainActivity extends Activity {
         guide.setLineSpacing(dp(4), 1f);
         add(body, guide, 8);
         add(body, rowButton("打开 VR LinkDesk 文件夹", "line_folder", this::showFiles), 0);
-        forgetComputer = rowButton("已配对电脑", "line_computer", this::forgetComputer);
-        add(body, forgetComputer, 0);
+        pairedComputer = rowButton("已配对电脑", "line_computer", this::showComputer);
+        add(body, pairedComputer, 0);
 
         notice = text("", 15);
         notice.setPadding(dp(16), dp(12), dp(16), dp(12));
@@ -239,11 +237,8 @@ public final class MainActivity extends Activity {
         super.onResume();
         update.attach(updateObserver);
         update.check(this, updateObserver, false);
-        try {
-            Wireless.resume(this);
-        } catch (IllegalStateException error) {
-            showNotice(error.getMessage());
-        }
+        if (wirelessRequestedInNewIntent) wirelessRequestedInNewIntent = false;
+        else resumeWireless();
         directStatus.removeCallbacks(refresh);
         directStatus.post(refresh);
         DirectJob.resume(this);
@@ -262,6 +257,17 @@ public final class MainActivity extends Activity {
         setIntent(intent);
         offerPairing(intent);
         spatialAction(intent);
+        wirelessRequestedInNewIntent = true;
+        resumeWireless();
+    }
+
+    private void resumeWireless() {
+        try {
+            Wireless.resume(this);
+        } catch (IllegalStateException error) {
+            showNotice(error.getMessage());
+        }
+        refreshWireless();
     }
 
     private ObjectAnimator depth(float z, int duration) {
@@ -294,9 +300,17 @@ public final class MainActivity extends Activity {
     private LinearLayout page;
     private int fileRequest;
 
+    private void detachPage() {
+        if (page == pairingPage) {
+            pairingPage = null;
+            pairingCandidate = null;
+        }
+        if (page != null) root.removeView(page);
+    }
+
     private void closePage() {
         fileRequest++;
-        if (page != null) root.removeView(page);
+        detachPage();
         if (previousList != null) {
             page = previousList;
             previousList = null;
@@ -315,7 +329,7 @@ public final class MainActivity extends Activity {
 
     private LinearLayout page(String icon, String title) {
         fileRequest++;
-        if (page != null) root.removeView(page);
+        detachPage();
         previousList = null;
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -331,10 +345,13 @@ public final class MainActivity extends Activity {
 
     private void footer(LinearLayout panel, String cancel, String confirm, boolean danger, Runnable accept) {
         LinearLayout bar = new LinearLayout(this);
-        Button back = button(cancel, this::closePage);
+        Button back = button(cancel, () -> {
+            if (panel == page) closePage();
+        });
         bar.addView(back, new LinearLayout.LayoutParams(0, dp(46), 1));
         if (accept != null) {
             Button next = button(confirm, () -> {
+                if (panel != page) return;
                 accept.run();
                 if (panel == page) closePage();
             });
@@ -471,88 +488,168 @@ public final class MainActivity extends Activity {
         return button;
     }
 
+    static String pairingRequestMessage(int state) {
+        switch (state) {
+            case Pairing.REQUEST_BOUND: return "请先在头显助手中解除当前电脑的配对，再用 USB 配对新电脑。";
+            case Pairing.REQUEST_MIGRATION: return "请先在「已配对电脑」中选择保留的电脑。";
+            default: return "配对请求已失效，请在电脑端重新发起。";
+        }
+    }
+
     private void offerPairing(Intent intent) {
         boolean submitted = intent.hasExtra("host") || intent.hasExtra("pin") || intent.hasExtra("token");
-        Pairing pair = Pairing.from(intent);
+        if (!submitted) return;
+        Pairing pair = Pairing.from(this, intent);
         if (pair == null) {
-            if (submitted) {
-                showNotice("配对信息无效，请从电脑重新发起。");
-            }
+            showNotice("配对信息无效，请从电脑重新发起。");
             return;
         }
-        confirm("line_computer", "允许电脑连接？", "电脑  " + pair.label() + "\n\n允许这台电脑读写VR LinkDesk 文件夹。"
-                        + "头显重启并连上 Wi-Fi 后会尝试连接。你可以随时断开或撤销授权。", "拒绝", "同意配对", () -> {
+        int state = pair.checkRequest(this);
+        if (state != Pairing.REQUEST_READY) {
+            showNotice(pairingRequestMessage(state));
+            return;
+        }
+        if (page != null && page == pairingPage &&
+                (pairingCandidate == null || pairingCandidate.checkRequest(this) == Pairing.REQUEST_READY)) return;
+        confirm("line_computer", "允许电脑连接？", pair.label()
+                        + "\n\n这台电脑将获得 VR LinkDesk 文件夹的读写权限。换电脑前需要先解除配对。",
+                "拒绝", "同意配对", () -> {
                     Pairing saved = pair.save(this);
+                    if (saved == null) {
+                        showNotice(pairingRequestMessage(pair.checkRequest(this)));
+                        return;
+                    }
                     DirectJob.stop(this, saved);
                     boolean scheduled = DirectJob.startApproved(this, saved);
                     refreshDirectStatus();
                     showNotice(scheduled ? "已配对，正在等待 Wi-Fi 连接。" : "已配对，请点击连接电脑重试。");
                 });
+        pairingPage = page;
+        pairingCandidate = pair;
     }
 
     private void toggleDirect() {
-        if (Pairing.all(this).isEmpty()) {
-            showNotice("请在电脑上用 USB 发起首次配对。");
+        Pairing current = Pairing.current(this);
+        if (current == null) {
+            showNotice(Pairing.needsSelection(this) ? pairingRequestMessage(Pairing.REQUEST_MIGRATION)
+                    : "请在电脑上用 USB 发起首次配对。");
             return;
         }
-        boolean active = Pairing.enabled(this);
-        Pairing.setActive(this, !active);
+        boolean active = current.isActive(this);
+        Pairing updated = current.changeActive(this, !active);
+        if (updated == null) {
+            showNotice("配对已变更，请重新打开「已配对电脑」。");
+            refreshDirectStatus();
+            return;
+        }
+        DirectJob.stop(this, updated);
         if (active) {
-            DirectJob.stop(this);
             showNotice("已断开 Wi-Fi 直连。");
         } else {
-            boolean scheduled = DirectJob.start(this);
+            boolean scheduled = DirectJob.start(this, updated);
             showNotice(scheduled ? "正在等待 Wi-Fi 连接。" : "暂时无法连接，请稍后重试。");
         }
         refreshDirectStatus();
     }
 
-    private void forgetComputer() {
+    private void showComputer() {
+        if (Pairing.needsSelection(this)) {
+            showPairingSelection();
+            return;
+        }
+        Pairing peer = Pairing.current(this);
+        if (peer == null) {
+            showNotice("请在电脑上用 USB 配对这台头显。");
+            return;
+        }
         LinearLayout panel = page("line_computer", "已配对电脑");
-        computerListPage = panel;
-        computerRows.clear();
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
+        GradientDrawable surface = new GradientDrawable();
+        surface.setColor(0xfff3f6fa);
+        surface.setCornerRadius(dp(14));
+        card.setBackground(surface);
+        TextView name = text(computerLabel(peer), 17);
+        name.setTypeface(null, Typeface.BOLD);
+        add(card, name, 0);
+        add(card, text("电脑与头显已配对", 15), 6);
+        add(card, rowButton("解除配对", "unpair", () -> offerRemoval(panel, peer)), 10);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(card);
+        panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        footer(panel, "返回", null, false, null);
+    }
+
+    private String computerLabel(Pairing peer) {
+        String name = peer.displayName(this);
+        return name.isEmpty() ? peer.label() : name + " · " + peer.host;
+    }
+
+    private void offerRemoval(LinearLayout panel, Pairing peer) {
+        if (page != panel) return;
+        confirm("unpair", "解除电脑配对？", computerLabel(peer)
+                        + "\n\n解除后，这台电脑将失去对 VR LinkDesk 文件夹的访问权限。头显文件会保留。",
+                "取消", "解除配对", () -> {
+                    boolean removed = peer.forget(this);
+                    if (removed) {
+                        WirelessHeartbeat.clear(peer.pin);
+                        DirectJob.stop(this, peer);
+                        DirectJob.startRevocations(this);
+                    }
+                    refreshDirectStatus();
+                    previousList = null;
+                    showNotice(removed ? "已解除电脑配对。" : "配对已变更，请重新打开「已配对电脑」。");
+                });
+        pairingPage = page;
+        pairingCandidate = null;
+        previousList = panel;
+    }
+
+    private void showPairingSelection() {
+        List<Pairing> peers = Pairing.all(this);
+        LinearLayout panel = page("line_computer", "选择要保留的电脑");
         ScrollView scroll = new ScrollView(this);
         LinearLayout rows = new LinearLayout(this);
         rows.setOrientation(LinearLayout.VERTICAL);
-        List<Pairing> peers = Pairing.all(this);
-        if (peers.isEmpty()) add(rows, text("暂无已配对电脑", 16), 12);
+        add(rows, text("这台头显有旧版配对记录。请选择一台电脑继续配对。", 16), 12);
         for (Pairing peer : peers) {
-            Button row = rowButton("", "line_computer", () -> {
-                confirm("unpair", "撤销电脑配对？", peer.label()
-                        + "\n\n这会断开这台电脑并取消它对共享目录的访问。头显上的文件会保留。",
-                        "取消", "撤销配对", () -> {
-                            boolean removed = peer.forget(this);
-                            if (removed) DirectJob.stop(this, peer);
+            add(rows, rowButton(computerLabel(peer), "line_computer", () -> {
+                if (page != panel) return;
+                confirm("unpair", "保留这台电脑？", computerLabel(peer)
+                                + "\n\n确认后会解除其余电脑的配对，头显上的文件会保留。",
+                        "返回选择", "确认保留", () -> {
+                            Pairing kept = peer.keep(this);
+                            if (kept == null) {
+                                previousList = null;
+                                showComputer();
+                                showNotice("配对已变更，请重新选择。");
+                                return;
+                            }
+                            for (Pairing other : peers) {
+                                if (kept.pin.equals(other.pin)) continue;
+                                WirelessHeartbeat.clear(other.pin);
+                                DirectJob.stop(this, other);
+                            }
+                            DirectJob.start(this);
                             refreshDirectStatus();
-                            forgetComputer();
-                            showNotice(removed ? "已撤销电脑配对。" : "配对已变更，请重新选择。");
+                            showComputer();
+                            showNotice("已保留所选电脑的配对。");
                         });
+                pairingPage = page;
+                pairingCandidate = null;
                 previousList = panel;
-            });
-            computerRows.put(peer, row);
-            add(rows, row, 0);
+            }), 0);
         }
-        refreshComputerRows();
         scroll.addView(rows);
         panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         footer(panel, "返回", null, false, null);
     }
 
-    private void refreshComputerRows() {
-        for (Map.Entry<Pairing, Button> entry : computerRows.entrySet()) {
-            Pairing peer = entry.getKey();
-            entry.getValue().setText(peer.label() + " · " + Pairing.transferStatusLabel(peer.status(this)));
-        }
-    }
-
     public static String directState(android.content.Context context) {
-        List<Pairing> peers = Pairing.all(context);
-        if (peers.isEmpty()) return "未配对";
-        if (!Pairing.enabled(context)) return "已断开";
-        for (Pairing peer : peers) {
-            if ("已连接".equals(peer.status(context))) return "已连接";
-        }
-        return "等待连接";
+        if (Pairing.needsSelection(context)) return "待选择";
+        Pairing current = Pairing.current(context);
+        return current == null ? "未配对" : current.status(context);
     }
 
     private void spatialAction(Intent intent) {
@@ -562,22 +659,25 @@ public final class MainActivity extends Activity {
         switch (action) {
             case "direct": toggleDirect(); finish(); break;
             case "files": showFiles(); break;
-            case "forget": forgetComputer(); break;
+            case "forget": showComputer(); break;
         }
     }
 
     private void refreshDirectStatus() {
         String state = directState(this);
-        boolean paired = !"未配对".equals(state);
+        boolean selecting = "待选择".equals(state);
+        boolean paired = !selecting && !"未配对".equals(state);
         boolean active = paired && Pairing.enabled(this);
         boolean online = "已连接".equals(state);
         directStatus.setText("等待连接".equals(state) ? "未连接" : state);
-        directDetail.setText(paired ? (online ? "头显助手已连接电脑" : "头显助手尚未连接电脑") : "请在电脑上用 USB 配对这台头显。");
+        directDetail.setText(selecting ? "请在「已配对电脑」中选择要保留的电脑。"
+                : paired ? (online ? "头显助手已连接电脑" : "头显助手尚未连接电脑")
+                : "请在电脑上用 USB 配对这台头显。");
         setDot(directDot, online);
         styleButton(directAction, active);
         directAction.setText(active ? "断开连接" : "连接电脑");
         directAction.setEnabled(paired);
-        forgetComputer.setEnabled(paired);
+        pairedComputer.setEnabled(paired || selecting);
     }
 
     private void showFiles() {

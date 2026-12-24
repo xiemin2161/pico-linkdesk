@@ -55,7 +55,10 @@ final class TransferSession {
         requireCurrent();
         JSONObject response;
         HttpsURLConnection poll = client.post("/v1/poll", TransferFolder.manifest(folder.folder(), entries)
-                .put("awakeRevision", WirelessHeartbeat.awakeRevision));
+                .put("awakeRevision", WirelessHeartbeat.awakeRevision)
+                .put("wirelessAutomatic", Wireless.automaticPreference(context))
+                .put("wirelessEnabled", Wireless.enabled(context))
+                .put("wirelessSupported", Wireless.supported(context)));
         try {
             expectSuccess(poll);
             response = readJson(poll);

@@ -18,6 +18,7 @@ with patch.dict(os.environ, {"FORGE_ROOT": str(ROOT)}), \
     wireless = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(wireless)
 
+REAL_PAIRING_STATUS = wireless.pairing_status
 TOKEN = hashlib.sha256(b"test-serial").hexdigest()
 IP = "192.168.1.8"
 ENDPOINT = IP + ":5555"
@@ -42,6 +43,8 @@ class WirelessTests(unittest.TestCase):
             self.assertTrue(first["action"])
 
     def setUp(self):
+        self.enterContext(patch.object(wireless, "paired_peer", return_value={"headsetToken": TOKEN, "token": "b"*64}))
+        self.enterContext(patch.object(wireless, "pairing_status", return_value=1))
         self.records = {}
         self.usb = False
         self.online = False
@@ -109,7 +112,8 @@ class WirelessTests(unittest.TestCase):
         props = {"ro.serialno": self.remote_serial if args[1] == self.network_target else self.serial,
                  "ro.product.model": self.model, "ro.product.manufacturer": self.manufacturer,
                  "ro.product.brand": self.manufacturer, "ro.adb.secure": "1",
-                 "service.adb.tcp.port": self.tcp_port, "ro.build.version.sdk": "29"}
+                 "service.adb.tcp.port": self.tcp_port, "ro.build.version.sdk": "29",
+                 "service.adb.tls.port": getattr(self, "tls_port", "")}
         if command == (wireless.IDENTITY_COMMAND,):
             return "\n".join([props[part.split()[1]] for part in command[0].split("; ")[:-1]] + ["END"])
         if command == (wireless.SPACE_PRO_IDENTITY_COMMAND,):
@@ -131,7 +135,7 @@ class WirelessTests(unittest.TestCase):
         records[token] = [ip, model]
         self.records = records.copy()
 
-    def run_mode(self, mode, ip=None, windows=False):
+    def run_mode(self, mode, ip=None, windows=False, *, live_assistant=False):
         routes = {}
         if self.alternate_devices:
             routes[16227] = [[ENDPOINT, "device"]] if self.online else []
@@ -145,10 +149,149 @@ class WirelessTests(unittest.TestCase):
              patch.object(wireless, "local_servers", return_value=list(routes)), patch.object(wireless, "server_devices", side_effect=routes.get), \
              patch.object(wireless.time, "sleep"), \
              patch.object(wireless.cache.__class__, "exists", return_value=False):
-            return wireless.run(mode, ip)
+            return wireless.run(mode, ip, authenticated_peer=wireless.paired_peer() if live_assistant else None)
 
     def enrolled(self):
         self.records[TOKEN] = [IP, "PICO 4"]
+
+    def test_saved_pair_without_live_confirmation_does_not_reconnect(self):
+        self.auto_workspace()
+        self.enrolled()
+        wireless.save_auto(TOKEN, enabled=True, tls_endpoint=ENDPOINT)
+        self.services = "adb-test-serial _adb._tcp " + ENDPOINT
+        status = self.run_mode("status")
+        self.assertFalse(any(cmd[0] == "connect" for cmd in self.commands))
+        self.assertFalse(status["autoActive"] or status["online"])
+        self.assertTrue(status["autoEnabled"] and status["autoPending"])
+        self.assertTrue(wireless.auto_state(TOKEN)["enabled"])
+
+    def test_auto_route_requires_headset_confirmation_before_success(self):
+        self.auto_workspace()
+        self.enrolled()
+        wireless.save_auto(TOKEN, enabled=True, tls_endpoint=ENDPOINT)
+        trace = []
+        with patch.object(wireless.events, "_listener", trace.append), patch.object(wireless, "pairing_status", return_value=3), patch.object(wireless, "disconnect_revoked_wifi"):
+            status = self.run_mode("status", live_assistant=True)
+        self.assertTrue(status["wifiPairingRevoked"])
+        self.assertFalse(status["online"] or status["autoEnabled"])
+        self.assertFalse({"WIFI_AUTO_VERIFIED", "WIFI_VERIFIED"} & {row["code"] for row in trace})
+        self.assertFalse(wireless.auto_state(TOKEN)["enabled"])
+
+    def test_unpaired_local_records_cannot_enable_or_use_wireless(self):
+        self.auto_workspace()
+        self.enrolled()
+        wireless.save_auto(TOKEN, enabled=True)
+        with patch.object(wireless, "paired_peer", return_value=None), patch.object(wireless, "auto_route") as route:
+            self.assertFalse(self.run_mode("status")["online"])
+            route.assert_not_called()
+            for mode in ("connect", "target"):
+                with self.assertRaises(RuntimeError):
+                    self.run_mode(mode)
+            self.online = True
+            self.assertEqual(self.run_mode("status")["hint"], wireless.MISSING_PAIRING)
+            self.usb = True
+            for mode in ("auto-on", "on"):
+                with self.assertRaisesRegex(RuntimeError, "先通过 USB"):
+                    self.run_mode(mode, TOKEN if mode == "auto-on" else None)
+            self.assertEqual(self.run_mode("target")[3], "usb-device0")
+
+    def test_headset_revocation_blocks_saved_transport_status_targets_and_manual_reconnect(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.online = True
+        wireless.save_auto(TOKEN, enabled=True, tls_endpoint=ENDPOINT)
+        peer = {"headsetToken": TOKEN, "token": "b" * 64}
+        with patch.object(wireless, "paired_peer", return_value=peer), \
+             patch.object(wireless, "pairing_status", return_value=3) as status, \
+             patch.object(wireless, "disconnect_revoked_wifi") as disconnect:
+            found = self.run_mode("status")
+            self.assertTrue(found["wifiPairingRevoked"])
+            self.assertFalse(found["online"] or found["autoEnabled"] or found["enrolled"])
+            self.assertEqual(found["endpoint"], "")
+            self.assertEqual(found["hint"], wireless.REVOKED_PAIRING)
+            self.assertTrue(wireless.pairing_revoked(TOKEN))
+            disconnect.assert_called_once()
+            for mode in ("target", "connect"):
+                with self.assertRaisesRegex(RuntimeError, "已撤销本机配对"):
+                    self.run_mode(mode)
+            status.assert_called_once()
+
+    def test_wireless_probe_logs_only_fixed_diagnostics(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.online = True
+        with patch.object(wireless, "verify_auto_peer", return_value=""):
+            failures = []
+            self.assertEqual(REAL_PAIRING_STATUS(TOKEN, None, ENDPOINT, wireless.paired_peer(),
+                                                 failures=failures), 0)
+            self.assertEqual(failures, ["IDENTITY"])
+        for reason, state, receipt in (("COMPANION", "unknown", (1, "revision")),
+                                       ("RECEIPT", "ready", (0, "")),
+                                       ("REVISION", "ready", (1, "")),
+                                       ("RECEIPT", "ready", RuntimeError("private-data"))):
+            wireless.save_auto(TOKEN, enabled=True, tls_endpoint=ENDPOINT)
+            trace = []
+            with self.subTest(reason=reason), patch.object(wireless.events, "_listener", trace.append), \
+                 patch.object(wireless, "pairing_status", REAL_PAIRING_STATUS), \
+                 patch.object(wireless, "certificate_pin", return_value="c" * 64), \
+                 patch.object(wireless, "companion_state", return_value=state), \
+                 patch.object(wireless, "pairing_receipt", side_effect=[receipt, receipt]):
+                status = self.run_mode("status", live_assistant=True)
+                code = "WIFI_PAIRING_" + reason
+                self.assertEqual(status["connectionLog"][1]["code"], code)
+                self.assertEqual(trace[-1]["code"], code)
+                with patch.object(wireless, "run", side_effect=wireless.PairingProbeError(reason)):
+                    with self.assertRaises(wireless.PairingProbeError):
+                        wireless.run_logged("connect")
+                self.assertEqual(trace[-1]["code"], code)
+                for private in ("private-data", TOKEN, ENDPOINT, "b" * 64, "c" * 64):
+                    self.assertNotIn(private, json.dumps(trace))
+
+    def test_bound_wifi_retries_once_and_honors_revocation_after_usb_removal(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.online = True
+        wireless.save_auto(TOKEN, enabled=True, tls_endpoint=ENDPOINT)
+        with patch.object(wireless, "pairing_status", side_effect=[0, 1, 0, 2]) as probe, \
+             patch.object(wireless, "disconnect_revoked_wifi") as disconnect:
+            recovered = self.run_mode("status")
+            self.assertTrue(recovered["online"] and recovered["pairingVerified"])
+            self.assertFalse(recovered["wifiVerificationPending"])
+            revoked = self.run_mode("status")
+            self.assertTrue(revoked["wifiPairingRevoked"])
+            self.assertFalse(revoked["online"] or revoked["autoEnabled"] or revoked["wifiVerificationPending"])
+            disconnect.assert_called_once()
+            self.assertEqual(probe.call_count, 4)
+
+    def test_unknown_pairing_withholds_wireless_access_without_clearing_auto_setting(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.online = True
+        wireless.save_auto(TOKEN, enabled=True, tls_endpoint=ENDPOINT)
+        peer = {"headsetToken": TOKEN, "token": "b" * 64}
+        with patch.object(wireless, "paired_peer", return_value=peer), \
+             patch.object(wireless, "pairing_status", return_value=0):
+            found = self.run_mode("status")
+            self.assertFalse(found["online"] or found["wifiPairingRevoked"])
+            self.assertTrue(found["autoEnabled"])
+            self.assertEqual(found["hint"], wireless.UNVERIFIED_PAIRING)
+            self.assertTrue(found["wifiVerificationPending"])
+            self.assertEqual(found["connectionLog"][1]["code"], "WIFI_PAIRING_NOT_VERIFIED")
+            self.assertEqual(found["connectionLog"][-1]["state"], "failed")
+            self.assertFalse(wireless.pairing_revoked(TOKEN))
+            with self.assertRaisesRegex(RuntimeError, "暂时无法核验"):
+                self.run_mode("target")
+
+    def test_wireless_rechecks_after_failed_companion_probe(self):
+        self.auto_workspace()
+        with patch.object(Path, "is_file", return_value=True), patch.object(
+                wireless, "inspect_companion", side_effect=["ready", "unknown", "ready"]) as inspect:
+            with patch.object(wireless.time, "time", return_value=100):
+                self.assertEqual(wireless.companion_state("usb", None, TOKEN, True), "ready")
+            with patch.object(wireless.time, "time", return_value=146):
+                self.assertEqual(wireless.companion_state(ENDPOINT, None, TOKEN, True), "unknown")
+                self.assertEqual(wireless.companion_state(ENDPOINT, None, TOKEN, True), "ready")
+                self.assertEqual(inspect.call_count, 3)
 
     def auto_workspace(self):
         work = Path(os.environ.get("LINKDESK_TEST_WORK", ROOT / ".codex" / "work" / "test-wireless"))
@@ -178,7 +321,8 @@ class WirelessTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "USB 头显已变化"):
             self.run_mode("auto-on", "0" * 64)
         self.assertFalse(any("install" in command for command in self.commands))
-        with patch.object(Path, "is_file", return_value=True):
+        is_file = Path.is_file
+        with patch.object(Path, "is_file", lambda path: path.name == "LinkDeskCompanion.apk" or is_file(path)):
             self.run_mode("auto-on", TOKEN)
         self.assertTrue(any("install" in command and command[-1].endswith("LinkDeskCompanion.apk")
                             for command in self.commands))
@@ -224,10 +368,10 @@ class WirelessTests(unittest.TestCase):
             (57_002, "trusted", True, "update"),
             (72_001, "trusted", True, "update"),
             (76_000, "trusted", True, "update"),
-            (76_001, "trusted", True, "ready"),
+            (85_000, "trusted", True, "ready"),
             (48_001, "trusted", False, "update"),
             (76_000, "untrusted", True, "unknown"),
-            (76_001, "trusted", False, "unknown"),
+            (85_000, "trusted", False, "unknown"),
         ):
             with self.subTest(expected=expected, version=version, spatial=spatial), \
                  patch.object(wireless, "shell", side_effect=[
@@ -277,8 +421,9 @@ class WirelessTests(unittest.TestCase):
         self.usb = True
         wireless.save_auto(TOKEN, enabled=True)
         with patch.object(wireless, "supports_wireless_setup", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "暂未发现可验证的无线调试服务"):
+            with self.assertRaises(wireless.PairedTLSError) as failure:
                 self.run_mode("on")
+        self.assertEqual(failure.exception.code, "WIFI_SYSTEM_NOT_ENABLED")
         self.assertFalse(any("tcpip" in command for command in self.commands))
 
     def test_republished_tls_endpoint_after_restart(self):
@@ -288,7 +433,7 @@ class WirelessTests(unittest.TestCase):
         self.network_target = "192.168.1.22:34705"
         self.services = ("adb-test-serial-random _adb-tls-connect._tcp 192.168.1.22:42977\n"
                          "adb-test-serial-random (2) _adb-tls-connect._tcp 192.168.1.22:34705")
-        self.assertTrue(self.run_mode("status")["online"])
+        self.assertTrue(self.run_mode("status", live_assistant=True)["online"])
         self.assertIn(("connect", self.network_target), self.commands)
 
     def test_auto_connection_is_ready_before_unplugging_usb(self):
@@ -307,7 +452,7 @@ class WirelessTests(unittest.TestCase):
         self.online = False
         self.commands.clear()
         with patch.object(wireless.time, "time", return_value=111):
-            self.assertTrue(self.run_mode("status", windows=True)["online"])
+            self.assertTrue(self.run_mode("status", windows=True, live_assistant=True)["online"])
         self.assertIn(("connect", self.network_target), self.commands)
 
     def test_connected_tls_routes_verify_identity_without_discovery(self):
@@ -354,9 +499,101 @@ class WirelessTests(unittest.TestCase):
         self.adb = adb
         with patch.object(wireless, "supports_wireless_setup", return_value=True), \
              patch.object(wireless, "install_companion"):
-            self.assertIn("保持 USB 连接", self.run_mode("auto-on", TOKEN, windows=True))
+            self.assertIn("可以拔下 USB 线", self.run_mode("auto-on", TOKEN, windows=True))
         self.assertEqual(wireless.connection_mode(), "auto")
         self.assertIn(("connect", self.network_target), self.commands)
+        self.assertEqual(wireless.auto_state(TOKEN)["tlsEndpoint"], self.network_target)
+
+    def test_manual_space_pro_connection_uses_verified_usb_endpoint_without_mdns(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.model = "B3110"
+        self.wifi_setting = "1"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        wireless.save_auto(TOKEN, enabled=True, tls_endpoint=IP + ":33762")
+        with patch.object(wireless, "supports_wireless_setup", return_value=True):
+            self.assertIn("可以拔下 USB 线", self.run_mode("on", windows=True))
+        self.assertEqual([cmd for cmd in self.commands if cmd[0] == "connect"],
+                         [("connect", self.network_target)])
+        self.assertEqual(wireless.auto_state(TOKEN)["tlsEndpoint"], self.network_target)
+
+    def test_auto_setup_does_not_guess_headset_preference_from_system_setting(self):
+        self.auto_workspace()
+        self.usb = True
+        self.wifi_setting = "0"
+        with patch.object(wireless, "supports_wireless_setup", return_value=True), \
+             patch.object(wireless, "install_companion"):
+            with self.assertRaises(wireless.PairedTLSError) as failure:
+                self.run_mode("auto-on", TOKEN, windows=True)
+        self.assertEqual(failure.exception.code, "WIFI_SYSTEM_NOT_ENABLED")
+        self.assertIn("系统", str(failure.exception))
+        self.assertFalse(wireless.auto_state(TOKEN).get("enabled"))
+        self.assertFalse(any(command[0] == "connect" for command in self.commands))
+
+    def test_auto_setup_keeps_enabled_preference_when_system_is_on_but_service_is_pending(self):
+        self.auto_workspace()
+        self.usb = True
+        self.wifi_setting = "1"
+        with patch.object(wireless, "supports_wireless_setup", return_value=True), \
+             patch.object(wireless, "install_companion"):
+            with self.assertRaises(wireless.PairedTLSError) as failure:
+                self.run_mode("auto-on", TOKEN, windows=True)
+        self.assertEqual(failure.exception.code, "WIFI_SERVICE_NOT_FOUND")
+        self.assertTrue(wireless.auto_state(TOKEN)["enabled"])
+
+    def test_running_space_pro_tls_transport_requires_same_headset(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.model = "B3110"
+        self.wifi_setting = "1"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        self.remote_serial = "different-headset"
+        with patch.object(wireless, "supports_wireless_setup", return_value=True):
+            with self.assertRaises(wireless.PairedTLSError) as failure:
+                self.run_mode("on", windows=True)
+        self.assertEqual(failure.exception.code, "WIFI_TLS_IDENTITY_MISMATCH")
+        self.assertNotIn("tlsEndpoint", wireless.auto_state(TOKEN))
+        self.assertIn(("disconnect", self.network_target), self.commands)
+
+    def test_explicit_wireless_failure_writes_specific_terminal_record(self):
+        error = wireless.PairedTLSError("WIFI_SYSTEM_NOT_ENABLED", "头显系统无线调试尚未开启。", "请检查系统设置。")
+        with patch.object(wireless, "run", side_effect=error), \
+             patch.object(wireless.events, "deliver") as deliver:
+            with self.assertRaises(wireless.PairedTLSError):
+                wireless.run_logged("auto-on", TOKEN)
+        records = [call.args[0] for call in deliver.call_args_list]
+        self.assertEqual([record["code"] for record in records], ["TASK_STARTED", "WIFI_SYSTEM_NOT_ENABLED"])
+        self.assertEqual(records[-1]["state"], "failed")
+        self.assertTrue(records[-1]["terminal"])
+
+    def test_status_reports_system_setting_independently_of_computer_automatic_setting(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.wifi_setting = "1"
+        state = self.run_mode("status", windows=True)
+        self.assertIs(state["headsetWifiEnabled"], True)
+        self.assertFalse(state["autoEnabled"])
+        self.wifi_setting = "null"
+        self.assertIsNone(self.run_mode("status", windows=True)["headsetWifiEnabled"])
+
+    def test_automatic_status_recovers_via_verified_usb_when_mdns_has_no_service(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.model = "B3110"
+        self.wifi_setting = "1"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        wireless.save_auto(TOKEN, enabled=True)
+        with patch.object(wireless, "supports_wireless_setup", return_value=True):
+            state = self.run_mode("status", windows=True)
+        self.assertTrue(state["online"])
+        self.assertEqual(wireless.auto_state(TOKEN)["tlsEndpoint"], self.network_target)
 
     def test_manual_reconnect_resolves_tls_port_even_after_auto_is_stopped(self):
         self.auto_workspace()
@@ -379,16 +616,16 @@ class WirelessTests(unittest.TestCase):
         self.services = ("adb-foreign-random _adb-tls-connect._tcp 192.168.1.20:33763\n"
                          "adb-test-serial-random _adb-tls-pairing._tcp 192.168.1.21:33763\n"
                          "adb-test-serial-random _adb-tls-connect._tcp 192.168.1.22:33763")
-        self.assertTrue(self.run_mode("status")["online"])
+        self.assertTrue(self.run_mode("status", live_assistant=True)["online"])
         self.assertIn(("connect", "192.168.1.22:33763"), self.commands)
         self.assertEqual(self.run_mode("target")[-1], self.network_target)
         self.run_mode("auto-off")
-        self.assertFalse(self.run_mode("status")["autoActive"])
+        self.assertFalse(self.run_mode("status", live_assistant=True)["autoActive"])
         self.assertEqual(self.run_mode("target")[-1], self.network_target)
         self.run_mode("disconnect")
         self.assertIn(("disconnect", self.network_target), self.commands)
         self.commands.clear()
-        self.assertFalse(self.run_mode("status")["autoActive"])
+        self.assertFalse(self.run_mode("status", live_assistant=True)["autoActive"])
         self.assertFalse(any(cmd[0] == "connect" for cmd in self.commands))
 
     def test_auto_rejects_unmatched_then_throttles_failed_attempt(self):
@@ -398,13 +635,13 @@ class WirelessTests(unittest.TestCase):
         self.remote_serial = "impostor"
         self.services = "adb-test-serial _adb._tcp " + ENDPOINT
         with patch.object(wireless.time, "time", return_value=100):
-            self.assertFalse(self.run_mode("status")["online"])
+            self.assertFalse(self.run_mode("status", live_assistant=True)["online"])
             self.assertIn(("disconnect", ENDPOINT), self.commands)
             self.commands.clear()
-            self.assertFalse(self.run_mode("status")["online"])
+            self.assertFalse(self.run_mode("status", live_assistant=True)["online"])
             self.assertFalse(any(cmd[0] == "connect" for cmd in self.commands))
         self.run_mode("auto-off")
-        self.assertFalse(self.run_mode("status")["autoEnabled"])
+        self.assertFalse(self.run_mode("status", live_assistant=True)["autoEnabled"])
 
     def test_reboot_refusal_preserves_pairing_and_recovers_with_usb(self):
         self.enrolled()

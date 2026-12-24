@@ -8,6 +8,7 @@ private struct DirectRequest: Encodable {
     var usbToken: String? = nil
     var wirelessToken: String? = nil
     var verifyPairing: Bool? = nil
+    var wifiVerificationPending: Bool? = nil
 }
 
 private struct DirectReply<Value: Decodable>: Decodable {
@@ -87,6 +88,7 @@ final class DirectSession: ObservableObject {
         let pairingHint: String?
         let headsetToken: String?
         let headsetAddress: String?
+        var wirelessAutomatic: Bool?, wirelessEnabled: Bool?, wirelessSupported: Bool?
         var hasPairing: Bool { paired || awaitingConfirmation == true }
         var verifiedHeadsetToken: String? {
             guard paired, (online || usbPairingVerified == true), let headsetToken, !headsetToken.isEmpty else { return nil }
@@ -101,6 +103,7 @@ final class DirectSession: ObservableObject {
     private let queue = DispatchQueue(label:"com.picoforge.wireless.direct",qos:.userInitiated)
     private var worker: DirectLinkProcess?
     private var checking = false
+    private var afterPairing: ((Status?) -> Void)?
 
     @MainActor func beginUpdateHandoff() async throws -> Bool {
         try await withCheckedThrowingContinuation { continuation in
@@ -137,16 +140,18 @@ final class DirectSession: ObservableObject {
         return current != paired
     }
 
-    static func labels(_ state:Status?, other:Bool, repair:Bool, checkingHelper:Bool, failed:Bool) -> (pair:String, assistant:String) {
+    static func labels(_ state:Status?, other:Bool, repair:Bool, checkingHelper:Bool, failed:Bool, linkVerified:Bool = false, usbConnected:Bool = true) -> (pair:String, assistant:String) {
         let pair: String
         if let state {
             if other { pair = "未配对" }
             else if state.awaitingConfirmation == true { pair = "等待确认" }
             else if repair { pair = "需要配对" }
+            else if state.paired && !state.online && !(usbConnected && state.usbPairingVerified == true) && !linkVerified { pair = "待核验" }
             else { pair = state.paired ? "已配对" : "未配对" }
         } else { pair = "检测中" }
         if checkingHelper { return (pair, "检查助手") }
         if failed { return (pair, "检查失败") }
+        if pair == "待核验" { return (pair, "未连接") }
         guard pair == "已配对" else { return (pair, pair) }
         return (pair, state?.online == true ? "已连接" : "未连接")
     }
@@ -155,8 +160,12 @@ final class DirectSession: ObservableObject {
         let current = model.link.target ?? model.link.autoToken ?? ""
         let paired = status?.headsetToken ?? ""
         let other = !current.isEmpty && !paired.isEmpty && current != paired
+        if model.link.wifiPairingRevoked == true && status?.awaitingConfirmation != true {
+            return ("未配对", "未配对")
+        }
         return Self.labels(status, other:other, repair:model.currentPairingNeedsRepair,
-                    checkingHelper:model.busy == "repair-companion", failed:model.failedCompanionToken != nil)
+                    checkingHelper:model.busy == "repair-companion", failed:model.failedCompanionToken != nil,
+                    linkVerified:model.link.pairingVerified == true && !current.isEmpty && current == paired, usbConnected:model.link.usbConnected)
     }
 
     func pairingText(_ model: Model) -> String { labels(model).pair }
@@ -165,15 +174,26 @@ final class DirectSession: ObservableObject {
     func refresh(_ link: Link? = nil, retry: Bool = true, verifyPairing: Bool = false) {
         guard !checking, pending == nil else { return }
         checking = true
-        request(DirectRequest(op:"status", usbToken:link.map { $0.usbConnected ? ($0.target ?? "") : "" }, wirelessToken:link.map { $0.wifiConnected ? ($0.target ?? "") : "" }, verifyPairing:verifyPairing),Status.self) { result in
+        request(DirectRequest(op:"status", usbToken:link.map { $0.usb ? ($0.autoToken ?? "") : "" }, wirelessToken:link.map { $0.wifiConnected ? ($0.target ?? "") : "" }, verifyPairing:verifyPairing || afterPairing != nil, wifiVerificationPending:link?.wifiVerificationPending),Status.self) { result in
             self.checking = false
             switch result {
             case .success(let status):
                 self.status = status
                 self.pairingAwaitingStatus = false
+                if status.awaitingConfirmation != true {
+                    let complete = self.afterPairing
+                    self.afterPairing = nil
+                    complete?(status)
+                }
             case .failure:
                 if retry { self.refresh(link, retry:false, verifyPairing:verifyPairing) }
-                else { self.status = nil; self.pairingAwaitingStatus = false }
+                else {
+                    self.status = nil
+                    self.pairingAwaitingStatus = false
+                    let complete = self.afterPairing
+                    self.afterPairing = nil
+                    complete?(nil)
+                }
             }
         }
     }
@@ -197,12 +217,27 @@ final class DirectSession: ObservableObject {
         }
     }
 
-    func pair(_ token: String, using model: Model) {
-        guard model.ready, model.link.autoAvailable == true, model.link.autoToken == token else {
+    func pair(_ token: String, using model: Model, enableAuto: Bool = false) {
+        guard model.link.autoAvailable == true, model.link.autoToken == token else {
             model.toast("USB 头显连接已变化，请重新连接后再配对。",error:true)
             return
         }
-        perform(DirectRequest(op:"pair",token:token),pending:"正在启动头显配对，请在头显中确认…",model:model)
+        guard !pairingAwaitingStatus, status?.awaitingConfirmation != true else { return }
+        perform(DirectRequest(op:"pair",token:token),pending:"正在启动头显配对，请在头显中确认…",model:model) {
+            self.afterPairing = { status in
+                guard status?.verifiedHeadsetToken == token else {
+                    model.toast(status?.pairingHint ?? "未能确认头显配对，请重新连接 USB 后再试。",error:true)
+                    return
+                }
+                if enableAuto {
+                    guard model.link.autoToken == token else {
+                        model.toast("USB 头显连接已变化，请重新连接后设置自动重连。",error:true)
+                        return
+                    }
+                    model.perform("auto-on",token:token)
+                }
+            }
+        }
     }
 
     func unpair(using model: Model) {
@@ -219,9 +254,10 @@ struct DirectLinkRows: View {
     @State private var confirmingUnpair = false
 
     var body: some View {
-        let hasPairing = session.status?.hasPairing == true && !session.isOtherHeadset(model)
+        let revoked = model.link.wifiPairingRevoked == true
+        let hasPairing = !revoked && session.status?.paired == true && !session.isOtherHeadset(model)
         let status = session.pairingText(model)
-        let hint = session.isOtherHeadset(model) ? "" : session.status?.pairingHint ?? ""
+        let hint = revoked ? (model.link.hint ?? "") : session.isOtherHeadset(model) ? "" : session.status?.pairingHint ?? ""
         VStack(alignment:.leading,spacing:6) {
             HStack(spacing:DeskControlStyle.actionGap) {
                 DeviceRowLabel(title:"电脑与头显配对",icon:"pair")
@@ -229,16 +265,16 @@ struct DirectLinkRows: View {
                 Text(status)
                     .foregroundStyle(deviceStatusColor(status))
                     .help(hint)
-                DeskAction(hasPairing ? "重新配对" : "USB 配对",icon:"link",loading:session.pendingOperation == "pair" || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true) { model.showDirectPairing() }
+                DeskAction(hasPairing ? "核验配对" : "USB 配对",icon:"link",loading:session.pendingOperation == "pair" || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true) { model.showDirectPairing() }
                     .frame(width:100)
-                    .disabled(!model.ready || !model.link.usbConnected || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true)
+                    .disabled(model.link.autoAvailable != true || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true)
                     .help(hint)
                 if hasPairing {
                     DeskAction("解除配对",icon:"link.badge.minus",role:.destructive,loading:session.pendingOperation == "unpair") { confirmingUnpair = true }
                 }
             }
-            if hasPairing && !model.link.usbConnected {
-                Text("USB 连接时才能重新配对。").font(.callout).foregroundStyle(.secondary)
+            if status == "待核验" && !model.link.usbConnected {
+                Text("请连接 USB 以核验配对。").font(.callout).foregroundStyle(.secondary)
             }
         }
         .disabled(session.pending != nil)
@@ -246,7 +282,7 @@ struct DirectLinkRows: View {
             Button("取消",role:.cancel) {}
             Button("解除配对",role:.destructive) { session.unpair(using:model) }
         } message: {
-            Text("将断开这台头显的 Wi-Fi 调试连接，保留自动重连设置。解除后需通过 USB 重新配对。")
+            Text("将解除头显与本机的配对，并断开本机的 Wi-Fi 调试。再次使用需通过 USB 配对。")
         }
     }
 }

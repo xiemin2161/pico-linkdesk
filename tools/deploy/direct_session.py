@@ -11,6 +11,7 @@ import time
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 
 ROOT = Path(__file__).resolve().parent
 if __name__ == "__main__":
@@ -18,7 +19,7 @@ if __name__ == "__main__":
 import wireless as w
 import desk
 import task_events as events
-from direct_link import Bridge, HEX_ID, ProtocolError, UpdateGate
+from direct_link import Bridge, HEADSET_WIRELESS_FIELDS, HEX_ID, ProtocolError, UpdateGate
 
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 HOME = w.DIRECT_FOLDER
@@ -80,19 +81,13 @@ def verified_usb(token):
         raise RuntimeError("请检查头显和电脑是否接入同一 Wi-Fi。") from None
 
 
-def launch(server, device, peer, host, pin, token):
-    current = w.identity(device, server)
-    if current[0] != peer or w.shell(device, "getprop", "ro.adb.secure", server=server) != "1":
-        raise RuntimeError("USB 头显身份已变化，已取消配对。")
-    spatial = w.supports_wireless_setup(device, server, current[1])
-    w.ensure_companion(device, server, peer, spatial)
-    if w.identity(device, server)[0] != peer:
-        raise RuntimeError("设备已更换，请重新配对。")
+def launch(server, device, host, pin, token, spatial, revision):
     # Pass the name as one shell argument. Never expose the pairing token in process arguments.
     name = shlex.quote(w.computer_name())
     activity = "SpatialActivity" if spatial else "MainActivity"
     command = (f"am start -W -n {w.COMPANION_PACKAGE}/.{activity} "
-               f"--es computerName {name} --es host {host} --es pin {pin} --es token {token}")
+               f"--es computerName {name} --es host {host} --es pin {pin} --es token {token} "
+               f"--es pairingRevision {revision} --es pairingRequestedAt {time.time_ns() // 1_000_000}")
     result = w.companion_command(server, device, command, timeout=20)
     if result.returncode or b"Status: ok" not in result.stdout.splitlines():
         raise RuntimeError("无法打开头显配对页面，请检查 USB 和安装权限。")
@@ -103,6 +98,7 @@ class Session:
         self.bridge = None
         self.work_gate = UpdateGate()
         self.pending = None
+        self.pairing_lock = Lock()
         self.peer = json.loads(CONFIG.read_text("utf-8")) if CONFIG.is_file() else None
         self.pin = ""
         self.heartbeat_route = None
@@ -118,22 +114,94 @@ class Session:
         self.pairing_hint = ""
         self.pairing_task = None
         self.last_assistant_online = None
+        self.lan_retry_at = 0
+        self.usb_pairing_check_at = 0
 
     def start(self, peer):
         cert, key, pin = identity()
         self.pin = pin
         w.address(peer["host"])
         bridge = Bridge(peer["host"], peer["token"], cert, key)
+        bridge.require_single_pairing = True
         bridge.work_gate = self.work_gate
         bridge.computer_name = w.computer_name()
         bridge.awake_action = lambda action: self.awake(peer, bridge, action)
         bridge.disconnect_action = lambda: self.disconnect_wifi(peer, bridge)
+        bridge.revoke_action = lambda acknowledge: self.revoke_from_headset(peer, bridge, acknowledge)
+        bridge.revocation_check = lambda: self.peer is peer and self.pairing_was_revoked()
         bridge.start()
         self.bridge = bridge
         return pin
 
+    def revoke_from_headset(self, peer, bridge, acknowledge):
+        if not self.pairing_lock.acquire(blocking=False):
+            raise ProtocolError(409, "正在核验配对状态，请重试。")
+        headset = server = None
+        try:
+            if self.pending or self.peer is not peer or self.bridge is not bridge:
+                raise ProtocolError(409, "本机配对已变化，请重试。")
+            if bridge.revoked:
+                acknowledge()
+                return
+            headset = peer.get("headsetToken") or self.verified_legacy_usb or self.heartbeat_headset
+            server = self.heartbeat_route[0] if self.heartbeat_headset == headset and self.heartbeat_route else None
+            if headset:
+                w.revoke_pairing(headset, peer, disconnect=False)
+                if not w.pairing_revoked(headset):
+                    raise ProtocolError(409, "本机配对已变化，请重试。")
+            else:
+                w.legacy_revocation_path().touch()
+            bridge.revoke()
+            acknowledge()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            raise ProtocolError(503, "无法保存配对撤销结果，请重试。") from exc
+        finally:
+            self.pairing_lock.release()
+            if headset and w.pairing_revoked(headset):
+                with w.auto_lock(headset):
+                    if w.pairing_revoked(headset):
+                        w.disconnect_revoked_wifi(headset, server)
+
+    def pairing_was_revoked(self):
+        if not self.peer:
+            return False
+        bound = self.peer.get("headsetToken")
+        return (getattr(self.bridge, "revoked", False) is True or
+                (w.pairing_revoked(bound) if bound else w.legacy_revocation_path().exists()))
+
+    def clear_revoked_pairing(self):
+        if self.pending or not self.pairing_was_revoked():
+            return
+        self.heartbeat_route = None
+        self.close()
+        CONFIG.unlink(missing_ok=True)
+        self.peer = None
+        self.verified_legacy_usb = ""
+        self.pairing_hint = w.REVOKED_PAIRING
+        events.Task("连接与配对", "头显撤销本机配对").finish(
+            code="PAIRING_REVOKED", message="头显已撤销本机配对，已停用对应的无线调试。")
+
+    def check_usb_revocation(self, token):
+        if (not token or self.pending or not self.peer or self.peer.get("headsetToken", "") not in ("", token)
+                or time.monotonic() < self.usb_pairing_check_at):
+            return
+        self.usb_pairing_check_at = time.monotonic() + HEARTBEAT_INTERVAL
+        try:
+            connected, _, server, device = w.run("usb-target")
+            if connected != token:
+                return
+            status = w.pairing_status(token, server, device, self.peer)
+            if status in (2, 3, 4):
+                w.revoke_pairing(token, self.peer, server)
+            elif status in (-1, 5):
+                self.pairing_hint = w.pairing_problem(status)
+            elif status == 1 and self.pairing_hint in (w.PAIRING_UPDATE_REQUIRED, w.LEGACY_PAIRING_SELECTION):
+                self.pairing_hint = ""
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            pass
+
     def awake(self, peer, bridge, action):
-        if self.pending or self.peer is not peer or self.bridge is not bridge:
+        if self.pending or self.peer is not peer or self.bridge is not bridge or self.pairing_was_revoked():
             raise ProtocolError(403, "请先在头显中确认配对。")
         token = peer.get("headsetToken")
         if not isinstance(token, str) or not HEX_ID.fullmatch(token):
@@ -146,7 +214,7 @@ class Session:
             raise ProtocolError(503, "头显状态操作失败，请检查调试连接。") from exc
 
     def disconnect_wifi(self, peer, bridge):
-        if self.pending or self.peer is not peer or self.bridge is not bridge:
+        if self.pending or self.peer is not peer or self.bridge is not bridge or self.pairing_was_revoked():
             raise ProtocolError(403, "请先在头显中确认配对。")
         route, headset = self.heartbeat_route, self.heartbeat_headset
         if not route or not w.wireless_heartbeat_secret(peer, headset):
@@ -154,6 +222,8 @@ class Session:
         server, device, pin, secret = route
         try:
             with w.auto_lock(headset):
+                if self.pairing_was_revoked():
+                    raise ProtocolError(403, "头显已撤销本机配对。")
                 if not w.verify_auto_peer(headset, server, device):
                     raise ProtocolError(409, "无线头显身份已变化。")
                 if not w.wireless_heartbeat(server, device, pin, secret, False):
@@ -210,6 +280,8 @@ class Session:
             if current != headset:
                 return
             with w.auto_lock(headset):
+                if self.pairing_was_revoked():
+                    return
                 if w.shell(device, "getprop", "ro.adb.secure", server=server) != "1":
                     return
                 route = (server, device, self.pin, secret)
@@ -224,9 +296,7 @@ class Session:
             return False
         try:
             current, _, server, device = w.run("usb-target")
-            return (current == token and w.verify_auto_peer(token, server, device)
-                    and w.wireless_heartbeat(server, device, self.pin, self.peer["token"],
-                                             online=self.heartbeat_headset == token))
+            return current == token and w.pairing_status(token, server, device, self.peer) == 1
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return False
 
@@ -234,14 +304,20 @@ class Session:
         headset = self.pending["headsetToken"]
         now = time.monotonic()
         if usb_token != headset or now < self.pairing_usb_retry_at:
-            return False
+            return False, ""
         self.pairing_usb_retry_at = now + PAIRING_USB_INTERVAL
         try:
             connected, _, server, device = w.run("usb-target")
-            return (connected == headset and w.verify_auto_peer(headset, server, device)
-                    and w.confirm_pairing(server, device, self.pin, self.pending["token"]))
+            if connected != headset or not w.verify_auto_peer(headset, server, device):
+                return False, ""
+            secret = self.pending["token"]
+            status, revision = w.pairing_receipt(server, device, self.pin, secret, "PAIRING_STATUS")
+            if status in (4, 5) and revision:
+                return False, w.pairing_problem(status)
+            return (status == 1 and bool(revision) and w.confirm_pairing(
+                server, device, self.pin, secret, host=self.pending["host"])), ""
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return False
+            return False, ""
 
     def verify_paired_usb(self, usb_token):
         peer = self.peer or {}
@@ -249,8 +325,7 @@ class Session:
             return False
         try:
             connected, _, server, device = w.run("usb-target")
-            return (connected == usb_token and w.verify_auto_peer(usb_token, server, device)
-                    and w.confirm_pairing(server, device, self.pin, peer["token"]))
+            return connected == usb_token and w.pairing_status(usb_token, server, device, peer) == 1
         except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return False
 
@@ -293,15 +368,20 @@ class Session:
             self.pairing_hint = "未收到本次配对确认。请保持 USB 连接，再试一次配对。"
             return
         online = self.bridge.status()["online"]
-        if not online and not self.pairing_confirmed_via_usb(usb_token):
-            return
+        if not online:
+            confirmed, refusal = self.pairing_confirmed_via_usb(usb_token)
+            if refusal:
+                if self.pairing_task:
+                    self.pairing_task.finish("failed", "PAIR_HEADSET_BLOCKED", refusal)
+                    self.pairing_task = None
+                self.close()
+                self.pending = None
+                self.pairing_hint = refusal
+            if not confirmed:
+                return
         if time.monotonic() >= self.deadline:
             return
-        with tempfile.TemporaryDirectory(dir=HOME) as scratch:
-            temp = Path(scratch) / "peer"
-            private_file(temp, json.dumps(self.pending).encode())
-            temp.replace(CONFIG)
-        self.peer = self.pending
+        self.commit_pairing(self.pending)
         self.pending = None
         if self.pairing_task:
             self.pairing_task.emit("等待头显同意", "succeeded", "PAIR_LAN_CONFIRMED" if online else "PAIR_USB_CONFIRMED",
@@ -309,7 +389,79 @@ class Session:
             self.pairing_task.finish(message="本次配对已确认。")
             self.pairing_task = None
 
-    def handle(self, op, token="", path="", id="", wirelessToken=None, usbToken=None, verifyPairing=False):
+    def commit_pairing(self, peer):
+        headset = peer["headsetToken"]
+        with tempfile.TemporaryDirectory(dir=HOME) as scratch, w.auto_lock(headset):
+            temp = Path(scratch) / "peer"
+            private_file(temp, json.dumps(peer).encode())
+            temp.replace(CONFIG)
+            (HOME / "pending-peer.json").unlink(missing_ok=True)
+            w.revoked_path(headset).unlink(missing_ok=True)
+            w.legacy_revocation_path().unlink(missing_ok=True)
+        self.peer = peer
+
+    def recover_pending(self, headset):
+        try:
+            candidate = json.loads((HOME / "pending-peer.json").read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return candidate if (w.wireless_heartbeat_secret(candidate, headset)
+                             and candidate.get("headsetToken") == headset) else {}
+
+    def prepare_pairing(self, server, device, headset, host, current):
+        model = w.verify_auto_peer(headset, server, device)
+        if not model:
+            raise RuntimeError("USB 头显身份或调试授权已变化。")
+        spatial = w.supports_wireless_setup(device, server, model)
+        w.ensure_companion(device, server, headset, spatial)
+        _, _, pin = identity()
+        saved = current or self.recover_pending(headset)
+        secret = saved.get("token") or secrets.token_hex(32)
+        status, revision = w.pairing_receipt(server, device, pin, secret, "PAIRING_STATUS")
+        if not revision:
+            raise RuntimeError(w.PAIRING_UPDATE_REQUIRED)
+        if status in (2, 3) and current:
+            if current.get("headsetToken") != headset:
+                raise RuntimeError("无法核验旧配对属于这台头显，请连接原头显解除配对。")
+            secret = secrets.token_hex(32)
+        elif status == 2:
+            secret = secrets.token_hex(32)
+        if status not in (1, 2, 3):
+            raise RuntimeError(w.pairing_problem(status))
+        return spatial, pin, dict(headsetToken=headset, host=host, token=secret), revision, status
+
+    def release_headset_pairing(self, bound):
+        if self.peer is None:
+            return
+        for usb in (True, False):
+            try:
+                connected, _, server, device = (w.run("usb-target") if usb else w.run("target", wifi_target=True))
+                if bound and connected != bound:
+                    continue
+                status = w.pairing_status(connected, server, device, self.peer)
+                if status in (2, 3, 4):
+                    return connected
+                if status == 5:
+                    raise RuntimeError(w.LEGACY_PAIRING_SELECTION)
+                if status == 1:
+                    pin = w.certificate_pin(HOME / "server.pem")
+                    result, revision = w.pairing_receipt(server, device, pin, self.peer["token"], "PAIRING_RELEASE")
+                    if result in (1, 2) and revision:
+                        return connected
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+            except RuntimeError as error:
+                if str(error) == w.LEGACY_PAIRING_SELECTION:
+                    raise
+                if bound and w.pairing_revoked(bound):
+                    return bound
+        raise RuntimeError("暂时无法在头显上解除配对。请连接这台头显的 USB，或直接在头显助手中解除。")
+
+    def handle(self, op, token="", path="", id="", wirelessToken=None, usbToken=None, verifyPairing=False, wifiVerificationPending=False):
+        if op in ("status", "pair", "unpair"):
+            self.clear_revoked_pairing()
+        elif self.pairing_was_revoked():
+            raise RuntimeError(w.REVOKED_PAIRING)
         pending_before = self.pending
         if op not in ("pair", "unpair") and self.pending and self.work_gate.enter():
             try:
@@ -317,11 +469,18 @@ class Session:
             finally:
                 self.work_gate.leave()
         if op == "unpair":
-            current = self.pending or self.peer or {}
-            bound = current.get("headsetToken") or self.verified_legacy_usb
+            if self.pending:
+                raise RuntimeError("请等待头显确认配对后，再解除配对。")
+            if not self.peer:
+                return "本机配对已解除。"
+            bound = self.peer.get("headsetToken") or self.verified_legacy_usb
+            confirmed = self.release_headset_pairing(bound)
+            w.revoke_pairing(confirmed, self.peer, disconnect=False)
+            if self.bridge:
+                self.bridge.revoke()
             self.stop_wireless_heartbeat()
             with events.phase("断开无线调试", "UNPAIR_WIFI", "正在核验并断开对应头显的无线连接。", "请检查无线调试状态后重试。"):
-                verified = w.disconnect_paired_wifi(bound)
+                verified = w.disconnect_paired_wifi(confirmed)
             self.pending = None
             self.close()
             CONFIG.unlink(missing_ok=True)
@@ -342,7 +501,26 @@ class Session:
                             "请检查 USB 调试授权，以及两端是否接入同一局域网。")
                 raise
             task.emit("核验 USB", "succeeded", "PAIR_USB_VERIFIED", "USB 头显及局域网路由已核验。")
-            peer = dict(headsetToken=token, host=host, token=secrets.token_hex(32))
+            try:
+                if self.pending:
+                    raise RuntimeError("正在等待头显确认当前配对。")
+                current = self.peer or {}
+                if current.get("headsetToken", "") not in ("", token):
+                    raise RuntimeError("本机已配对另一台头显，请先解除原配对。")
+                with events.bound(task):
+                    spatial, pin, peer, revision, status = self.prepare_pairing(server, device, token, host, current)
+            except RuntimeError as error:
+                task.finish("failed", "PAIR_PREFLIGHT_FAILED", str(error))
+                raise
+            if status == 1 and w.confirm_pairing(server, device, pin, peer["token"], host=host):
+                if self.peer and current == peer:
+                    task.finish(message="已核验这台电脑的头显配对。")
+                    return "这台电脑已与头显配对。"
+                self.close()
+                self.commit_pairing(peer)
+                self.pairing_hint = ""
+                task.finish(message="已通过 USB 恢复这台电脑的配对。")
+                return "已恢复这台电脑的头显配对。"
             self.close()
             self.pending = None
             self.verified_legacy_usb = ""
@@ -358,7 +536,14 @@ class Session:
                     raise RuntimeError("电脑无法在当前局域网地址启动头显助手服务，请检查网络或端口占用。") from error
                 task.emit("启动助手服务", "succeeded", "PAIR_LISTENER_READY", "本机助手服务已启动。")
                 with events.bound(task):
-                    launch(server, device, token, host, pin, peer["token"])
+                    if not w.verify_auto_peer(token, server, device):
+                        raise RuntimeError("USB 头显身份已变化，已取消配对。")
+                    if not self.peer:
+                        with tempfile.TemporaryDirectory(dir=HOME) as scratch:
+                            candidate = Path(scratch) / "pending-peer"
+                            private_file(candidate, json.dumps(peer).encode())
+                            candidate.replace(HOME / "pending-peer.json")
+                    launch(server, device, host, pin, peer["token"], spatial, revision)
                 self.pending = peer
                 self.pairing_task = task
                 self.deadline = time.monotonic() + PAIRING_TIMEOUT
@@ -378,8 +563,11 @@ class Session:
                     raise RuntimeError("无法监听原电脑地址，请检查局域网或通过 USB 重新配对。") from None
                 listener_unavailable = True
         if op == "status":
-            if wirelessToken is not None:
+            if wirelessToken is not None and not wifiVerificationPending:
                 self.refresh_wireless_heartbeat(wirelessToken)
+            if not pending_before:
+                self.check_usb_revocation(usbToken)
+            self.clear_revoked_pairing()
             if self.bridge and usbToken is not None:
                 bound = (self.peer or {}).get("headsetToken")
                 if not bound:
@@ -391,12 +579,27 @@ class Session:
             state = self.bridge.status() if self.bridge else dict(online=False, folder="")
             if self.peer and not self.pending:
                 online = bool(state["online"])
+                # Only this live, authenticated bridge can resume a saved Wi-Fi preference without USB.
+                bound = self.peer.get("headsetToken", "")
+                if (online and bound and not usbToken and wirelessToken == "" and time.monotonic() >= self.lan_retry_at
+                        and w.auto_state(bound).get("enabled") and self.work_gate.enter()):
+                    try:
+                        self.lan_retry_at = time.monotonic() + w.AUTO_RETRY_SECONDS
+                        w.run("status", authenticated_peer=self.peer)
+                        self.clear_revoked_pairing()
+                        if not self.peer:
+                            state = dict(online=False, folder="")
+                            online = False
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        pass
+                    finally:
+                        self.work_gate.leave()
                 if online != self.last_assistant_online:
                     connection = events.Task("连接与配对", "头显助手局域网连接")
                     if online:
                         connection.finish(code="ASSISTANT_LAN_ONLINE", message="已收到头显助手的认证连接。")
                     else:
-                        connection.finish("failed", "ASSISTANT_LAN_OFFLINE", "已配对，尚未收到头显助手的局域网连接。",
+                        connection.finish("failed", "ASSISTANT_LAN_OFFLINE", "尚未收到头显助手的局域网连接。",
                                           "请检查两端网络及电脑本地网络权限。")
                     self.last_assistant_online = online
             current = self.pending or self.peer
@@ -439,13 +642,18 @@ class Session:
                         self.pairing_hint = hint = ""
                 finally:
                     self.work_gate.leave()
+            wireless_state = {}
+            if self.peer and self.pending is None and state["online"]:
+                wireless_state = {key: state[key] for key in HEADSET_WIRELESS_FIELDS if key in state}
+            if self.peer and not self.pending and not state["online"] and not usb_verified and not self.pairing_hint and not listener_unavailable:
+                hint = w.UNVERIFIED_PAIRING
             return dict(paired=bool(self.peer) and self.pending is None, awaitingConfirmation=bool(self.pending),
                         usbPairingVerified=usb_verified,
                         pairingHint=hint,
                         host=current["host"] if current else "", headsetToken=current.get("headsetToken", "") if current else "",
                         headsetAddress=state.get("headsetAddress") if self.peer and self.pending is None else None,
                         awakeRevision=state.get("awakeRevision", ""), online=bool(state["online"]), folder=state.get("folder") or "",
-                        canDelete=state.get("canDelete") is True)
+                        canDelete=state.get("canDelete") is True, **wireless_state)
         if not self.bridge or not self.bridge.status()["online"]:
             raise RuntimeError("助手未连接，请检查头显与电脑是否在同一 Wi-Fi。")
         if op == "list":
@@ -474,8 +682,14 @@ class Session:
             title = {"unpair": "解除头显配对", "send": "发送文件到头显", "receive": "接收头显文件",
                      "delete": "删除头显共享文件", "list": "读取头显共享目录"}.get(args.get("op"))
             if title is None:
+                if op in ("pair", "status"):
+                    with self.pairing_lock:
+                        return dict(ok=True, data=self.handle(**args))
                 return dict(ok=True, data=self.handle(**args))
             category = "连接与配对" if args["op"] == "unpair" else "文件管理"
+            if op == "unpair":
+                with self.pairing_lock:
+                    return dict(ok=True, data=events.execute(category, title, self.handle, **args))
             return dict(ok=True, data=events.execute(category, title, self.handle, **args))
         except Exception as exc:
             message = str(exc) if isinstance(exc, RuntimeError) and re.search("[一-龥]", str(exc)) else "直连操作失败，请检查网络、文件及头显授权。"

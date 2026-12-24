@@ -23,7 +23,11 @@ final class Wireless {
     }
 
     static boolean automatic(Context c) {
-        return supported(c) && c.getSharedPreferences("wireless", 0).getBoolean("automatic", true);
+        return supported(c) && automaticPreference(c);
+    }
+
+    static boolean automaticPreference(Context c) {
+        return c.getSharedPreferences("wireless", 0).getBoolean("automatic", true);
     }
 
     static void setAutomatic(Context c, boolean value) {
@@ -38,7 +42,7 @@ final class Wireless {
             ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
             NetworkCapabilities net = cm.getNetworkCapabilities(cm.getActiveNetwork());
             if (net == null || !net.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
-                throw new IllegalStateException("请先连接已授权的 Wi-Fi。");
+                throw new IllegalStateException("请先连接 Wi-Fi，再按头显系统提示允许无线调试。");
         } else {
             setAutomatic(c, false);
         }
@@ -46,7 +50,9 @@ final class Wireless {
             if (!Settings.Global.putInt(c.getContentResolver(), KEY, value ? 1 : 0))
                 throw new IllegalStateException("系统未接受无线调试设置。");
             if (enabled(c) != value)
-                throw new IllegalStateException("系统未确认无线调试状态，请在头显设置中检查。");
+                throw new IllegalStateException(value
+                        ? "系统尚未确认无线调试，请在头显系统设置中开启无线调试，并允许当前 Wi-Fi 网络后重试。"
+                        : "系统尚未确认关闭无线调试，请在头显系统设置中检查。");
         } catch (SecurityException e) {
             throw new IllegalStateException("请重新通过 USB 授权无线调试。");
         }

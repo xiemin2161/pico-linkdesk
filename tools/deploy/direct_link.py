@@ -175,6 +175,9 @@ class UpdateGate:
             return self.handoff
 
 
+HEADSET_WIRELESS_FIELDS = ("wirelessAutomatic", "wirelessEnabled", "wirelessSupported")
+
+
 class Bridge:
     def __init__(self, host, token, cert_path, key_path):
         candidate = ipaddress.IPv4Address(host)
@@ -192,11 +195,16 @@ class Bridge:
         self.work_gate = UpdateGate()
         self.awake_action = None
         self.disconnect_action = None
+        self.revoke_action = None
+        self.revocation_check = None
+        self.revoked = False
+        self.require_single_pairing = False
         self.usb_seen = None
         self.server = self.thread = self.job = None
         self.files = {}
         self.folder = ""
         self.last_seen = None
+        self.headset_wireless = None
         self.cast_source = None
         self.cast_conflict_until = 0
         self.folders = False
@@ -222,6 +230,7 @@ class Bridge:
                 self.server = self.thread = None
                 self.folder = ""
                 self.last_seen = None
+                self.headset_wireless = None
                 self.cast_source = None
                 self.cast_conflict_until = 0
                 self.files = {}
@@ -264,8 +273,18 @@ class Bridge:
             self.work_gate.leave()
 
     def online(self):
-        return (self.server is not None and self.last_seen is not None
+        return (not self.is_revoked() and self.server is not None and self.last_seen is not None
                 and monotonic() - self.last_seen <= ONLINE_SECONDS)
+
+    def is_revoked(self):
+        return self.revoked or (self.revocation_check is not None and self.revocation_check())
+
+    def revoke(self):
+        with self.changed:
+            self.revoked = True
+            if self.job:
+                self.finish(self.job, "头显已撤销本机配对。")
+            self.changed.notify_all()
 
     def status(self):
         with self.changed:
@@ -275,6 +294,8 @@ class Bridge:
             if online and revision:
                 state["awakeRevision"] = revision
             now = monotonic()
+            if online and self.headset_wireless and now - self.headset_wireless[0] <= ONLINE_SECONDS:
+                state.update(self.headset_wireless[1])
             if (online and self.cast_source and now - self.cast_source[1] <= ONLINE_SECONDS
                     and now >= self.cast_conflict_until):
                 state["headsetAddress"] = self.cast_source[0]
@@ -376,13 +397,13 @@ class Bridge:
         self.folders, self.can_delete = folders, can_delete
         self.last_seen = monotonic()
 
-    def poll(self, server, manifest, source=None):
+    def poll(self, server, manifest, source=None, *, headset_wireless=None):
         try:
             address = ipaddress.IPv4Address(source)
         except (ValueError, TypeError):
             address = None
         with self.changed:
-            if self.server is not server:
+            if self.is_revoked() or self.server is not server:
                 raise ProtocolError(503, "直连服务已停止。")
             if address and any(address in network for network in LOCAL_NETWORKS):
                 now = monotonic()
@@ -391,11 +412,12 @@ class Bridge:
                     self.cast_conflict_until = now + ONLINE_SECONDS
                 self.cast_source = (str(address), now)
             self.publish_manifest(*manifest)
+            self.headset_wireless = (self.last_seen, headset_wireless) if headset_wireless else None
             if self.job and self.job.phase == "refreshing":
                 self.finish(self.job)
-            self.changed.wait_for(lambda: self.server is not server or
+            self.changed.wait_for(lambda: self.is_revoked() or self.server is not server or
                                   (self.job is not None and self.job.phase == "queued"), timeout=POLL_SECONDS)
-            if self.server is not server:
+            if self.is_revoked() or self.server is not server:
                 raise ProtocolError(503, "直连服务已停止。")
             self.last_seen = monotonic()
             if self.job is None or self.job.phase != "queued":
@@ -412,7 +434,7 @@ class Bridge:
 
     def current(self, server, id, *, kind=None, phase=None):
         job = self.job
-        if self.server is not server or job is None or job.id != id or job.error is not None:
+        if self.is_revoked() or self.server is not server or job is None or job.id != id or job.error is not None:
             raise ProtocolError(404, "传输任务已失效。")
         if (kind and job.kind != kind) or (phase and job.phase != phase):
             raise ProtocolError(409, "传输任务当前不可执行。")
@@ -501,7 +523,10 @@ class Handler(BaseHTTPRequestHandler):
         revision = document.get("awakeRevision")
         if isinstance(revision, str) and len(revision) <= 36:
             self.bridge.awake_revision = revision
-        self.respond(200, {"job": self.bridge.poll(self.server, manifest, self.client_address[0]),
+        wireless_state = {key: document[key] for key in HEADSET_WIRELESS_FIELDS
+                          if type(document.get(key)) is bool}
+        self.respond(200, {"job": self.bridge.poll(self.server, manifest, self.client_address[0],
+                                                  headset_wireless=wireless_state),
                            "usbConnected": (self.bridge.usb_seen is not None and monotonic() - self.bridge.usb_seen <= 15),
                            "computerName": self.bridge.computer_name,
                            "computerSystem": {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "")})
@@ -517,6 +542,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.read_json(256):
             raise ProtocolError(400, "请求必须为空对象。")
         self.respond(200, self.bridge.disconnect_wifi(self.server))
+
+    def revoke_pairing(self):
+        if self.read_json(256):
+            raise ProtocolError(400, "请求必须为空对象。")
+        bridge = self.bridge
+        if bridge.server is not self.server or bridge.revoke_action is None:
+            raise ProtocolError(503, "当前直连服务无法撤销配对。")
+        bridge.revoke_action(lambda: self.respond(200, {"ok": True}))
 
     def download(self, id):
         bridge = self.bridge
@@ -633,6 +666,13 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(401, {"error": "需要有效的配对凭据。"})
             return
         try:
+            if self.command == "POST" and self.path == "/v1/revoke-pairing":
+                self.revoke_pairing()
+                return
+            if self.bridge.require_single_pairing and self.headers.get_all("X-LinkDesk-Pairing", []) != ["single"]:
+                raise ProtocolError(403, "请通过 USB 升级头显助手。")
+            if self.bridge.is_revoked():
+                raise ProtocolError(401, "头显已撤销本机配对。")
             if self.command == "POST" and self.path == "/v1/poll":
                 self.poll()
                 return

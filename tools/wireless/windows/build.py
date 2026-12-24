@@ -166,6 +166,12 @@ with zipfile.ZipFile(stage, "w", zipfile.ZIP_DEFLATED) as out:
 with zipfile.ZipFile(stage) as z:
     if z.testzip() or len(set(z.namelist())) != len(z.namelist()):
         raise SystemExit("压缩包校验失败。")
+    for source, packaged in (
+        (src / "cast_bridge.py", "runtime/cast_bridge.py"),
+        (src.parent / "pico-cast/main.cjs", "runtime/PicoCast/component/main.cjs"),
+    ):
+        if z.read(packaged) != source.read_bytes():
+            raise SystemExit("投屏接收器与控制端版本不一致。")
     for file in ("VR LinkDesk.exe", "runtime/pythonw.exe", "runtime/PicoCast/runtime/electron.exe"):
         data = z.read(file)
         pe = int.from_bytes(data[60:64], "little")

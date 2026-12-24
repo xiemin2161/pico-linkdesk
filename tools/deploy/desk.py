@@ -32,8 +32,14 @@ def bind(token=None, cancelled=lambda: False):
     if server is not None:
         command += ["-P", str(server)]
     command += ["-s", target]
+    wireless_transport = not w.possible_usb(target)
+
+    def check_revocation():
+        if wireless_transport and (w.pairing_revoked(key) or w.legacy_revocation_unbound()):
+            raise RuntimeError(w.REVOKED_PAIRING)
 
     def invoke(*args, timeout=120, progress=None, verify=False, source=None, destination=None):
+        check_revocation()
         cleanup = args[:2] == ("shell", "rm")
         if not cleanup and cancelled():
             raise RuntimeError("已取消安装。")
@@ -60,6 +66,7 @@ def bind(token=None, cancelled=lambda: False):
             end = time.monotonic() + (timeout or 3600)
             try:
                 while p.poll() is None:
+                    check_revocation()
                     if not cleanup and cancelled():
                         raise RuntimeError("已取消安装。")
                     if time.monotonic() > end:
@@ -104,9 +111,12 @@ def bind(token=None, cancelled=lambda: False):
                 raise RuntimeError("已取消安装。") from exc
             if retryable and re.fullmatch(r"[0-9.]+:[0-9]+", target):
                 try:
-                    w.via(server, "connect", target)
+                    with w.auto_lock(key):
+                        check_revocation()
+                        w.via(server, "connect", target)
                     if w.identity(target, server)[0] != key:
                         raise RuntimeError("重连后头显已变化，操作已停止。")
+                    w.require_wireless_pairing(key, server, target)
                     return invoke(*args, timeout=timeout, progress=progress, **streams)
                 except (OSError, subprocess.SubprocessError):
                     pass

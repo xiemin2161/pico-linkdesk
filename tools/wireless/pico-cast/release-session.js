@@ -1,38 +1,40 @@
-(async () => {
+(phase => {
   function button(label) {
-    return Array.from(document.querySelectorAll('button,[role="button"]')).find(element =>
+    const matches = Array.from(document.querySelectorAll('button,[role="button"]')).filter(element =>
       (element.innerText || element.textContent).trim() === label && !element.disabled &&
       element.getAttribute('aria-disabled') !== 'true' && element.getClientRects().length &&
       getComputedStyle(element).visibility === 'visible');
+    return matches.length === 1 ? matches[0] : null;
   }
 
-  if (button('建立投屏')) return true;
-  if (!document.querySelector('video')) return false;
+  const video = document.querySelector('video');
+  const playing = video && !video.ended && !video.paused && video.readyState >= 2 &&
+    video.getClientRects().length && getComputedStyle(video).visibility === 'visible';
+  if (button('建立投屏') && !playing) return 'confirmed';
+  if (phase === 'receipt') return phase;
 
-  // PICO only shows the end control when the pointer moves over the playback area.
-  const x = Math.floor(innerWidth / 2);
-  const y = Math.floor(innerHeight / 2);
-  const target = document.elementFromPoint(x, y);
-  const pointer = { bubbles: true, clientX: x, clientY: y, view: window };
-  target?.dispatchEvent(new MouseEvent('mouseover', pointer));
-  target?.dispatchEvent(new MouseEvent('mousemove', pointer));
-
-  const deadline = performance.now() + 1800;
-  let opened = false;
-  let confirmed = false;
-  while (performance.now() < deadline) {
-    if (button('建立投屏')) return true;
-    const confirm = opened && !confirmed && document.body.innerText.includes('结束投屏？') && button('结束');
-    if (confirm) {
-      confirmed = true;
-      confirm.click();
-    }
-    const end = !opened && button('结束投屏');
-    if (end) {
-      opened = true;
-      end.click();
-    }
-    await new Promise(resolve => setTimeout(resolve, 60));
+  const dialog = /结束投屏[？?]/.test(document.body?.innerText ?? '');
+  if (phase === 'dialog') {
+    const confirm = dialog && button('结束');
+    if (!confirm) return phase;
+    confirm.click();
+    return 'receipt';
   }
-  return false;
-})();
+
+  const end = button('结束投屏');
+  if (end && !dialog) {
+    end.click();
+    return 'dialog';
+  }
+  if (video && !dialog) {
+    // PICO hides the controls again when the pointer stops moving.
+    const rect = video.getBoundingClientRect();
+    const x = Math.floor(rect.left + rect.width / 2) + (Math.floor(performance.now() / 100) % 2);
+    const y = Math.floor(rect.top + rect.height / 2);
+    const target = document.elementFromPoint(x, y) || video;
+    const pointer = { bubbles: true, clientX: x, clientY: y, view: window };
+    target.dispatchEvent(new MouseEvent('mouseover', pointer));
+    target.dispatchEvent(new MouseEvent('mousemove', pointer));
+  }
+  return phase;
+})

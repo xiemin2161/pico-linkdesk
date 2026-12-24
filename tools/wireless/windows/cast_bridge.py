@@ -3,8 +3,10 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import secrets
+import socket
 import subprocess
-from threading import Thread
+from threading import Lock, Thread
 from urllib.parse import urlsplit
 
 NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -26,21 +28,24 @@ def cast_url(value):
     return None
 
 
-def verified_address(status, direct):
+def cast_addresses(status, direct):
+    """Use the same current target and paired peer as the Mac receiver."""
+    target = status.get("token") or status.get("autoToken")
+    primary = fallback = None
+    if status.get("wifiPairingRevoked") or status.get("vendor") not in (None, "", "pico"):
+        return None, None
     if status.get("vendor") == "pico" and (status.get("live") or status.get("online")):
-        address = cast_url((status.get("endpoint") or "").partition(":")[0])
-        if address:
-            return address
-    target = status.get("autoToken") or status.get("token")
-    if (direct.get("online") and direct.get("paired") and direct.get("headsetToken")
-            and (not target or direct["headsetToken"] == target)):
-        return cast_url(direct.get("headsetAddress"))
-    return None
+        primary = cast_url((status.get("endpoint") or "").partition(":")[0])
+    if (direct.get("online") and direct.get("paired") and not direct.get("awaitingConfirmation")
+            and direct.get("headsetToken") and (not target or direct["headsetToken"] == target)
+            and (not primary or target)):
+        fallback = cast_url(direct.get("headsetAddress"))
+    return primary or fallback, fallback if primary and primary != fallback else None
 
 
 class Receiver:
-    def __init__(self, address, folder, notify):
-        if not address or cast_url(address) != address:
+    def __init__(self, address, folder, notify, fallback=None):
+        if not address or cast_url(address) != address or (fallback and cast_url(fallback) != fallback):
             raise ValueError("投屏地址无效")
         base = Path(__file__).resolve().parent / "PicoCast"
         profile = Path(os.environ["LOCALAPPDATA"]) / "VR LinkDesk" / "PicoCast"
@@ -49,24 +54,73 @@ class Receiver:
         self.ready = False
         self.tasks = {}
         self.exiting = False
-        self.process = subprocess.Popen(
-            [base / "runtime/electron.exe", base / "component/main.cjs", address, profile, folder],
-            cwd=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW, text=True, encoding="utf-8", errors="replace",
-            env={k:v for k,v in os.environ.items() if not k.startswith(("ELECTRON_", "NODE_"))})
-        Thread(target=self._read, args=(notify,), daemon=True).start()
+        # GUI Electron on Windows can see EOF on inherited stdin at startup.
+        self._lock = Lock()
+        self._control = None
+        self._pending = []
+        listener = socket.socket()
+        token = secrets.token_hex(32)
+        try:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(0.25)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("ELECTRON_", "NODE_"))}
+            env.update(LINKDESK_CAST_PORT=str(listener.getsockname()[1]), LINKDESK_CAST_TOKEN=token)
+            # Electron rejects URL arguments followed by paths without a separator.
+            self.process = subprocess.Popen(
+                [base / "runtime/electron.exe", base / "component/main.cjs", "--", address, profile, folder,
+                 *([fallback] if fallback else [])],
+                cwd=base, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+        except OSError:
+            listener.close()
+            raise
+        Thread(target=self._read, args=(listener, token, notify), daemon=True).start()
 
-    def _read(self, notify):
-        with self.process.stdout as output:
-            for line in output:
-                notify(self, line.strip())
-        self.process.wait()
-        self.process.stdin.close()
-        notify(self, "exited")
+    def _read(self, listener, token, notify):
+        try:
+            with listener:
+                while self.process.poll() is None:
+                    try:
+                        client, _ = listener.accept()
+                    except TimeoutError:
+                        continue
+                    with client, client.makefile("rb") as stream:
+                        client.settimeout(1)
+                        try:
+                            if not secrets.compare_digest(stream.readline(66), token.encode() + b"\n"):
+                                continue
+                        except OSError:
+                            continue
+                        listener.close()
+                        client.settimeout(None)
+                        with self._lock:
+                            self._control = client
+                            for data in self._pending:
+                                client.sendall(data)
+                            self._pending.clear()
+                        for line in stream:
+                            notify(self, line.decode("utf-8", "replace").strip())
+                        break
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                self._control = None
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+                self.process.wait()
+            notify(self, "exited")
 
     def command(self, action):
-        try:
-            self.process.stdin.write(json.dumps({"command": action}) + "\n")
-            self.process.stdin.flush()
-        except (OSError, ValueError):
-            pass
+        data = (json.dumps({"command": action}) + "\n").encode()
+        with self._lock:
+            if self._control is None:
+                self._pending.append(data)
+            else:
+                try:
+                    self._control.sendall(data)
+                except OSError:
+                    pass

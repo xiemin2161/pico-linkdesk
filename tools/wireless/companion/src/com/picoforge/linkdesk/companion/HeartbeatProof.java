@@ -11,9 +11,17 @@ import javax.crypto.spec.SecretKeySpec;
 
 final class HeartbeatProof {
     static boolean confirmsPairing(String pin, String token, String nonce, String proof) {
+        return pairingAction("Confirmation", pin, token, nonce, proof);
+    }
+
+    static boolean releasesPairing(String pin, String token, String nonce, String proof) {
+        return pairingAction("Release", pin, token, nonce, proof);
+    }
+
+    private static boolean pairingAction(String action, String pin, String token, String nonce, String proof) {
         if (pin == null || !pin.matches("[0-9a-f]{64}") || nonce == null
                 || !nonce.matches("[0-9a-f]{64}") || token == null || !token.matches("[0-9a-f]{64}")) return false;
-        return matches(token, "VRLinkDeskPairingConfirmation/v1\n" + pin + "\n" + nonce, proof);
+        return matches(token, "VRLinkDeskPairing" + action + "/v1\n" + pin + "\n" + nonce, proof);
     }
 
     static boolean valid(String pin, String token, long timestamp, boolean online,

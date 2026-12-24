@@ -3,8 +3,12 @@ import json
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 with patch.dict(os.environ, FORGE_ROOT=os.environ.get("LINKDESK_TEST_WORK", ".")):
     import direct_session as d
+
+REVISION = "01234567-89ab-cdef-0123-456789abcdef"
 
 
 class UpdateHandoffTests(unittest.TestCase):
@@ -37,6 +41,62 @@ class UpdateHandoffTests(unittest.TestCase):
             self.assertTrue(session.request({"op": "begin-update-handoff"})["data"])
 
 class PairingTests(unittest.TestCase):
+    def test_headset_revocation_persists_before_ack_and_is_seen_after_restart(self):
+        headset = "a" * 64
+        peer = {"headsetToken": headset, "host": "192.168.1.2", "token": "b" * 64}
+        with TemporaryDirectory(dir=os.getenv("LINKDESK_TEST_WORK")) as directory:
+            folder = Path(directory)
+            direct = folder / "direct"
+            direct.mkdir()
+            config = direct / "peer.json"
+            config.write_text(json.dumps(peer), "utf-8")
+            with patch.object(d.w, "folder", folder), patch.object(d.w, "DIRECT_FOLDER", direct), \
+                 patch.object(d, "CONFIG", config), patch.object(d.w, "disconnect_revoked_wifi") as disconnect:
+                session = d.Session()
+                session.bridge = Mock(revoked=False)
+                session.bridge.revoke.side_effect = lambda: setattr(session.bridge, "revoked", True)
+
+                def acknowledge():
+                    self.assertTrue(d.w.pairing_revoked(headset))
+                    self.assertFalse(d.w.auto_state(headset)["enabled"])
+                    self.assertTrue(session.bridge.revoked)
+                    disconnect.assert_not_called()
+
+                d.w.save_auto("c" * 64, enabled=True)
+                session.revoke_from_headset(session.peer, session.bridge, acknowledge)
+                disconnect.assert_called_once_with(headset, None)
+                self.assertTrue(d.w.auto_state("c" * 64)["enabled"])
+                self.assertTrue(config.exists())
+                restarted = d.Session()
+                self.assertFalse(restarted.request({"op": "status"})["data"]["paired"])
+                self.assertFalse(config.exists())
+                self.assertTrue(d.w.pairing_revoked(headset))
+
+    def test_legacy_pairing_requires_positive_proof_before_wireless_operations(self):
+        headset = "a" * 64
+        peer = {"host": "192.168.1.2", "token": "b" * 64}
+        with patch.object(d.w, "paired_peer", return_value=peer), \
+             patch.object(d.w, "pairing_status", side_effect=[0, 1]), \
+             patch.object(d.w, "revoke_pairing") as revoke:
+            with self.assertRaisesRegex(RuntimeError, "暂时无法核验"):
+                d.w.require_wireless_pairing(headset, 5037, "wireless")
+            d.w.require_wireless_pairing(headset, 5037, "wireless")
+            revoke.assert_not_called()
+
+    def test_explicit_absence_requires_bound_headset_and_companion_authenticity(self):
+        headset = "a" * 64
+        peer = {"headsetToken": headset, "token": "b" * 64}
+        with patch.object(d.w, "verify_auto_peer", return_value="B3110"), \
+             patch.object(d.w, "certificate_pin", return_value="c" * 64), \
+             patch.object(d.w, "pairing_receipt", return_value=(3, REVISION)), \
+             patch.object(d.w, "supports_wireless_setup", return_value=True), \
+             patch.object(d.w, "companion_state", side_effect=["unknown", "ready", "ready"]) as companion:
+            self.assertEqual(d.w.pairing_status(headset, 5037, "wireless", peer), 0)
+            self.assertEqual(d.w.pairing_status(headset, 5037, "wireless", peer), 3)
+            del peer["headsetToken"]
+            self.assertEqual(d.w.pairing_status(headset, 5037, "wireless", peer), 0)
+            self.assertEqual(companion.call_count, 3)
+
     def test_awake_callback_requires_confirmed_current_peer_and_bound_headset(self):
         token = "a" * 64
         with patch.object(d, "CONFIG") as config, patch.object(d, "Bridge") as bridge, \
@@ -94,11 +154,78 @@ class PairingTests(unittest.TestCase):
             via.assert_not_called()
 
     def test_device_changed_or_install_failed(self):
-        for outcome, second in [("Failure","a"),("Success","b")]:
-            with patch.object(d.w, "identity", side_effect=[("a","other"),(second,"other")]), patch.object(d.w,"shell",return_value="1"), patch.object(d.w,"ensure_companion",side_effect=RuntimeError("安装失败") if outcome == "Failure" else None), patch.object(d.subprocess,"run") as run:
+        for model, failure in (("", None), ("PICO", RuntimeError("安装失败"))):
+            with patch.object(d.w, "verify_auto_peer", return_value=model), \
+                 patch.object(d.w, "supports_wireless_setup", return_value=False), \
+                 patch.object(d.w, "ensure_companion", side_effect=failure), \
+                 patch.object(d.w, "pairing_receipt") as receipt:
                 with self.assertRaises(RuntimeError):
-                    d.launch(None,"usb","a","192.168.1.1","pin","token")
-                run.assert_not_called()
+                    d.Session().prepare_pairing(None, "usb", "a"*64, "192.168.1.1", {})
+                receipt.assert_not_called()
+
+    def test_preflight_blocks_other_and_unresolved_legacy_binding_without_launching(self):
+        headset = "a" * 64
+        with patch.object(d, "CONFIG") as config, \
+             patch.object(d, "verified_usb", return_value=(5037, "usb", "192.168.1.2")), \
+             patch.object(d, "identity", return_value=("cert", "key", "b" * 64)), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO"), \
+             patch.object(d.w, "supports_wireless_setup", return_value=False), \
+             patch.object(d.w, "ensure_companion"), patch.object(d.w, "pairing_receipt") as receipt, \
+             patch.object(d, "launch") as launch, patch.object(d, "Bridge") as bridge:
+            config.is_file.return_value = False
+            session = d.Session()
+            for code, revision, message in ((4, REVISION, d.w.OTHER_COMPUTER_PAIRED),
+                                            (5, REVISION, d.w.LEGACY_PAIRING_SELECTION),
+                                            (1, "", d.w.PAIRING_UPDATE_REQUIRED)):
+                receipt.return_value = (code, revision)
+                self.assertEqual(session.request(dict(op="pair", token=headset)), dict(ok=False, error=message))
+            launch.assert_not_called()
+            bridge.assert_not_called()
+            self.assertIsNone(session.pending)
+
+    def test_offline_release_keeps_config_and_listener(self):
+        headset = "a" * 64
+        with patch.object(d, "CONFIG") as config, patch.object(d.w, "run", side_effect=RuntimeError("离线")), \
+             patch.object(d.w, "disconnect_paired_wifi") as disconnect:
+            config.read_text.return_value = json.dumps(dict(headsetToken=headset, token="b"*64))
+            session = d.Session()
+            session.bridge = Mock(revoked=False)
+            with self.assertRaisesRegex(RuntimeError, "暂时无法在头显上解除"):
+                session.handle("unpair")
+            session.bridge.stop.assert_not_called()
+            config.unlink.assert_not_called()
+            disconnect.assert_not_called()
+
+    def test_missing_confirmation_receipt_recovers_same_computer_from_verified_usb(self):
+        headset, secret, pin = "a" * 64, "b" * 64, "c" * 64
+        peer = dict(headsetToken=headset, host="192.168.1.2", token=secret)
+        with TemporaryDirectory(dir=os.getenv("LINKDESK_TEST_WORK")) as folder, \
+             patch.object(d, "HOME", Path(folder)), patch.object(d, "CONFIG", Path(folder)/"peer.json"), \
+             patch.object(d, "verified_usb", return_value=(5037, "usb", peer["host"])), \
+             patch.object(d, "identity", return_value=("cert", "key", pin)), \
+             patch.object(d.secrets, "token_hex", return_value=secret), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO"), \
+             patch.object(d.w, "supports_wireless_setup", return_value=False), \
+             patch.object(d.w, "ensure_companion"), patch.object(d.w, "pairing_receipt",
+                 side_effect=[(3, REVISION), (1, REVISION)]) as receipt, \
+             patch.object(d.w, "confirm_pairing", return_value=True) as confirmed, \
+             patch.object(d, "launch") as launch, patch.object(d, "Bridge"):
+            session = d.Session()
+            session.handle("pair", token=headset)
+            candidate = d.HOME / "pending-peer.json"
+            self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(candidate.read_text("utf-8")), peer)
+            self.assertFalse(d.CONFIG.exists())
+            session.close()
+
+            restarted = d.Session()
+            self.assertIsNone(restarted.peer)
+            self.assertIn("已恢复", restarted.handle("pair", token=headset))
+            self.assertEqual(json.loads(d.CONFIG.read_text("utf-8")), peer)
+            self.assertFalse(candidate.exists())
+            receipt.assert_called_with(5037, "usb", pin, secret, "PAIRING_STATUS")
+            confirmed.assert_called_once_with(5037, "usb", pin, secret, host=peer["host"])
+            self.assertEqual(launch.call_count, 1)
 
     def test_unpair_disconnects_only_bound_wifi_and_pauses_enabled_preference(self):
         token = "a" * 64
@@ -111,7 +238,8 @@ class PairingTests(unittest.TestCase):
                 d.w, "recorded_network_server", return_value=5040), patch.object(
                 d.w, "server_devices", side_effect=rows.get), patch.object(d.w, "identity",
                 side_effect=lambda serial, port: (token if serial == target else "b"*64, "PICO")) as identify, patch.object(
-                d.w, "via") as adb:
+                d.w, "via") as adb, patch.object(d.Session, "release_headset_pairing", return_value=token), \
+                patch.object(d.w, "revoke_pairing"):
             config.read_text.return_value = json.dumps(dict(headsetToken=token))
             session = d.Session()
             with self.assertRaisesRegex(RuntimeError, "仍在连接"):
@@ -126,7 +254,9 @@ class PairingTests(unittest.TestCase):
             self.assertEqual(len(rows[5037]), 2)
 
     def test_unpair_stops_listener(self):
-        with patch.object(d,"CONFIG") as config, patch.object(d,"identity", return_value=("cert","key","pin")), patch.object(d,"Bridge") as bridge:
+        with patch.object(d,"CONFIG") as config, patch.object(d,"identity", return_value=("cert","key","pin")), \
+             patch.object(d,"Bridge") as bridge, patch.object(d.Session,"release_headset_pairing", return_value="a"*64), \
+             patch.object(d.w,"revoke_pairing"), patch.object(d.w,"disconnect_paired_wifi"):
             config.read_text.return_value='{"host":"192.168.1.2","token":"test"}'
             session=d.Session()
             session.handle("status")
@@ -142,7 +272,11 @@ class PairingTests(unittest.TestCase):
              patch.object(d, "HOME", Path(directory)), patch.object(d, "CONFIG", Path(directory)/"peer.json"), \
              patch.object(d, "verified_usb", return_value=(None, "usb", "192.168.1.2")), \
              patch.object(d, "identity", return_value=("cert", "key", "pin")), \
-             patch.object(d, "Bridge", return_value=Mock()) as bridge, patch.object(d, "launch"):
+             patch.object(d, "Bridge", return_value=Mock()) as bridge, patch.object(d, "launch"), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO"), \
+             patch.object(d.w, "supports_wireless_setup", return_value=False), patch.object(d.w, "ensure_companion"), \
+             patch.object(d.w, "pairing_receipt", side_effect=[(3, REVISION), (1, REVISION)]), \
+             patch.object(d.w, "confirm_pairing", return_value=False):
             session = d.Session()
             session.handle("pair", token="a"*64)
             bridge.return_value.status.return_value = {"online": False}
@@ -197,6 +331,20 @@ class PairingTests(unittest.TestCase):
         with patch.object(d.w, "companion_state", return_value="ready"), \
              patch.object(d.w, "shell", side_effect=["missing", "", "still missing"]):
             self.assertIn("重新设置", session.restore_wireless_permission(token))
+
+    def test_only_authenticated_live_bridge_can_resume_saved_wireless_preference(self):
+        session = d.Session()
+        session.peer = {"headsetToken": "a" * 64, "host": "127.0.0.1", "token": "b" * 64}
+        session.bridge = Mock()
+        session.bridge.status.return_value = {"online": False}
+        with patch.object(d.w, "auto_state", return_value={"enabled": True}), patch.object(d.w, "run") as run:
+            status = session.handle("status", usbToken="", wirelessToken="")
+            self.assertEqual(status["pairingHint"], d.w.UNVERIFIED_PAIRING)
+            run.assert_not_called()
+            session.bridge.status.return_value = {"online": True}
+            session.handle("status", usbToken="", wirelessToken="")
+            session.handle("status", usbToken="", wirelessToken="")
+            run.assert_called_once_with("status", authenticated_peer=session.peer)
 
     def test_existing_pair_restores_once_per_usb_connection(self):
         session = d.Session()
@@ -285,7 +433,7 @@ class PairingTests(unittest.TestCase):
         session.pin = "b" * 64
         with patch.object(d.w, "run", return_value=(headset, "pico", 5037, "usb")) as run, \
              patch.object(d.w, "verify_auto_peer", return_value=True), \
-             patch.object(d.w, "confirm_pairing", side_effect=[False, True]):
+             patch.object(d.w, "pairing_status", side_effect=[0, 1]):
             self.assertFalse(session.verify_paired_usb("d" * 64))
             run.assert_not_called()
             self.assertFalse(session.verify_paired_usb(headset))
@@ -305,6 +453,8 @@ class PairingTests(unittest.TestCase):
              patch.object(d, "Bridge", return_value=Mock()) as bridge, patch.object(d, "launch"), \
              patch.object(d.w, "run", return_value=(headset, "B3110", 5037, "usb")) as run, \
              patch.object(d.w, "verify_auto_peer", return_value="B3110") as verify, \
+             patch.object(d.w, "supports_wireless_setup", return_value=False), patch.object(d.w, "ensure_companion"), \
+             patch.object(d.w, "pairing_receipt", side_effect=[(3, REVISION), (1, REVISION), (1, REVISION)]), \
              patch.object(d.w, "confirm_pairing", side_effect=[False, True]) as receipt:
             bridge.return_value.status.return_value = {"online": False}
             session = d.Session()
@@ -314,7 +464,7 @@ class PairingTests(unittest.TestCase):
             run.assert_not_called()
             self.assertTrue(session.handle("status", usbToken=headset)["awaitingConfirmation"])
             self.assertFalse(d.CONFIG.exists())
-            receipt.assert_called_once_with(5037, "usb", pin, original["token"])
+            receipt.assert_called_once_with(5037, "usb", pin, original["token"], host=original["host"])
             session.handle("status", usbToken=headset)
             self.assertEqual(receipt.call_count, 1)
             session.pairing_usb_retry_at = 0
@@ -420,6 +570,8 @@ class WirelessHeartbeatTests(unittest.TestCase):
             run.assert_called_once()
             session.handle("status")
             heartbeat.assert_called_once()
+            session.handle("status", wirelessToken="", wifiVerificationPending=True)
+            heartbeat.assert_called_once()
             session.handle("status", wirelessToken="")
             heartbeat.assert_called_with(*route, online=False)
             count = heartbeat.call_count
@@ -505,12 +657,9 @@ class WirelessHeartbeatTests(unittest.TestCase):
         session = self.session()
         del session.peer["headsetToken"]
         with patch.object(d.w, "run", return_value=(self.HEADSET, "PICO", 5037, "usb")), \
-             patch.object(d.w, "verify_auto_peer", return_value="PICO") as verify, \
-             patch.object(d.w, "wireless_heartbeat", return_value=True) as heartbeat:
+             patch.object(d.w, "pairing_status", side_effect=[1, 0]) as status:
             self.assertTrue(session.verify_legacy_usb(self.HEADSET))
-            verify.assert_called_once_with(self.HEADSET, 5037, "usb")
-            heartbeat.assert_called_once_with(5037, "usb", self.PIN, self.SECRET, online=False)
-            heartbeat.return_value = False
+            status.assert_called_once_with(self.HEADSET, 5037, "usb", session.peer)
             self.assertFalse(session.verify_legacy_usb(self.HEADSET))
 
     def test_computer_name_is_not_network_address(self):
@@ -561,6 +710,7 @@ class WirelessHeartbeatTests(unittest.TestCase):
                  patch.object(d.w, "auto_lock", return_value=nullcontext()), \
                  patch.object(d.w.time, "sleep"), \
                  patch.object(d.w, "certificate_pin", return_value=self.PIN), \
+                 patch.object(d.w, "pairing_status", return_value=1), \
                  patch.object(d.w, "verify_auto_peer", return_value="PICO") as verify, \
                  patch.object(d.w, "wireless_heartbeat", side_effect=[result]) as heartbeat, \
                  patch.object(d.w, "via") as via:
