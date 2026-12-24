@@ -2,7 +2,7 @@
 
 在 Mac 和 Windows 上连接 PICO 或 Quest 头显，安装应用、传输文件、清理存储空间。支持 PICO 网页投屏的头显还可以把画面传到电脑上，直接截图或录屏。
 
-[下载安装](#下载-08312) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
+[下载安装](#下载-0841) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
 
 ## 头显实时投屏
 
@@ -12,27 +12,27 @@
 
 本文图片均为 Mac 客户端 0.83.3 连接 PICO Space Pro 时的实拍截图。后续版本的界面可能已有调整。
 
-## 下载 0.83.12
+## 下载 0.84.1
 
 头显助手为通用 APK，最低要求 Android 11（API 30）和 ARM64。使用桌面端时通常无需手动下载。
 
 | 平台 | 安装包 |
 | --- | --- |
-| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.83.12.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.12/VR-LinkDesk-macOS-arm64-0.83.12.dmg) |
-| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.83.12-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.12/VR-LinkDesk-Windows-x64-0.83.12-Setup.exe) |
-| 通用头显助手 | [VR-LinkDesk-PICO-arm64-0.83.12.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.12/VR-LinkDesk-PICO-arm64-0.83.12.apk) |
+| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.84.1.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.84.1/VR-LinkDesk-macOS-arm64-0.84.1.dmg) |
+| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.84.1-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.84.1/VR-LinkDesk-Windows-x64-0.84.1-Setup.exe) |
+| 通用头显助手 | [VR-LinkDesk-PICO-arm64-0.84.1.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.84.1/VR-LinkDesk-PICO-arm64-0.84.1.apk) |
 
-查看 [0.83.12 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.83.12)。电脑端通过 USB 连接后会检查内置头显助手，缺少时可按提示安装。
+查看 [0.84.1 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.84.1)。电脑端通过 USB 连接后会检查内置头显助手，缺少时可按提示安装。
 
 SHA-256：
 
-- Mac DMG：37e8c281256260245f40c21391c49a80eb973ca8dd2dc44795d3aa9ab79943e1
-- Windows 安装包：8871da28b3dd2fe60d44cb3807a9072612e787f054efb0ec12c5632c1463a944
-- 通用助手 APK：234f2cd3c3cb4613ffca848fac420e326826d584eae13bb12cf5a4504e61f3ee
+- Mac DMG：81ced8bb0382944f54786ae7ea5e1a291335c60feff6b6d23c2d4e11f171f136
+- Windows 安装包：4edb90f13f77ab357654f3c051b4767e52123b80ec319831a6b2b7f26671ff6c
+- 通用助手 APK：319bb424454e105f507e7c0f40fa0fafbed7b40afba858945e3d7baee250be71
 
 Mac DMG 使用 Apple Development 签名，未经 Apple 公证。Gatekeeper 可能阻止它在未信任该开发证书的 Mac 上启动。请保持系统安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 
-[查看完整更新日志](CHANGELOG.md) · [下载 SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.83.12/SHA256SUMS.txt)
+[查看完整更新日志](CHANGELOG.md) · [下载 SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.84.1/SHA256SUMS.txt)
 
 ## 设备兼容性
 
@@ -109,13 +109,13 @@ Mac、Windows 和 Android 普通与空间界面的蓝色操作按钮使用浅蓝
 
 更新入口的向上箭头配合圆环显示进度。空间头显界面使用双层箭头，滚入中心后绕竖直 Y 轴立体自转，再滚出。普通界面的箭头连续向上移动。
 
-**旧版点击更新提示任务占用？** 关闭正在执行的操作后重试。若仍被拦截，退出客户端，从本页顶部手动下载 0.83.12 安装包覆盖更新。Mac 请先退出应用再替换，Windows 使用原安装目录。更新失败原因可在新版「操作日志」查看。
+**旧版点击更新提示任务占用？** 关闭正在执行的操作后重试。若仍被拦截，退出客户端，从本页顶部手动下载 0.84.1 安装包覆盖更新。Mac 请先退出应用再替换，Windows 使用原安装目录。更新失败原因可在新版「操作日志」查看。
 
 **更新客户端**　Mac 检测到新版时，点击绿色版本标签旁的圆形箭头，外圈会显示下载进度。下载失败时可在「操作日志」查看原因。
 
 从 0.83.7 起，Mac 和 Windows 会在本机保留下载进度。断网或重启后，再次点击更新即可续传同一个安装包。如果服务器不支持续传，客户端会重新下载。早于 0.83.7 的版本升级时仍使用旧的下载方式，遇到问题可直接使用本页顶部的安装包。
 
-在左下角打开「设置」，可检查版本、设置开机启动和关闭窗口后的行为。Mac 还提供输入设备锁定与收音保护，查看输入电平需要麦克风权限。
+在左下角打开「设置」，可检查版本、设置开机启动和关闭窗口后的行为。 设置页更新日志展示当前版本及待更新版本的变化。Mac 还提供输入设备锁定与收音保护，查看输入电平需要麦克风权限。
 
 ![客户端设置](docs/screenshots/0.83.7/mac-settings.png)
 
