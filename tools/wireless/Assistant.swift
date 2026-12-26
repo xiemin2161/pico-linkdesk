@@ -54,39 +54,150 @@ struct ConnectionLogStep: Decodable {
     let stage, state, code, message, action: String
 }
 
+enum CompanionVersionCheck:String {
+    case current, available, newer, missing
+
+    var message:String {
+        switch self {
+        case .current: return "头显助手版本与当前客户端版本一致"
+        case .available: return "发现新版头显助手，请点击上箭头更新。"
+        case .newer: return "头显助手版本更高，请升级电脑客户端。"
+        case .missing: return "未找到头显助手，请连接 USB 并重新配对。"
+        }
+    }
+}
+
 struct Link: Decodable {
+    var companionVersion:String?
+
+    func assistantVersion(_ status:DirectSession.Status?) -> String? {
+        guard wifiPairingRevoked != true, status?.paired != false, status?.awaitingConfirmation != true else { return nil }
+        func valid(_ value:String?) -> String? {
+            guard let value, value.range(of:#"^[0-9]{1,3}(?:\.[0-9]{1,3}){2}$"#,options:.regularExpression) != nil else { return nil }
+            return value
+        }
+        if let paired = status?.headsetToken, !paired.isEmpty {
+            guard target == nil || target == paired, !usb || autoToken == nil || autoToken == paired else { return nil }
+            if status?.online == true, let version = valid(status?.companionVersion) { return version }
+            return companionCheckToken == paired ? valid(companionVersion) : nil
+        }
+        return pairingVerified == true && companionCheckToken != nil ? valid(companionVersion) : nil
+    }
+    func verifiedWiFi(for expected:String?) -> Bool {
+        guard let expected, !expected.isEmpty else { return false }
+        return wifiConnected && target == expected && pairingVerified == true &&
+            wifiVerificationPending != true && wifiPairingRevoked != true
+    }
+    var deviceIdentity: [String:String]?
+    var usbChoices: [[String:String]]?
     var connectionLog: [ConnectionLogStep]?
     var usb = false, online = false, listening = false, endpoint = "", live = false, enrolled = false, updated = 0.0
     var model = "", image = ""
     var token: String?, vendor: String?, hint: String?, usbHint: String?, mode: String?
     var autoEnabled: Bool?, autoAvailable: Bool?, autoOffer: Bool?, autoActive: Bool?, autoPending: Bool?, pairingVerified: Bool?
+    var autoPaused: Bool?
     var headsetWifiEnabled: Bool?
+    var headsetWirelessReady: Bool?
+    var wirelessPrepared: Bool?
+    var usbDebuggingEnabled: Bool?
     func refreshFailure(op: String, quiet: Bool) -> String? {
         guard op == "status", !quiet, let step = connectionLog?.first(where: { $0.state == "failed" }) else { return nil }
         let detail = [step.message, step.action].filter { !$0.isEmpty }.joined(separator:" ")
         return detail.isEmpty ? "连接检查失败，请查看日志。" : detail
     }
-    func headsetWirelessHint(_ status: DirectSession.Status?) -> String {
-        let matched = target != nil && wifiPairingRevoked != true && status?.online == true &&
-            status?.awaitingConfirmation != true && status?.verifiedHeadsetToken == target ? status : nil
-        func label(_ value: Bool?) -> String { value.map { $0 ? "已开启" : "已关闭" } ?? "未知" }
-        let enabled = headsetWifiEnabled ?? matched?.wirelessEnabled
-        let automatic = matched?.wirelessSupported == false ? "不支持" : label(matched?.wirelessAutomatic)
-        return "头显无线调试：\(label(enabled))，头显自动开启无线调试：\(automatic)"
-    }
     var wifiVerificationPending: Bool?
     var wifiPairingRevoked: Bool?
     var communityAvailable: Bool?
     var autoToken: String?
+    var usbSession: String?
     var companionState: String?
     var target: String? { (online || usb) && token?.isEmpty == false ? token : nil }
     var usbConnected: Bool { usb && target != nil }
     var usbHelp: String { usb ? "USB 调试已授权。" : usbHint ?? "使用 USB 数据线连接头显。" }
     var wifiConnected: Bool { online && target != nil }
+    var companionCheckToken: String? {
+        if usb { return autoToken?.isEmpty == false ? autoToken : nil }
+        guard wifiConnected, enrolled, pairingVerified == true,
+              wifiPairingRevoked != true, wifiVerificationPending != true else { return nil }
+        return token
+    }
     var canConnect: Bool { wifiPairingRevoked != true && (usb ? live : enrolled && !endpoint.isEmpty) }
     var title: String {
         if usbConnected { return "USB 已连接" }
         return wifiConnected ? "Wi-Fi 已连接" : "未连接"
+    }
+}
+
+extension Link {
+    private func matchedWirelessStatus(_ status: DirectSession.Status?) -> DirectSession.Status? {
+        target != nil && wifiPairingRevoked != true && status?.online == true
+            && status?.awaitingConfirmation != true && status?.verifiedHeadsetToken == target ? status : nil
+    }
+
+    func headsetWirelessEnabled(_ status: DirectSession.Status?) -> Bool? {
+        if matchedWirelessStatus(status)?.wirelessReady == true { return true }
+        return headsetWifiEnabled ?? matchedWirelessStatus(status)?.wirelessEnabled
+    }
+
+    func headsetWirelessReadyForConnect(_ status: DirectSession.Status?) -> Bool {
+        guard wifiPairingRevoked != true else { return false }
+        let matched = matchedWirelessStatus(status)
+        let directReady = matched?.wirelessReady == true
+        guard headsetWirelessEnabled(status) == true else { return false }
+        if let ready = headsetWirelessReady { return ready || directReady }
+        if matched?.wirelessReady == nil {
+            return matched?.online == true && matched?.wirelessEnabled == true
+        }
+        return directReady
+    }
+
+    func headsetWirelessLabel(_ status: DirectSession.Status?) -> String {
+        let enabled = headsetWirelessEnabled(status)
+        if enabled == true { return headsetWirelessReadyForConnect(status) ? "已开启" : "正在开启" }
+        return enabled == false ? "未开启" : "状态未知"
+    }
+
+    func headsetWirelessHint(_ status: DirectSession.Status?) -> String {
+        let matched = matchedWirelessStatus(status)
+        func label(_ value: Bool?) -> String { value.map { $0 ? "已开启" : "已关闭" } ?? "未知" }
+        let enabled = headsetWirelessEnabled(status)
+        let automatic = matched?.wirelessSupported == false ? "不支持" : label(matched?.wirelessAutomatic)
+        let enabledLabel = enabled == true && !headsetWirelessReadyForConnect(status) ? "正在开启" : label(enabled)
+        return "头显无线调试：\(enabledLabel)，头显后台保持：\(automatic)"
+    }
+
+    func headsetWirelessGuidance(_ status: DirectSession.Status?) -> String {
+        if wifiPairingRevoked == true { return "配对已撤销，请在头显端重新确认配对" }
+        if wifiConnected { return "无线调试已连接" }
+        if headsetWirelessReadyForConnect(status) { return "头显无线调试：已开启" }
+        switch headsetWirelessEnabled(status) {
+        case true?: return "头显无线调试正在开启，请等待显示「已开启」"
+        case false?: return "头显端未开启，请先在头显助手点击「开启无线调试」"
+        default: return "头显无线调试状态未知，请先在头显端确认"
+        }
+    }
+
+    func wifiConnectionAllowed(_ status: DirectSession.Status?) -> Bool {
+        guard wifiPairingRevoked != true else { return false }
+        return wifiConnected || (canConnect && headsetWirelessReadyForConnect(status))
+    }
+
+    func wifiConnectionHint(_ status: DirectSession.Status?) -> String {
+        if wifiPairingRevoked == true { return hint ?? "请在头显端重新配对后再连接。" }
+        if wifiConnected { return "断开本机的 Wi-Fi 调试连接。" }
+        if headsetWirelessReadyForConnect(status) {
+            return canConnect ? "头显无线调试已开启，点击连接本机。" :
+                "头显无线调试已开启，请先通过 USB 完成配对并连接同一 Wi-Fi。"
+        }
+        switch headsetWirelessEnabled(status) {
+        case true?: return "头显无线调试正在开启，请等待头显显示「已开启」后再连接。"
+        case false?: return "请先在头显助手点击「开启无线调试」，确认无线调试已开启后再连接。"
+        default: return "请先在头显端确认无线调试已开启，再点击连接。"
+        }
+    }
+
+    var flowPrepared: Bool {
+        wirelessPrepared == true || headsetWirelessReady == true || autoEnabled == true
     }
 }
 
@@ -205,13 +316,34 @@ struct TaskRecordEvent: Codable {
     let terminal: Bool
     var application: RecordedApplication? = nil
 
+    static func precedes(_ left: Self, _ right: Self) -> Bool {
+        if left.at != right.at { return left.at < right.at }
+        return !left.terminal && right.terminal
+    }
+
+    var diagnosticLine: String {
+        let labels = ["succeeded":"成功","failed":"失败","running":"进行中","cancelled":"已取消","recorded":"记录"]
+        let publicCode = code.range(of:#"^[A-Z]{2,16}(?:_{1,2}[A-Z]{2,24}){1,8}$"#,options:.regularExpression) == nil ? "过程记录" : code
+        return "\(labels[state] ?? "记录")　\(publicCode)　\(elapsedMs) 毫秒"
+    }
+
+    var connectionTopic: String? {
+        let key = code.hasPrefix("HEADSET_") ? String(code.dropFirst(8)).components(separatedBy:"__")[0] : code
+        if key == "WIRELESS_DISCONNECT" || key == "AUTO_PAUSED" { return "Wi-Fi" }
+        let prefixes = [("PAIR", "配对"), ("UNPAIR", "配对"),
+                        ("WIFI_AUTO_", "自动重连"), ("AUTO_", "自动重连"), ("WIFI_PREPARE", "配对"),
+                        ("WIRELESS_", "无线调试"), ("ASSISTANT_", "助手"), ("COMPANION_", "助手"),
+                        ("AWAKE_", "助手"), ("COMPUTER_", "配对"), ("USB_", "USB"), ("WIFI_", "Wi-Fi")]
+        return prefixes.first { key.hasPrefix($0.0) }?.1
+    }
+
     var safe: Bool {
-        let categories = ["连接与配对", "应用管理", "文件管理", "空间管理", "截图与录制", "截图、录屏与投屏", "更新与设置", "其他"]
+        let categories = ["连接与配对", "头显日志", "应用管理", "文件管理", "空间管理", "截图与录制", "截图、录屏与投屏", "更新与设置", "其他"]
         let fields = [task, stage, message, action]
-        let sensitive = #"(?i)(https?://|(?:[a-z]:\\\\)|/(?:Users|Volumes|home|data|sdcard)/|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[a-f0-9]{48,}\b)"#
+        let sensitive = #"(?i)(https?://|(?:[a-z]:\\\\)|/(?:Users|Volumes|home|data|sdcard)/|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[a-f0-9]{48,}\b|(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2})"#
         return id.range(of:#"^[0-9a-f]{32}$"#,options:.regularExpression) != nil &&
             taskId.range(of:#"^[0-9a-f]{32}$"#,options:.regularExpression) != nil &&
-            categories.contains(category) && ["running","succeeded","failed","cancelled"].contains(state) &&
+            categories.contains(category) && ["running","succeeded","failed","cancelled","recorded"].contains(state) &&
             code.range(of:#"^[A-Z0-9_]{1,64}$"#,options:.regularExpression) != nil &&
             fields.allSatisfy { $0.count <= 240 && $0.range(of:sensitive,options:.regularExpression) == nil } &&
             at.isFinite && startedAt.isFinite && at >= startedAt && elapsedMs >= 0 &&
@@ -234,12 +366,48 @@ struct Record: Codable, Identifiable {
     }
 
     var recordCategory: String { category == "截图与录制" ? "截图、录屏与投屏" : category ?? "应用管理" }
+    var connectionTopic: String? {
+        guard ["连接与配对", "头显日志"].contains(recordCategory) else { return nil }
+        let rows = (events ?? []).reversed()
+        for row in rows where row.state == "failed" && !row.code.hasSuffix("NEEDS_ATTENTION") {
+            if let topic = row.connectionTopic { return topic }
+        }
+        let names = [("自动重连", ["自动重连"]),
+                     ("配对", ["配对", "准备头显无线调试", "准备无线调试", "电脑名称"]),
+                     ("助手", ["助手", "连接电脑", "停止连接重试", "保持头显唤醒"]),
+                     ("无线调试", ["无线调试", "自动开启", "开发者设置"]),
+                     ("Wi-Fi", ["Wi-Fi", "断开无线连接"]), ("USB", ["USB"])]
+        for (topic, hints) in names where hints.contains(where: { name.contains($0) }) { return topic }
+        return rows.lazy.compactMap(\.connectionTopic).first
+    }
+    var failureSummary: String? {
+        guard logOutcome == "failed", let events else { return nil }
+        let failed = events.last { $0.state == "failed" && $0.code != "TASK_FAILED" && $0.safe }
+        guard let detail = failed ?? events.last, detail.safe else { return nil }
+        if detail.code == "TASK_FAILED", let attempted = events.last(where: { $0.state == "running" && $0.code != "TASK_STARTED" && $0.safe }) {
+            return "未完成 · " + attempted.stage
+        }
+        return [detail.stage,detail.message].filter { !$0.isEmpty }.joined(separator:" · ")
+    }
 }
 
 struct NativeTaskRecord {
     let id = UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
     let startedAt = Date().timeIntervalSince1970
     let category, title: String
+
+    var inbox: URL? { TaskEventInbox.directory?.appendingPathComponent(id,isDirectory:true) }
+
+    func detail(_ event:TaskRecordEvent) -> TaskRecordEvent? {
+        // A manual operation can also finish a previously waiting auto-reconnect task.
+        // Only the command's own stages belong to the manual verification task.
+        guard ["连接 Wi-Fi","断开 Wi-Fi","菜单 · 连接 Wi-Fi","菜单 · 断开 Wi-Fi"].contains(event.task) else { return event }
+        guard event.safe, event.code != "TASK_STARTED", !event.terminal || event.state == "failed" else { return nil }
+        return TaskRecordEvent(id:event.id,taskId:id,category:category,task:title,stage:event.stage,
+            state:event.state,code:event.code,message:event.message,action:event.action,
+            at:max(startedAt,event.at),startedAt:startedAt,
+            elapsedMs:max(0,Int((event.at-startedAt)*1000)),terminal:false)
+    }
 }
 
 enum AudioInputPolicy {
@@ -267,13 +435,18 @@ enum TaskRecordStore {
 
     static func merge(_ incoming:[TaskRecordEvent], into history:inout [Record]) -> Bool {
         var changed = false
-        for event in incoming.sorted(by:{ $0.at < $1.at }) where event.safe {
+        for event in incoming.sorted(by:TaskRecordEvent.precedes) where event.safe {
             if let index = history.firstIndex(where:{ $0.taskId == event.taskId }) {
                 var record = history.remove(at:index)
                 var events = record.events ?? []
                 guard !events.contains(where:{ $0.id == event.id }) else { history.insert(record,at:index); continue }
+                if let final = events.first(where: \.terminal), event.terminal || event.at > final.at {
+                    history.insert(record,at:index)
+                    continue
+                }
+                if event.terminal { events.removeAll { $0.at > event.at } }
                 events.append(event)
-                events.sort { $0.at < $1.at }
+                events.sort(by:TaskRecordEvent.precedes)
                 record.events = Array(events.suffix(80))
                 if let newest = events.reversed().compactMap(\.application).first {
                     let earlier = events.reversed().compactMap(\.application).dropFirst()
@@ -1836,10 +2009,30 @@ final class Model: ObservableObject {
         if event.safe { acceptTaskEvents([event]) }
     }
 
+    private var headsetLogsPending = false
+    private var nextHeadsetLogCheck = Date.distantPast
+
+    func pollHeadsetLogs() {
+        guard !headsetLogsPending, ready, link.usb, !busy.hasSuffix("-companion"),
+              let token = link.autoToken, !token.isEmpty, Date() >= nextHeadsetLogCheck,
+              TaskEventInbox.directory != nil,
+              UserDefaults.standard.object(forKey:"keepHistory") as? Bool ?? true else { return }
+        headsetLogsPending = true
+        nextHeadsetLogCheck = Date().addingTimeInterval(8)
+        DispatchQueue.global(qos:.utility).async {
+            _ = try? Self.run(["headset-logs",token])
+            DispatchQueue.main.async { self.headsetLogsPending = false }
+        }
+    }
+
     func consumeTaskEvents() {
-        guard let directory = TaskEventInbox.directory,
+        acceptTaskEvents(Self.takeEvents(TaskEventInbox.directory))
+    }
+
+    private static func takeEvents(_ folder:URL?) -> [TaskRecordEvent] {
+        guard let directory = folder,
               let files = try? FileManager.default.contentsOfDirectory(at:directory,
-                    includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey]) else { return }
+                    includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey]) else { return [] }
         var incoming: [TaskRecordEvent] = []
         for file in files where file.pathExtension == "json" {
             guard file.deletingPathExtension().lastPathComponent.range(of:#"^[0-9a-f]{32}$"#,
@@ -1853,7 +2046,7 @@ final class Model: ObservableObject {
             }
             try? FileManager.default.removeItem(at:file)
         }
-        acceptTaskEvents(incoming)
+        return incoming
     }
 
     private func acceptTaskEvents(_ incoming:[TaskRecordEvent]) {
@@ -2200,23 +2393,78 @@ final class Model: ObservableObject {
     }
 
     @Published var link = Link()
+    private(set) var lastLinkCheck:Date?
+    private(set) var savedIdentity:[String:String]?
+    private(set) var savedIdentityToken:String?
+    private(set) var previousDebugging:(token:String,enabled:Bool,at:Date)?
+    private var expectedHeadset:String? {
+        link.target ?? (link.autoToken?.isEmpty == false ? link.autoToken : directSession?.status?.headsetToken)
+    }
     @Published var busy = ""
     @Published var notice = ""
     @Published var failed = false
     @Published var informational = false
     @Published var ready = false
     @Published private(set) var autoReconnectActive = false
-    @Published var autoSetupToken: String?
-    var autoSetupIncludesPairing = false
-    var autoSetupRestoresPairing = false
     @Published var directPairingToken: String?
+    @Published var directBusy = false
+    @Published fileprivate var navigation: (id:UUID,page:Page,step:DeviceFlowStepID?,assistant:Bool)?
+    fileprivate func navigate(_ page:Page, step:DeviceFlowStepID? = nil, assistant:Bool = false) {
+        navigation = (UUID(),page,step,assistant)
+    }
+    @Published fileprivate var disconnectRequest: DeviceFlowRequest?
+    fileprivate var disconnectFromMenu = false
+    weak var directSession: DirectSession?
+    @Published private(set) var cancellingConnection = false
+    func cancelConnection() {
+        guard connectionOperation == "connect", !cancellingConnection else { return }
+        if queued?.op == "connect" {
+            recordCancellation("手动连接 Wi-Fi",menu:queued?.menu == true)
+            queued = nil
+            toast("已取消连接。",info:true)
+        } else {
+            cancellingConnection = true
+        }
+    }
+    func recordCancellation(_ name:String,menu:Bool = false) {
+        let task = beginRecordedTask("连接与配对",(menu ? "菜单 · " : "") + name)
+        recordTaskStep(task,stage:"取消",state:"cancelled",code:"USER_CANCELLED",message:"操作已取消。",terminal:true)
+    }
+    private func finishConnection(_ task:NativeTaskRecord, cancelling:Bool, confirmed:Bool, usb:Bool = false) {
+        let code = cancelling ? (confirmed ? "USER_CANCELLED" : "WIFI_CANCEL_UNCONFIRMED") :
+            (confirmed ? "TASK_COMPLETED" : "WIFI_NOT_VERIFIED")
+        let message = cancelling ? (confirmed ? "已取消连接。" : "未能确认取消结果，请检查 Wi-Fi 状态。") :
+            (confirmed ? (usb ? "Wi-Fi 已连接，可以拔下 USB。" : "Wi-Fi 已连接。") : "尚未核验无线连接，请重新检测。")
+        recordTaskStep(task,stage:cancelling ? "取消" : "核验连接",
+            state:confirmed ? (cancelling ? "cancelled" : "succeeded") : "failed",
+            code:code,message:message,terminal:true)
+        toast(message,error:!confirmed,info:cancelling && confirmed)
+    }
+    private var checkedUSBSession: String?
+    @Published private var availableCompanionToken:String?
+    private(set) var companionAnimationStart = Date()
+    var companionUpdateAvailable:Bool {
+        availableCompanionToken != nil && availableCompanionToken == link.companionCheckToken
+    }
+    private var retryCompanionAfter = Date.distantPast
     @Published private(set) var checkedCompanionToken: String?
     @Published private(set) var failedCompanionToken: String?
     @Published private var repairedHeadsets = Set(UserDefaults.standard.stringArray(forKey:"repairedHeadsets") ?? [])
-    private(set) var shownAutoOffers = Set<String>()
     private var polling = false
+    private var statusFailures = 0
+    @Published private(set) var linkCheckPending = false
+    func acceptStatusFailure(_ error:Error, actionError:String?, quiet:Bool) -> Bool {
+        statusFailures += 1
+        let retain = ready && statusFailures < 3
+        linkCheckPending = retain
+        if !quiet || (!retain && notice.isEmpty) {
+            let detail = error is DecodingError ? "未能读取连接状态，请刷新重试。" : error.localizedDescription
+            toast(actionError.flatMap { $0.isEmpty ? nil : $0 } ?? detail,error:true)
+        }
+        return retain
+    }
     private var lastLinkObservation = ""
-    private var queued: (op: String, token: String?, completed: ((Link) -> Void)?)?
+    @Published private var queued: (op: String, token: String?, menu:Bool, target:String?, generation:String?, completed: ((Link) -> Void)?)?
     var connectionOperation: String { queued?.op ?? busy }
     private var expiry: DispatchWorkItem?
     func toast(_ text: String, error: Bool = false, info: Bool = false) {
@@ -2226,15 +2474,15 @@ final class Model: ObservableObject {
         failed = error
         let task = DispatchWorkItem { [weak self] in self?.notice = "" }
         expiry = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + (error ? 8 : 4), execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (error ? 6 : 3), execute: task)
     }
 
-    private func observeConnection(_ current:Link) {
+    private func observeConnection(_ current:Link, refresh:Bool, menu:Bool) {
         guard let steps = current.connectionLog, !steps.isEmpty else { return }
-        let fingerprint = steps.map { $0.code }.joined(separator:":")
-        guard fingerprint != lastLinkObservation else { return }
+        let fingerprint = (current.target ?? current.autoToken ?? "") + ":" + steps.map { $0.code }.joined(separator:":")
+        guard refresh || fingerprint != lastLinkObservation else { return }
         lastLinkObservation = fingerprint
-        let task = beginRecordedTask("连接与配对","设备连接状态")
+        let task = beginRecordedTask("连接与配对",refresh ? (menu ? "菜单 · 刷新设备状态" : "刷新设备状态") : "设备连接状态")
         for (index, step) in steps.enumerated() {
             recordTaskStep(task,stage:step.stage,state:step.state,code:step.code,
                 message:step.message,action:step.action,terminal:index == steps.count - 1)
@@ -2260,9 +2508,17 @@ final class Model: ObservableObject {
         return p
     }
 
-    static func run(_ args:[String], script:String = "wireless.py") throws -> Data {
+    static func run(_ args:[String], script:String = "wireless.py", menu:Bool = false, manual:NativeTaskRecord? = nil) throws -> Data {
         let pipe = Pipe()
         let p = try process(args,script:script,pipe:pipe)
+        if let manual {
+            p.environment?.removeValue(forKey:"LINKDESK_TASK_EVENTS_DIR")
+            if let directory = manual.inbox {
+                try? FileManager.default.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+                p.environment?["LINKDESK_TASK_EVENTS_DIR"] = directory.path
+            }
+        }
+        if menu { p.environment?["LINKDESK_ACTION_SOURCE"] = "menu" }
         do { try p.run() } catch { throw NSError(domain:"PICO",code:3,userInfo:[NSLocalizedDescriptionKey:"无法运行连接工具，请检查本机执行权限。"]) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
@@ -2279,6 +2535,7 @@ final class Model: ObservableObject {
     @Published fileprivate var pendingAction: String?
     var pendingNotice: String? {
         if let pendingAction { return pendingAction }
+        if busy == "select-usb" { return "正在核验所选头显…" }
         if busy == "auto-on" { return "正在设置无线调试自动重连…" }
         if busy == "repair-companion" { return "正在检查头显助手…" }
         if busy == "auto-off" { return "正在关闭自动重连…" }
@@ -2367,9 +2624,12 @@ final class Model: ObservableObject {
         } catch { DispatchQueue.main.async { self.toast(error.localizedDescription,error:true) } } }
     }
 
-    var usbCompanionCandidate: String? {
-        guard ready, link.usb, !working, busy.isEmpty, !polling, autoSetupToken == nil, directPairingToken == nil,
-              let token = link.autoToken, !token.isEmpty, token != checkedCompanionToken else { return nil }
+    var companionCandidate: String? {
+        guard ready, !working, busy.isEmpty, !polling, !directBusy,
+              directPairingToken == nil,
+              let token = link.companionCheckToken,
+              token != checkedCompanionToken || (link.usb && link.usbSession != checkedUSBSession) ||
+              (failedCompanionToken == token && Date() >= retryCompanionAfter) else { return nil }
         return token
     }
 
@@ -2379,7 +2639,8 @@ final class Model: ObservableObject {
     }
 
     func checkCompanion(_ token: String) {
-        guard usbCompanionCandidate == token else { return }
+        guard companionCandidate == token else { return }
+        checkedUSBSession = link.usbSession
         checkedCompanionToken = token
         perform("repair-companion",token:token)
     }
@@ -2390,20 +2651,12 @@ final class Model: ObservableObject {
         }
     }
 
-    func showAutoSetup(includePairing: Bool = false) {
-        guard autoSetupToken == nil, directPairingToken == nil else { return }
-        guard link.autoAvailable == true, let token = link.autoToken, !token.isEmpty else {
-            toast("请连接 USB、在头显中允许调试，并将头显接入电脑所在的网络。",info:true)
+    func showDirectPairing() {
+        guard directPairingToken == nil else { return }
+        guard busy != "repair-companion" else {
+            toast("正在检查头显助手，请稍候再配对。",info:true)
             return
         }
-        shownAutoOffers.insert(token)
-        autoSetupRestoresPairing = currentPairingNeedsRepair
-        autoSetupIncludesPairing = includePairing || autoSetupRestoresPairing || link.companionState == "update"
-        autoSetupToken = token
-    }
-
-    func showDirectPairing() {
-        guard autoSetupToken == nil, directPairingToken == nil else { return }
         guard link.autoAvailable == true, let token = link.autoToken, !token.isEmpty else {
             toast("请用 USB 连接头显并允许调试，确认电脑和头显已接入同一 Wi-Fi。",info:true)
             return
@@ -2411,30 +2664,63 @@ final class Model: ObservableObject {
         directPairingToken = token
     }
 
-    func perform(_ op: String = "status", quiet: Bool = false, token: String? = nil, completed: ((Link) -> Void)? = nil) {
-        // Mode preferences do not change the transport already bound by the background scan.
-        guard busy.isEmpty, !working || (cleaning == "auto" && op.hasPrefix("prefer-")) else { return }
-        if polling {
-            if !quiet && queued == nil { queued = (op, token, completed) }
+    func perform(_ op: String = "status", quiet: Bool = false, token: String? = nil, menu:Bool = false, cancellingTask:NativeTaskRecord? = nil, completed: ((Link) -> Void)? = nil) {
+        if let task = cancellingTask, polling || !busy.isEmpty || working {
+            finishConnection(task,cancelling:true,confirmed:false)
             return
         }
-        if op == "auto-on" || op == "auto-later" || op == "repair-companion" {
-            guard let token, !token.isEmpty, token == link.autoToken else {
-                if op == "auto-on" { toast("头显连接已变化，请重新连接 USB 后设置自动重连。",error:true) }
+        // Mode preferences do not change the transport already bound by the background scan.
+        guard op != "enable", busy.isEmpty, !working || (cleaning == "auto" && op.hasPrefix("prefer-")) else { return }
+        let targetAtStart = expectedHeadset
+        let generation = directSession?.status?.pairingGeneration
+        if polling {
+            if !quiet && queued == nil { queued = (op, token, menu, targetAtStart, generation, completed) }
+            return
+        }
+        if op == "select-usb" {
+            guard ready, let token, HeadsetIdentity.choices(link.usbChoices).contains(where: { $0.token == token }) else {
+                toast("USB 设备列表已变化，请重新选择头显。",error:true)
                 return
             }
         }
-        if quiet { polling = true } else { busy = op; notice = "" }
+        let companionOperation = op == "repair-companion" || op == "check-companion" || op == "update-companion"
+        if op == "auto-on" || op == "auto-later" || companionOperation || op == "prepare" {
+            let usableAutoToken = link.autoToken?.isEmpty == false ? link.autoToken : link.target
+            let expected = companionOperation ? link.companionCheckToken :
+                (op == "auto-on" ? usableAutoToken : link.autoToken)
+            guard let token, !token.isEmpty, token == expected else {
+                if companionOperation { toast("头显连接已变化，请重新检查助手更新。",error:true) }
+                if op == "auto-on" { toast("头显连接已变化，请重新连接后设置自动重连。",error:true) }
+                if op == "prepare" { toast("USB 头显连接已变化，请重新连接后再准备无线调试。",error:true) }
+                return
+            }
+        }
+        let revision = directSession?.revision
+        if companionOperation { companionAnimationStart = Date() }
+        if quiet {
+            guard directSession?.pending == nil else { return }
+            polling = true
+        } else {
+            busy = op
+            if op != "repair-companion" { notice = "" }
+        }
+        let earliestFinish = DispatchTime.now() + ((op == "check-companion" || op == "update-companion") ? 0.7 : 0)
+        let manual = op == "connect" ? beginRecordedTask("连接与配对",menu ? "菜单 · 手动连接 Wi-Fi" : "手动连接 Wi-Fi") : cancellingTask
         DispatchQueue.global(qos:.userInitiated).async {
             var message = "", problem = false
             if op != "status" {
                 do {
-                    let response = try Self.run([op] + (token.map { [$0] } ?? []))
+                    let response = try Self.run([op] + (token.map { [$0] } ?? []),menu:menu,manual:manual)
                     message = String(decoding:response, as:UTF8.self).split(separator:"\n").first.map(String.init) ?? ""
                 } catch { problem = true; message = error.localizedDescription }
             }
+            if let task = manual, let folder = task.inbox {
+                let details = Self.takeEvents(folder).compactMap(task.detail)
+                _ = rmdir(folder.path)
+                DispatchQueue.main.async { self.acceptTaskEvents(details) }
+            }
             func readStatus() throws -> Link {
-                try JSONDecoder().decode(Link.self, from: Self.run(["status","--json"]))
+                try JSONDecoder().decode(Link.self, from: Self.run(["status","--json"],menu:menu))
             }
             let result = Result {
                 do { return try readStatus() }
@@ -2443,54 +2729,125 @@ final class Model: ObservableObject {
                     return try readStatus()
                 }
             }
-            DispatchQueue.main.async { [message,problem] in
+            DispatchQueue.main.asyncAfter(deadline:earliestFinish) { [message,problem] in
                 self.busy = ""; self.polling = false
+                let cancelled = self.cancellingConnection && op == "connect"
+                let cancelling = cancelled || cancellingTask != nil
+                if cancelled { self.cancellingConnection = false }
                 if op == "repair-companion", !problem, message == "已补装 VR LinkDesk 头显助手。", let token {
                     self.repairedHeadsets.insert(token)
                     UserDefaults.standard.set(self.repairedHeadsets.sorted(),forKey:"repairedHeadsets")
-                    self.shownAutoOffers.remove(token)
                 }
                 defer {
                     if let next = self.queued {
                         self.queued = nil
-                        if next.op.hasPrefix("auto-") {
-                            self.perform(next.op, token:next.token, completed:next.completed)
-                        } else if next.op.hasPrefix("prefer-") || (self.ready && (next.op == "status" || next.op == "off" || (next.op == "disconnect") == self.link.online)) {
-                            let op = next.op == "on" || next.op == "connect" ? (self.link.usb ? "on" : "connect") : next.op
-                            self.perform(op,completed:next.completed)
+                        let sameTarget = next.target == self.expectedHeadset
+                        if ["select-usb","status"].contains(next.op) || next.op.hasPrefix("prefer-") ||
+                            (self.ready && !self.linkCheckPending && sameTarget && next.generation == self.directSession?.status?.pairingGeneration &&
+                            (next.op != "disconnect" || self.link.wifiConnected) &&
+                            (next.op != "connect" || !self.link.wifiConnected)) {
+                            self.perform(next.op, token:next.token, menu:next.menu, completed:next.completed)
+                        } else {
+                            self.toast("设备状态已变化，请重新操作。",info:true)
                         }
                     }
                 }
+                if revision != self.directSession?.revision ||
+                    (generation?.isEmpty == false && generation != self.directSession?.status?.pairingGeneration) {
+                    if let manual { self.finishConnection(manual,cancelling:cancelling,confirmed:false) }
+                    else if !quiet { self.toast("配对状态已变化，正在重新核验。",info:true) }
+                    if self.queued == nil { self.perform(quiet:true) }
+                    return
+                }
                 switch result {
                 case .success(let current):
-                    if !current.usb || current.autoToken != self.failedCompanionToken {
+                    if current.companionCheckToken != self.availableCompanionToken || current.wifiPairingRevoked == true ||
+                        (companionOperation && !problem) { self.availableCompanionToken = nil }
+                    self.statusFailures = 0
+                    self.linkCheckPending = false
+                    if current.companionCheckToken != self.failedCompanionToken {
                         self.failedCompanionToken = nil
                     }
-                    if op == "repair-companion", current.usb, current.autoToken == token {
+                    if op == "repair-companion", let token, current.companionCheckToken == token {
+                        self.retryCompanionAfter = Date().addingTimeInterval(30)
                         self.failedCompanionToken = problem ? token : nil
                     }
-                    self.observeConnection(current)
-                    if !current.usb || current.autoToken?.isEmpty != false { self.checkedCompanionToken = nil }
+                    self.lastLinkCheck = Date()
+                    if current.wifiPairingRevoked == true {
+                        self.savedIdentity = nil
+                        self.previousDebugging = nil
+                    } else if let token = current.target {
+                        if let identity = current.deviceIdentity {
+                            self.savedIdentity = identity
+                            self.savedIdentityToken = token
+                        }
+                        if let enabled = current.usbDebuggingEnabled {
+                            self.previousDebugging = (token,enabled,Date())
+                        }
+                    }
+                    self.observeConnection(current,refresh:op == "status" && !quiet,menu:menu)
+                    if current.companionCheckToken == nil { self.checkedCompanionToken = nil }
                     let changed = self.link.target != current.target
                     self.link = current; self.ready = true
                     self.autoReconnectActive = current.autoActive == true
                     if changed { self.appsRequest = UUID(); if self.appsRequestTarget != nil { self.loadingApps = false }; self.appsRequestTarget = nil; self.appsLoadedFor = nil; self.invalidateDirectories(); self.apps = []; self.info = nil; self.report = nil; self.autoTarget = nil; self.storages = [StorageTarget(id:"internal",name:"内部存储",root:"/sdcard",kind:"internal",installLocation:1)]; self.selectedStorageID = "internal" }
                     if changed, let target = current.target, !self.installingUpdate { self.preloadRoot(target) }
                     if !self.installingUpdate { self.readInfo(); self.loadStorages() }
-                    if let failure = current.refreshFailure(op:op, quiet:quiet) {
+                    if op == "check-companion" || op == "update-companion" {
+                        if problem {
+                            self.toast((op == "check-companion" ? "检查头显助手失败，" : "更新头显助手失败，") + message,error:true)
+                        } else if current.companionCheckToken != token || current.wifiPairingRevoked == true {
+                            self.toast("头显连接已变化，请重新检查助手更新。",error:true)
+                        } else if op == "update-companion" {
+                            self.toast(message.isEmpty ? "头显助手更新完成。" : message,info:message.contains("版本更高"))
+                        } else if let check = CompanionVersionCheck(rawValue:message) {
+                            if check == .available { self.availableCompanionToken = token }
+                            self.toast(check.message,error:check == .missing,info:check == .newer || check == .available)
+                        } else {
+                            self.toast("未能识别头显助手版本，请重新检查。",error:true)
+                        }
+                        return
+                    }
+                    if let task = cancellingTask {
+                        self.finishConnection(task,cancelling:true,confirmed:!problem && !current.wifiConnected)
+                        return
+                    }
+                    if cancelled, let manual {
+                        if current.wifiConnected {
+                            guard current.verifiedWiFi(for:targetAtStart),
+                                  generation == self.directSession?.status?.pairingGeneration else {
+                                self.finishConnection(manual,cancelling:true,confirmed:false)
+                                return
+                            }
+                            self.perform("disconnect",menu:menu,cancellingTask:manual)
+                        } else { self.finishConnection(manual,cancelling:true,confirmed:true) }
+                        return
+                    }
+                    if let manual {
+                        let verified = !problem && current.verifiedWiFi(for:targetAtStart)
+                        self.finishConnection(manual,cancelling:false,confirmed:verified,usb:current.usbConnected)
+                        if !verified {
+                            if problem && !message.isEmpty { self.toast(message,error:true) }
+                            return
+                        }
+                    } else if let failure = current.refreshFailure(op:op, quiet:quiet) {
                         self.toast(failure, error:true)
-                    } else if !message.isEmpty && (op != "repair-companion" || problem || message == "已补装 VR LinkDesk 头显助手。") {
+                    } else if !message.isEmpty && (op != "repair-companion" || self.notice.isEmpty && (problem || message == "已补装 VR LinkDesk 头显助手。" || message == "已同步内置头显助手，已保留原有数据。" || message == "头显助手版本更高，请升级电脑客户端。")) {
                         self.toast(message, error:problem)
                     }
                     if !problem { completed?(current) }
                     if let target = current.target, !self.installingUpdate { self.cleanup("auto",target:target) }
                     if changed && self.showingApps && !self.installingUpdate { self.loadApps() }
                 case .failure(let error):
+                    if let manual { self.finishConnection(manual,cancelling:cancelling,confirmed:false) }
+                    let preserveFeedback = quiet || (op == "repair-companion" && !self.notice.isEmpty)
+                    if self.acceptStatusFailure(error,actionError:problem ? message : nil,quiet:preserveFeedback) { return }
+                    self.statusFailures = 0
                     self.ready = false
                     self.failedCompanionToken = nil
+                    self.checkedCompanionToken = nil
                     self.appsRequest = UUID(); if self.appsRequestTarget != nil { self.loadingApps = false }; self.appsRequestTarget = nil
                     self.link = Link(); self.appsLoadedFor = nil; self.invalidateDirectories(); self.info = nil; self.apps = []; self.report = nil; self.autoTarget = nil
-                    if !quiet || self.notice.isEmpty { self.toast(error is DecodingError ? "未能读取连接状态，请刷新重试。" : error.localizedDescription, error:true) }
                 }
             }
         }
@@ -2544,6 +2901,23 @@ extension Label where Title == Text, Icon == Image {
     }
 }
 
+private struct DeviceExplanationButton: View {
+    let title:String
+    @Binding var expanded:Bool
+    var body:some View {
+        Button {
+            withAnimation(.easeInOut(duration:0.16)) { expanded.toggle() }
+        } label: {
+            Image(deskName:"questionmark.circle",side:15).foregroundStyle(Color.accentColor)
+                .frame(width:22,height:22).contentShape(Circle())
+        }
+        .buttonStyle(.plain).deskHover(radius:nil)
+        .accessibilityLabel(title + "说明")
+        .accessibilityValue(expanded ? "已展开" : "已收起")
+        .help(expanded ? "收起说明" : "展开说明")
+    }
+}
+
 struct DeviceRowLabel: View {
     let title: String
     let icon: String
@@ -2594,11 +2968,70 @@ private struct QRImageBox: Identifiable { let id = "qr"; let image:NSImage }
 
 func deviceStatusColor(_ status: String) -> Color {
     switch status {
-    case "未连接", "未配对", "未开启", "检查失败", "无法读取状态": return .red
-    case "已连接", "USB 已连接", "Wi-Fi 已连接", "已配对", "已开启": return .green
-    case "等待头显确认", "等待确认", "待核验", "需要配对", "检查助手", "检测中": return .orange
-    default: return .secondary
+    case "检查失败", "无法读取状态", "身份冲突", "无法核验",
+         "未连接", "未配对", "未开启", "已断开", "已关闭", "已暂停", "头显离线",
+         "未授权", "不支持", "需要配对", "已失效", "配对已失效",
+         "USB 调试尚未授权", "USB 调试未开启": return .red
+    case "已连接", "USB 已连接", "Wi-Fi 已连接", "已配对", "已开启", "USB 调试已开启": return .green
+    // 处理中、待确认和上次记录都不能当作当前已连接。
+    default: return .yellow
     }
+}
+
+extension DirectSession {
+    func flowInput(_ model: Model) -> DeviceFlowInput {
+        let direct = self
+        let status = direct.status
+        let usbIssue = model.link.connectionLog?.compactMap {
+            ["USB_UNSUPPORTED_DEVICE":"不支持", "USB_SELECTION_UNCERTAIN":"身份冲突", "USB_QUERY_FAILED":"无法核验"][$0.code]
+        }.first
+        let connectionBusy = !model.connectionOperation.isEmpty
+        return DeviceFlowInput(
+            ready: model.ready,
+            usb: model.link.usb,
+            usbConnected: model.link.usbConnected,
+            usbHelp: model.link.usbHelp,
+            usbHint: model.link.usbHint,
+            usbDebuggingEnabled: model.link.usbDebuggingEnabled
+                ?? (status?.verifiedHeadsetToken == nil || direct.isOtherHeadset(model) ? nil : status?.usbDebuggingEnabled),
+            model: model.link.model,
+            online: model.link.online,
+            wifiConnected: model.link.wifiConnected,
+            enrolled: model.link.enrolled,
+            live: model.link.live,
+            endpoint: model.link.endpoint,
+            pairingVerified: model.link.pairingVerified == true,
+            wifiPairingRevoked: model.link.wifiPairingRevoked == true,
+            wirelessPrepared: model.link.flowPrepared,
+            headsetWifiEnabled: model.link.headsetWifiEnabled,
+            headsetWirelessReady: model.link.headsetWirelessReady,
+            autoEnabled: model.link.autoEnabled == true,
+            autoPending: model.link.autoPending == true,
+            autoPaused: model.link.autoPaused == true,
+            autoAvailable: model.link.autoAvailable == true,
+            autoToken: model.link.autoToken,
+            target: model.link.target,
+            directPaired: status?.paired == true,
+            directOnline: status?.online == true,
+            directUSBVerified: status?.usbPairingVerified == true,
+            directAwaitingConfirmation: status?.awaitingConfirmation == true,
+            directPairingAwaitingStatus: direct.pairingAwaitingStatus,
+            directHeadsetToken: status?.headsetToken,
+            directWirelessEnabled: status?.wirelessEnabled,
+            directWirelessReady: status?.wirelessReady,
+            pairingGeneration: status?.pairingGeneration,
+            wifiVerificationPending: model.link.wifiVerificationPending == true || model.linkCheckPending,
+            usbIssue: usbIssue,
+            previousDebugging: model.previousDebugging.flatMap { prior in
+                guard model.link.target == prior.token, Date().timeIntervalSince(prior.at) < 30 else { return nil }
+                return "USB 调试上次" + (prior.enabled ? "已开启" : "未开启") + " " + prior.at.formatted(date:.omitted,time:.shortened)
+            },
+            connectionOperation: model.connectionOperation,
+            directOperation: direct.pendingOperation,
+            controlsBlocked: model.working || !model.ready || model.linkCheckPending || connectionBusy || direct.pending != nil
+        )
+    }
+
 }
 
 private struct ConnectionRows: View {
@@ -2606,22 +3039,37 @@ private struct ConnectionRows: View {
     @ObservedObject var direct: DirectSession
     let inMenu: Bool
 
+    var open: ((DeviceFlowStepID?) -> Void)? = nil
+    private func row(_ label:String,_ value:String,_ icon:String,_ step:DeviceFlowStepID?) -> some View {
+        Button {
+            if let open { open(step) }
+            else { model.navigate(.devices,step:step,assistant:step == nil) }
+        } label: {
+            sidebarStatus(label,value,icon:icon).contentShape(Rectangle())
+        }.buttonStyle(.plain).deskHover()
+    }
     var body: some View {
+        let flow = DeviceFlowModel.state(direct.flowInput(model))
+        let usb = flow.step(.usb).status
+        let pair = flow.step(.pair).status
+        let wifi = flow.step(.connect).status
+        let auto = flow.step(.auto).status
+        let wireless = wifi != "未连接" && wifi != "可连接" ? wifi :
+            auto == "已暂停" ? "已暂停" : auto.contains("等待重连") ? "等待重连" : "未连接"
         VStack(spacing: 6) {
-            sidebarStatus("USB 调试", model.link.usbConnected ? "已连接" : "未连接", icon:"usb")
-                .help(model.link.usbHelp)
-            sidebarStatus("电脑与头显配对", direct.pairingText(model), icon:"pair")
-            sidebarStatus("Wi-Fi 无线调试", model.link.wifiVerificationPending == true ? "待核验" : model.link.wifiConnected ? "已连接" : "未连接", icon:"wifi")
-            sidebarStatus("头显助手连接", direct.connectionText(model), assistantHelp:!inMenu, icon:"assistant")
+            row("USB 连接",["USB 调试尚未授权":"待授权","待选择头显":"待选择"][usb] ?? usb,"usb",.usb)
+            row("电脑与头显配对",["已配对，待准备":"待准备","配对已失效":"已失效"][pair] ?? pair,"pair",.pair)
+            row("Wi-Fi 连接",wireless,"wifi",.connect)
+            row("头显助手连接",direct.connectionText(model),"assistant",nil)
         }
         .padding(.horizontal, inMenu ? 16 : 0).padding(.bottom, inMenu ? 0 : 4)
     }
 }
 
 private func sidebarStatus(_ label: String, _ value: String, assistantHelp: Bool = false, icon: String) -> some View {
-    let color = sidebarStatusColor(value)
+    let color = deviceStatusColor(value)
     return HStack(spacing: 0) {
-        Image(deskName:icon).padding(.trailing,8).accessibilityHidden(true)
+        Image(deskName:icon,side:16).padding(.trailing,8).accessibilityHidden(true)
         Text(label).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
             .lineLimit(1).fixedSize(horizontal: true, vertical: false)
         if assistantHelp { AssistantConnectionHelp() }
@@ -2631,11 +3079,6 @@ private func sidebarStatus(_ label: String, _ value: String, assistantHelp: Bool
             .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
     .accessibilityElement(children: assistantHelp ? .contain : .combine)
-}
-
-private func sidebarStatusColor(_ value:String) -> Color {
-    if value == "已连接" || value == "已配对" { return .green }
-    return ["等待确认", "待核验", "检测中", "需要配对", "检查助手"].contains(value) ? .orange : .red
 }
 
 private struct MenuDeviceSummary: View {
@@ -2659,10 +3102,12 @@ private struct MenuDeviceSummary: View {
                     }
                 }.frame(width:60,height:48)
                 VStack(alignment:.leading,spacing:5) {
-                    Text(s.target == nil || s.model.isEmpty ? "未知" : s.model).font(.system(size:14,weight:.semibold))
+                    let serial = s.deviceIdentity?["serial"] ?? ""
+                    let suffix = serial.count > 4 ? " · …" + serial.suffix(4) : ""
+                    Text(s.target == nil || s.model.isEmpty ? "未知" : s.model + suffix).font(.system(size:14,weight:.semibold))
                     HStack(spacing:3) {
                         Circle().fill(deviceStatusColor(status)).frame(width:8,height:8).padding(.trailing,2)
-                        Text(status)
+                        Text(status).foregroundStyle(deviceStatusColor(status))
                         Divider().frame(height:14).padding(.horizontal,5)
                         if let info, info.battery >= 0 {
                             Image(systemName:info.charging ? "battery.100percent.bolt" : "battery.\(min(100,(info.battery+12)/25*25))percent").foregroundStyle(.green)
@@ -2717,117 +3162,329 @@ private struct DefaultHeadsetMark: View {
 struct DevicePage: View {
     @ObservedObject var model: Model
     @ObservedObject var direct: DirectSession
-    @State private var wirelessExpanded = false
+    @State private var advancedExpanded = false
     @State private var confirmWirelessOff = false
-
-    var body: some View {
-        let s = model.link
-        let busy = !model.connectionOperation.isEmpty
-        ScrollView {
-            VStack(alignment:.leading,spacing:16) {
-                HStack {
-                    DeviceRowLabel(title:"USB 调试",icon:"usb")
-                    Spacer()
-                    connectionState(s.usbConnected)
-                        .help(s.usbHelp)
-                }.frame(minHeight:32)
-                Divider()
-                DirectLinkRows(model:model,session:direct).disabled(busy || model.working)
-                Divider()
-                HStack(spacing:10) {
-                    DeviceRowLabel(title:"Wi-Fi 无线调试",icon:"wifi")
-                    Spacer()
-                    connectionState(s.wifiConnected, pending:s.wifiVerificationPending == true).help(s.headsetWirelessHint(direct.status))
-                    DeskAction(s.wifiConnected ? "断开连接" : "连接",
-                               icon:s.wifiConnected ? "wifi.slash" : "link",prominent:!s.wifiConnected,
-                               loading:["on","connect","disconnect"].contains(model.connectionOperation)) {
-                        if s.wifiConnected { model.perform("disconnect") }
-                        else { model.perform(s.usb ? "on" : "connect") }
-                    }
-                    .disabled(busy || model.working || !model.ready || (!s.wifiConnected && !s.canConnect))
-                    .help(s.wifiPairingRevoked == true ? (s.hint ?? "请通过 USB 重新配对。") :
-                          s.wifiConnected ? "断开本机 Wi-Fi 调试连接" : "首次连接请先通过 USB 授权，仅在可信网络开启无线调试")
-                    DeskAction("关闭头显无线调试",icon:"power",role:.destructive,loading:model.connectionOperation == "off") { confirmWirelessOff = true }
-                        .disabled(busy || model.working || !model.ready || s.wifiPairingRevoked == true || (!s.online && !s.usb))
-                    DeskAction(wirelessExpanded ? "收起" : "更多",icon:"ellipsis.circle") {
-                        withAnimation(.easeInOut(duration:0.18)) { wirelessExpanded.toggle() }
-                    }.help(wirelessExpanded ? "收起无线调试设置" : "展开无线调试设置")
-                }
-                if wirelessExpanded {
-                    Text(s.headsetWirelessHint(direct.status)).font(.callout).foregroundStyle(.secondary)
-                    HStack {
-                        DeviceRowLabel(title:"无线地址",icon:"wifi")
-                        Spacer()
-                        Text(s.endpoint.isEmpty ? "未获取" : s.endpoint).monospacedDigit().textSelection(.enabled)
-                        DeskAction("复制",icon:"doc.on.doc") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(s.endpoint,forType:.string)
-                            model.toast("地址已复制")
-                        }.disabled(s.endpoint.isEmpty).help("复制无线地址").accessibilityLabel("复制无线地址")
-                    }.frame(minHeight:32)
-                    HStack {
-                        DeviceRowLabel(title:"地址来源",icon:ConnectionSymbol.source)
-                        Spacer()
-                        Text(s.online ? "无线已核验" : s.live ? "实时读取" : s.endpoint.isEmpty ? "等待头显" : "上次记录")
-                        if s.live {
-                            Text(Date(),format:.dateTime.hour().minute()).foregroundStyle(Color.primary.opacity(0.77))
-                        } else if s.updated>0 {
-                            Text(Date(timeIntervalSince1970:s.updated),format:.dateTime.month().day().hour().minute()).foregroundStyle(Color.primary.opacity(0.77))
-                        }
-                    }.frame(minHeight:32)
-                }
-                AutoReconnectRow(model:model,direct:direct).disabled(busy || model.working)
-                Divider()
-                VStack(alignment:.leading,spacing:6) {
-                    HStack {
-                        DeviceRowLabel(title:"头显助手连接",icon:"assistant")
-                        Spacer()
-                        let assistant = direct.connectionText(model)
-                        Text(assistant).foregroundStyle(deviceStatusColor(assistant))
-                    }.frame(minHeight:32)
-                    Text("在头显上确认配对、控制唤醒、断开本机 Wi-Fi 调试或同步电脑信息时需要连接助手。").font(.callout).foregroundStyle(.secondary)
-                }
-                Divider()
-                KeepHeadsetAwake(model:model, revision:direct.status?.awakeRevision, assistantOnline:direct.status?.online == true)
-                    .disabled(busy || model.working)
-            }
-            .labelStyle(ConnectionLabelStyle())
-            .frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,20)
-        }.deskScrollMargins()
-        .alert("关闭头显无线调试？",isPresented:$confirmWirelessOff) {
-            Button("取消",role:.cancel){}
-            Button("关闭头显无线调试",role:.destructive){model.perform("off")}
-        } message: { Text("关闭后，需重新开启头显无线调试才能通过 Wi-Fi 调试。") }
+    @State private var assistantExpanded = false
+    @State private var confirmUnpair = false
+    @State private var confirmationKey = ""
+    @State private var localRemoval = false
+    private var pairingKey: String {
+        (direct.status?.headsetToken ?? "") + ":" + (direct.status?.pairingGeneration ?? "")
+    }
+    private var offline: Bool { direct.status?.online != true && model.link.target == nil }
+    private func confirmCurrent(_ action:() -> Void) {
+        guard confirmationKey == pairingKey, !direct.isOtherHeadset(model), direct.pending == nil,
+              model.connectionOperation.isEmpty, !model.working else {
+            model.toast("设备状态已变化，请重新操作。",info:true)
+            return
+        }
+        action()
     }
 
-    private func connectionState(_ connected: Bool, pending: Bool = false) -> some View {
-        let status = model.ready ? (pending ? "待核验" : connected ? "已连接" : "未连接") : "状态未知"
-        return Text(status).foregroundStyle(deviceStatusColor(status))
+    private func identityField(_ title: String, _ value: String) -> some View {
+        HStack(alignment:.firstTextBaseline,spacing:10) {
+            Text(title).foregroundStyle(.secondary).frame(width:46,alignment:.leading)
+            Text(verbatim:value).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+
+    private var identitySection: some View {
+        let offlineRecord = model.link.deviceIdentity == nil && direct.status?.paired == true &&
+            model.link.wifiPairingRevoked != true && !direct.isOtherHeadset(model) &&
+            direct.status?.headsetToken == model.savedIdentityToken && model.savedIdentity != nil
+        let identity = HeadsetIdentity(offlineRecord ? model.savedIdentity : model.link.deviceIdentity)
+        let choices = HeadsetIdentity.choices(model.link.usbChoices)
+        return VStack(alignment:.leading,spacing:8) {
+            if offlineRecord { Text("上次读取").font(.caption).foregroundStyle(.secondary) }
+            if choices.count > 1 {
+                Menu {
+                    ForEach(choices,id:\.token) { choice in
+                        Button {
+                            model.perform("select-usb",token:choice.token)
+                        } label: {
+                            let name = "\(choice.brand) \(choice.model) · \(choice.serial)"
+                            if model.link.usbConnected && model.link.target == choice.token {
+                                Label(name,systemImage:"checkmark")
+                            } else {
+                                Text(verbatim:name)
+                            }
+                        }
+                    }
+                } label: { Text("选择头显") }
+                .menuStyle(.borderlessButton).menuIndicator(.visible)
+                .fixedSize().deskField().deskHover()
+                .disabled(input.controlsBlocked || direct.status?.awaitingConfirmation == true)
+            }
+            HStack(alignment:.firstTextBaseline,spacing:20) {
+                identityField("厂商",identity.manufacturer)
+                identityField("品牌",identity.brand)
+            }
+            HStack(alignment:.firstTextBaseline,spacing:20) {
+                identityField("型号",identity.model)
+                identityField("序列号",identity.serial)
+            }
+        }
+    }
+
+    private var input: DeviceFlowInput { direct.flowInput(model) }
+
+    var body: some View {
+        let flow = DeviceFlowModel.state(input)
+        let s = model.link
+        let controlsLocked = input.controlsBlocked
+        ScrollViewReader { proxy in
+        ScrollView {
+            VStack(alignment:.leading,spacing:12) {
+                identitySection
+                Divider()
+                ForEach(flow.steps) { step in
+                    DeviceFlowStepView(step: step, pairedDeviceLabel: step.id == .pair && flow.paired ? direct.status?.pairedDeviceLabel : nil,
+                                       checked: model.lastLinkCheck,
+                                       focus: model.navigation?.step == step.id ? model.navigation?.id : nil) {
+                        actionView(step, expectedFingerprint: flow.fingerprint)
+                    }.id(step.id.rawValue)
+                    if step.id != .auto { Divider() }
+                }
+                Divider()
+                DeskAction(advancedExpanded ? "收起高级操作" : "更多操作",icon:"ellipsis.circle") {
+                    withAnimation(.easeInOut(duration:0.18)) { advancedExpanded.toggle() }
+                }
+                .id("advanced")
+                if advancedExpanded {
+                    VStack(alignment:.leading,spacing:12) {
+                        HStack {
+                            DeviceRowLabel(title:"无线地址",icon:"wifi")
+                            Spacer()
+                            Text(s.endpoint.isEmpty ? "未获取" : s.endpoint).monospacedDigit().textSelection(.enabled)
+                            DeskAction("复制",icon:"doc.on.doc") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(s.endpoint,forType:.string)
+                                model.toast("地址已复制")
+                            }.disabled(s.endpoint.isEmpty).help("复制无线地址").accessibilityLabel("复制无线地址")
+                        }.frame(minHeight:32)
+                        HStack {
+                            DeviceRowLabel(title:"地址来源",icon:ConnectionSymbol.source)
+                            Spacer()
+                            Text(s.online ? "无线已核验" : s.live ? "实时读取" : s.endpoint.isEmpty ? "等待头显" : "上次记录")
+                            if s.live {
+                                Text(Date(),format:.dateTime.hour().minute()).foregroundStyle(Color.primary.opacity(0.77))
+                            } else if s.updated > 0 {
+                                Text(Date(timeIntervalSince1970:s.updated),format:.dateTime.month().day().hour().minute())
+                                    .foregroundStyle(Color.primary.opacity(0.77))
+                            }
+                        }.frame(minHeight:32)
+                        let version = s.assistantVersion(direct.status)
+                        HStack(spacing:10) {
+                            DeviceRowLabel(title:"头显助手连接",icon:"assistant")
+                            DeviceExplanationButton(title:"头显助手连接",expanded:$assistantExpanded)
+                            Text(version.map { "版本 " + $0 } ?? "版本未知").font(.callout).foregroundStyle(.secondary)
+                            Spacer(minLength:0)
+                            let assistant = direct.connectionText(model)
+                            Text(assistant).foregroundStyle(deviceStatusColor(assistant)).fixedSize()
+                            HStack(spacing:DeskControlStyle.actionGap) {
+                                DeskAction("关闭头显无线调试",icon:"power",role:.destructive,
+                                           loading:model.connectionOperation == "off") { confirmationKey = pairingKey; confirmWirelessOff = true }
+                                    .disabled(!flow.canCloseHeadsetWireless)
+                                let checking = ["check-companion","repair-companion"].contains(model.connectionOperation)
+                                let installing = model.connectionOperation == "update-companion"
+                                let available = model.companionUpdateAvailable
+                                DeskUpdateButton(title:installing ? "正在更新头显助手" : checking ? "正在检查头显助手" : available ? "更新头显助手" : "检查助手更新",
+                                                 checking:checking,installing:installing,available:available,progress:nil,
+                                                 started:model.companionAnimationStart) {
+                                    if let token = s.companionCheckToken {
+                                        model.perform(available ? "update-companion" : "check-companion",token:token)
+                                    }
+                                }.disabled(controlsLocked || s.companionCheckToken == nil || !flow.paired)
+                            }
+                        }.frame(minHeight:32)
+                        if assistantExpanded {
+                            let client = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "未知"
+                            let date = direct.isOtherHeadset(model) || s.wifiPairingRevoked == true ? nil : direct.lastContact
+                            VStack(alignment:.leading,spacing:6) {
+                                Text("最近通信　" + (date?.formatted(date:.abbreviated,time:.standard) ?? "未知"))
+                                Text("客户端版本　" + client + "　　头显助手版本　" + (version ?? "未知"))
+                            }.font(.callout).foregroundStyle(.secondary).padding(.leading,26)
+                        }
+                        KeepHeadsetAwake(model:model,revision:direct.status?.awakeRevision,
+                                         assistantOnline:direct.status?.online == true)
+                            .disabled(controlsLocked)
+                    }
+                }
+            }
+            .labelStyle(ConnectionLabelStyle())
+            .frame(maxWidth:.infinity,alignment:.leading).padding(.top,12).padding(.bottom,20)
+        }.deskScrollMargins()
+        .onChange(of:model.navigation?.id,initial:true) { _,_ in
+            guard let nav = model.navigation, nav.page == .devices else { return }
+            if nav.assistant { advancedExpanded = true }
+            DispatchQueue.main.async { proxy.scrollTo(nav.assistant ? "advanced" : nav.step?.rawValue ?? "usb",anchor:.center) }
+        }
+        }
+        .id(pairingKey + (model.link.target ?? direct.status?.headsetToken ?? ""))
+        .alert("关闭头显无线调试？",isPresented:$confirmWirelessOff) {
+            Button("取消",role:.cancel){ model.recordCancellation("关闭头显无线调试") }
+            Button("关闭头显无线调试",role:.destructive){confirmCurrent { if flow.canCloseHeadsetWireless { model.perform("off") } }}
+        } message: {
+            Text("将断开无线调试连接，并暂停自动开启和本机重连。")
+        }
+        .alert("解除头显助手配对？",isPresented:$confirmUnpair) {
+            Button("取消",role:.cancel) { model.recordCancellation("解除电脑配对") }
+            Button(localRemoval ? "仅移除本机记录" : "解除配对",role:.destructive) {
+                confirmCurrent {
+                    guard flow.canUnpair, localRemoval == offline else {
+                        model.toast("连接状态已变化，请重新确认。",info:true)
+                        return
+                    }
+                    direct.unpair(using:model,local:localRemoval)
+                }
+            }
+        } message: {
+            Text(localRemoval ? "头显离线，仅移除本机记录。请在头显中另行解除配对。" : "同时断开本机 Wi-Fi 并关闭本机自动重连。确定解除？")
+        }
+    }
+
+    @ViewBuilder
+    private func actionView(_ step: DeviceFlowStepState, expectedFingerprint: String) -> some View {
+        if let action = step.action, let title = step.buttonTitle {
+            DeskAction(title, icon: action.icon, role: action.style == .destructive ? .destructive : nil,
+                       prominent: action.style == .prominent, loading: step.isLoading) {
+                dispatch(action, expectedFingerprint: expectedFingerprint)
+            }
+            .disabled(!step.isEnabled)
+            .help(step.help)
+        }
+        let flow = DeviceFlowModel.state(input)
+        if step.id == .pair && direct.status?.awaitingConfirmation == true {
+            DeskAction("取消请求",icon:"xmark") { direct.cancelPairing(using:model,resend:false) }
+                .disabled(input.controlsBlocked)
+            DeskAction("重新发送",icon:"arrow.clockwise") { direct.cancelPairing(using:model,resend:true) }
+                .disabled(input.controlsBlocked || !model.link.usbConnected)
+        }
+        if step.id == .pair && flow.paired {
+            DeskAction("解除配对",icon:"link.badge.minus",role:.destructive,
+                       loading:direct.pendingOperation?.hasPrefix("unpair") == true) {
+                confirmationKey = pairingKey
+                localRemoval = offline
+                confirmUnpair = true
+            }.disabled(!flow.canUnpair || direct.status?.paired != true)
+        }
+        if (step.id == .usb && input.usbIssue != nil) || (step.id == .wireless && ["状态未知","正在开启"].contains(step.status)) {
+            DeskAction("重新检测",icon:"arrow.clockwise") { model.perform(); direct.refresh(model.link) }
+                .disabled(input.controlsBlocked)
+        }
+        if step.id == .connect && input.connectionOperation == "connect" {
+            DeskAction("取消",icon:"xmark") { model.cancelConnection() }.disabled(model.cancellingConnection)
+        }
+        if step.id == .auto && step.status.contains("等待重连") {
+            DeskAction("立即重试",icon:"arrow.clockwise") {
+                if flow.step(.connect).isEnabled { dispatch(.connect,expectedFingerprint:expectedFingerprint) }
+                else { model.perform(); direct.refresh(model.link) }
+            }.disabled(input.controlsBlocked || !flow.paired)
+        }
+    }
+
+    private func dispatch(_ action: DeviceFlowAction, expectedFingerprint: String) {
+        let current = DeviceFlowModel.state(input)
+        guard let request = current.request(for: action),
+              request.fingerprint == expectedFingerprint else {
+            model.toast("设备状态已变化，请按当前步骤重试。", info:true)
+            return
+        }
+        switch request.action {
+        case .pair:
+            model.showDirectPairing()
+        case .prepare:
+            guard let token = request.token else {
+                model.toast("USB 头显连接已变化，请重新连接后再准备无线调试。", error:true)
+                return
+            }
+            model.perform("prepare", token:token)
+        case .connect:
+            model.perform("connect")
+        case .disconnect:
+            model.disconnectFromMenu = false
+            model.disconnectRequest = request
+        case .autoOn:
+            guard let token = request.token else {
+                model.toast("暂时无法确认头显身份，请刷新后重试。", error:true)
+                return
+            }
+            model.perform("auto-on", token:token)
+        case .autoOff:
+            model.perform("auto-off")
+        }
     }
 }
 
-private struct AutoReconnectRow: View {
-    @ObservedObject var model: Model
-    @ObservedObject var direct: DirectSession
+private struct DeviceFlowStepView<Accessory: View>: View {
+    @State private var expanded = false
+    let step: DeviceFlowStepState
+    let pairedDeviceLabel: String?
+    let checked: Date?
+    let focus: UUID?
+    let accessory: () -> Accessory
+
+    init(step: DeviceFlowStepState, pairedDeviceLabel: String?, checked:Date?, focus:UUID?, @ViewBuilder accessory: @escaping () -> Accessory) {
+        self.checked = checked
+        self.focus = focus
+        self.pairedDeviceLabel = pairedDeviceLabel
+        self.step = step
+        self.accessory = accessory
+    }
+
     var body: some View {
-        let s = model.link
-        HStack(spacing:DeskControlStyle.actionGap) {
-            DeviceRowLabel(title:"无线调试自动重连",icon:"arrow.clockwise")
-            Spacer()
-            let label = s.autoPending == true && direct.pairingText(model) != "已配对" ? "待核验" : (s.autoEnabled.map { $0 ? "已开启" : "未开启" } ?? "未知")
-            Text(label)
-                .foregroundStyle(deviceStatusColor(label))
-                .help("本机自动重连设置。"+s.headsetWirelessHint(direct.status))
-            if s.autoEnabled == true {
-                DeskAction("关闭",icon:"power",role:.destructive,loading:model.connectionOperation == "auto-off") { model.perform("auto-off") }
-                    .accessibilityLabel("关闭自动重连")
+        VStack(alignment:.leading,spacing:7) {
+            HStack(spacing:10) {
+                Text("\(step.number)")
+                    .font(.system(size:11,weight:.bold))
+                    .foregroundStyle(step.isActive ? Color.white : Color.secondary)
+                    .frame(width:22,height:22)
+                    .background(Circle().fill(step.isActive ? Color.accentColor : Color.secondary.opacity(0.16)))
+                DeviceRowLabel(title:step.title,icon:stepIcon)
+                DeviceExplanationButton(title:step.title,expanded:$expanded)
+                if let pairedDeviceLabel, !pairedDeviceLabel.isEmpty {
+                    Text(verbatim:pairedDeviceLabel).font(.callout).foregroundStyle(.secondary)
+                        .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                        .help(pairedDeviceLabel)
+                }
+                Spacer()
+                Text(step.status).foregroundStyle(deviceStatusColor(step.status)).fixedSize().layoutPriority(1)
+                if let debugging = step.usbDebuggingStatus, !debugging.isEmpty {
+                    Text(debugging)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(deviceStatusColor(debugging))
+                        .padding(.horizontal,7).padding(.vertical,3)
+                        .background(Capsule().fill(deviceStatusColor(debugging).opacity(0.12)))
+                }
+                HStack(spacing:8) { accessory() }.fixedSize().layoutPriority(1)
+            }.frame(minHeight:32)
+            let desktop = expanded ? step.desktop : step.briefDesktop
+            let headset = expanded ? step.headset : step.briefHeadset
+            if !desktop.isEmpty { instruction(label:"电脑端", text:desktop) }
+            if !headset.isEmpty { instruction(label:"头显端", text:headset) }
+            if expanded, let checked {
+                instruction(label:"核验",text:checked.formatted(date:.abbreviated,time:.standard))
             }
-            DeskAction(s.autoEnabled == true ? "重新设置" : "设置",icon:"gearshape",loading:["auto-on","auto-later"].contains(model.connectionOperation)) {
-                model.showAutoSetup(includePairing:direct.status?.hasPairing == false)
-            }
-                .accessibilityLabel("设置自动重连")
-                .disabled(s.wifiPairingRevoked == true)
-        }.frame(minHeight:32).disabled(!model.ready || model.working)
+        }.onChange(of:focus,initial:true) { _,id in if id != nil { expanded = true } }
+    }
+
+    private func instruction(label: String, text: String) -> some View {
+        HStack(alignment:.top,spacing:8) {
+            Text(label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .frame(width:38,alignment:.leading)
+            Text(text).font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false,vertical:true)
+        }.padding(.leading,32)
+    }
+
+    private var stepIcon: String {
+        switch step.id {
+        case .usb: return "usb"
+        case .pair: return "pair"
+        case .wireless: return "power"
+        case .connect: return "wifi"
+        case .auto: return "arrow.clockwise"
+        }
     }
 }
 
@@ -3017,12 +3674,16 @@ struct DeskCapsules<Value: Equatable>: View {
     let first: (String, Value)
     let second: (String, Value)
     var third: (String, Value)? = nil
+    var fourth: (String, Value)? = nil
+    var fifth: (String, Value)? = nil
 
     var body: some View {
         HStack(spacing:0) {
             option(first)
             option(second)
             if let third { option(third) }
+            if let fourth { option(fourth) }
+            if let fifth { option(fifth) }
         }
         .fixedSize()
         .background(Color.secondary.opacity(0.12), in:Capsule())
@@ -4045,6 +4706,40 @@ struct UpdateProgressBorder: View {
     }
 }
 
+private struct DeskUpdateButton: View {
+    let title:String
+    let checking, installing, available:Bool
+    let progress:Double?
+    let started:Date
+    let action:() -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        DeskCircularActionButton(title:title,busy:installing || checking,progress:progress,action:action) {
+            Group {
+                if (installing || checking) && !reduceMotion {
+                    TimelineView(.animation) { context in
+                        let elapsed = max(0,context.date.timeIntervalSince(started))
+                        if installing {
+                            let phase = elapsed.truncatingRemainder(dividingBy:1.2) / 1.2
+                            ZStack {
+                                Image(deskName:"arrow.up").offset(y:-32 * phase)
+                                Image(deskName:"arrow.up").offset(y:32 - 32 * phase)
+                            }.frame(width:32,height:32).clipShape(Circle())
+                        } else {
+                            Image(deskName:"arrow.clockwise").rotationEffect(.degrees(elapsed * 360 / 0.7))
+                        }
+                    }
+                } else {
+                    Image(deskName:available || installing ? "arrow.up" : "arrow.clockwise")
+                }
+            }
+            .foregroundStyle(available || installing ? Color.accentColor : Color.primary)
+        }
+        .disabled(checking || installing)
+    }
+}
+
 private struct DeskCircularActionButton<Content: View>: View {
     let title: String
     let busy: Bool
@@ -4319,6 +5014,9 @@ struct LinkDeskToast: View {
                 else { Image(deskName:symbol).font(.system(size:10,weight:.bold))
                     .foregroundStyle(.white).frame(width:18,height:18)
                     .background(tint,in:Circle()).accessibilityHidden(true) }
+                if model.failed && pending == nil {
+                    Button("查看日志") { model.navigate(.history); model.notice = "" }.buttonStyle(.link)
+                }
                 Text(pending ?? model.notice).font(.system(size:13)).foregroundStyle(.primary)
                     .fixedSize(horizontal:false,vertical:true)
             }
@@ -4326,7 +5024,7 @@ struct LinkDeskToast: View {
                 .frame(maxWidth:320).fixedSize(horizontal:true,vertical:true)
                 .background(tint.opacity(0.12),in:RoundedRectangle(cornerRadius:12))
                 .background(.regularMaterial,in:RoundedRectangle(cornerRadius:12))
-                .shadow(color:.black.opacity(0.14),radius:8).padding(12).allowsHitTesting(false)
+                .shadow(color:.black.opacity(0.14),radius:8).padding(12).allowsHitTesting(model.failed && pending == nil)
         }
     }
 }
@@ -4427,7 +5125,7 @@ private struct Dashboard: View {
     }
 
     private func navigation(_ item: Page) -> some View {
-        Button { page = item } label: {
+        Button { model.navigation = nil; page = item } label: {
             HStack(spacing:13) {
                 Image(deskName:item.icon, side:22).frame(width:26)
                 Text(item.title).font(.system(size:17,weight:.medium))
@@ -4484,27 +5182,10 @@ private struct Dashboard: View {
                         .foregroundStyle(.green).padding(.horizontal,6).padding(.vertical,3)
                         .background(.green.opacity(0.12),in:RoundedRectangle(cornerRadius:4))
                 }
-                DeskCircularActionButton(title:action,
-                                         busy:model.installingUpdate || model.checkingUpdate,
-                                         progress:model.updateProgress,
-                                         action:{
+                DeskUpdateButton(title:action,checking:model.checkingUpdate,installing:model.installingUpdate,
+                                 available:model.updateVersion != nil,progress:model.updateProgress,started:model.updateAnimationStart) {
                     if model.updateVersion != nil { model.installUpdate(direct:direct) }
                     else { model.checkForUpdate(manual:true) }
-                }) {
-                    Group {
-                        if model.installingUpdate {
-                            TimelineView(.animation) { context in
-                                let phase = context.date.timeIntervalSince(model.updateAnimationStart).truncatingRemainder(dividingBy:1.2) / 1.2
-                                ZStack {
-                                    Image(deskName:"arrow.up").offset(y:-32 * phase)
-                                    Image(deskName:"arrow.up").offset(y:32 - 32 * phase)
-                                }.frame(width:32,height:32).clipShape(Circle())
-                            }
-                        } else {
-                            Image(deskName:model.updateVersion == nil ? "arrow.clockwise" : "arrow.up")
-                        }
-                    }
-                    .foregroundStyle(model.updateVersion == nil ? Color.primary : Color.accentColor)
                 }
                 .accessibilityValue(model.installingUpdate ? model.updateProgress.map { "下载进度 \(Int($0 * 100))%" } ?? "正在下载或验证" : "")
                 .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil)
@@ -4563,7 +5244,7 @@ private struct Dashboard: View {
                     } else if page == .history {
                         Spacer()
                         DeskCapsules(title:"操作结果",selection:$logResult,
-                                     first:("全部结果","全部结果"),second:("成功","成功"),third:("失败","失败"))
+                                     first:("全部","全部结果"),second:("进行中","进行中"),third:("成功","成功"),fourth:("失败","失败"),fifth:("已取消","已取消"))
                             .frame(height:DeskControlStyle.height)
                         DeskAction("清空日志",icon:"trash",role:.destructive) {
                             logsToClear = model.clearableLogIDs
@@ -4728,7 +5409,7 @@ private struct Dashboard: View {
                             Section("关于 VR LinkDesk 头显助手") {
                                 Text("你可以通过 VR LinkDesk 头显助手开启无线调试。此功能需要头显系统支持。")
                                     .fixedSize(horizontal:false,vertical:true)
-                                Text("首次连接时，请让头显和电脑接入同一个可信的 Wi-Fi，用 USB 数据线连接两台设备，在头显内允许调试，再按提示完成配对。若已启用「自动开启无线调试」，重启头显后打开助手即可。你可以在电脑端的「我的设备」中查看连接状态。")
+                                Text("首次连接时，请让头显和电脑接入同一个可信的 Wi-Fi，用 USB 数据线连接两台设备，在头显内允许调试。随后在电脑端「我的设备」按五步操作；每一步会同时显示电脑端和头显端要做什么。第 3 步请打开头显助手点击「开启无线调试」，显示「已开启」后再回电脑端点击「连接」。")
                                     .fixedSize(horizontal:false,vertical:true)
                             }
                         }.formStyle(.grouped).deskScrollMargins()
@@ -4741,38 +5422,49 @@ private struct Dashboard: View {
                 }
             }.padding(.top,20).padding(.bottom,12).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
                 .background(Color(nsColor:.textBackgroundColor).ignoresSafeArea())
-        }.frame(minWidth:926,minHeight:620).tint(blue)
+        }.frame(minWidth:TaskRecordsLayout.minimumWindowWidth,minHeight:620).tint(blue)
         .disabled(model.installingUpdate)
         .overlay(alignment:.topTrailing) { LinkDeskToast(model:model,additionalPending:direct.pending) }
-        .onAppear { model.startAudioInput(); model.perform(); model.checkForUpdate(); model.checkAccessibility(startup:true); direct.refresh() }
-        .alert(autoSetupTitle,isPresented:Binding(
-            get:{ model.autoSetupToken != nil },
-            set:{ if !$0 { model.autoSetupToken = nil } }
-        ),presenting:model.autoSetupToken) { token in
-            Button("稍后",role:.cancel) { model.perform("auto-later", token:token) }
-            Button(autoSetupAction) {
-                if model.autoSetupIncludesPairing { direct.pair(token,using:model,enableAuto:true) }
-                else { model.perform("auto-on",token:token) }
-            }
-        } message: { _ in
-            Text(autoSetupDescription)
+        .onAppear { model.startAudioInput(); model.perform(quiet:true); model.checkForUpdate(); model.checkAccessibility(startup:true); direct.refresh() }
+        .onChange(of:model.navigation?.id,initial:true) { _,id in
+            if id != nil, let nav = model.navigation { page = nav.page }
         }
+        .alert("断开连接？",isPresented:Binding(get:{model.disconnectRequest != nil},set:{if !$0 { model.disconnectRequest = nil }}),
+               presenting:model.disconnectRequest) { request in
+            Button("取消",role:.cancel) { model.recordCancellation("断开 Wi-Fi",menu:model.disconnectFromMenu) }
+            Button("断开连接",role:.destructive) {
+                guard DeviceFlowModel.state(direct.flowInput(model)).accepts(request) else {
+                    model.toast("设备状态已变化，请重新操作。",info:true)
+                    return
+                }
+                model.perform("disconnect",menu:model.disconnectFromMenu)
+            }
+        } message: { _ in Text(model.link.autoEnabled == true ? "断开本机 Wi-Fi，自动重连将暂停。" : "断开本机 Wi-Fi，保留配对和头显无线调试。") }
         .alert("电脑与头显配对？",isPresented:Binding(
             get:{ model.directPairingToken != nil },
             set:{ if !$0 { model.directPairingToken = nil } }
         ),presenting:model.directPairingToken) { token in
-            Button("取消",role:.cancel) {}
+            Button("取消",role:.cancel) { model.recordCancellation("配对电脑") }
             Button(companionAction("配对")) {
                 direct.pair(token,using:model)
             }
         } message: { _ in
-            Text(companionSetupNote + "如头显要求确认，请核对电脑地址后确认。")
+            Text(companionSetupNote + "如头显要求确认，请核对电脑地址后确认。配对完成后电脑会自动通过 USB 完成头显助手与当前 Wi-Fi 的无线调试准备。")
         }
-        .onChange(of:firstAutoSetupOffer,initial:true) { _, token in
-            if token != nil { model.showAutoSetup(includePairing:direct.status?.hasPairing == false) }
+        .alert("解除上一台电脑并配对？",isPresented:Binding(
+            get:{ direct.replacePairingToken != nil },
+            set:{ if !$0 { direct.cancelReplacePairing() } }
+        )) {
+            Button("取消",role:.cancel) { direct.cancelReplacePairing(); model.recordCancellation("配对电脑") }
+            Button("解除并配对",role:.destructive) { direct.confirmReplacePairing(using:model) }
+        } message: {
+            Text("确认后会解除头显与上一台电脑的配对，再与这台电脑配对。上一台电脑将失去访问权限，头显文件会保留。")
         }
-        .onChange(of:model.usbCompanionCandidate,initial:true) { _, token in
+        .onChange(of:model.companionCandidate,initial:true) { _, token in
             if let token { model.checkCompanion(token) }
+        }
+        .onChange(of:direct.pending,initial:true) { _, pending in
+            model.directBusy = pending != nil
         }
         .onChange(of:direct.status?.verifiedHeadsetToken,initial:true) { _, token in
             if let token { model.acknowledgeVerifiedPairing(token) }
@@ -4799,16 +5491,6 @@ private struct Dashboard: View {
         }
     }
 
-    private var firstAutoSetupOffer: String? {
-        guard model.ready, !model.working, model.busy.isEmpty,
-              model.link.autoOffer == true || model.currentPairingNeedsRepair,
-              model.link.autoAvailable == true, let token = model.link.autoToken, !token.isEmpty,
-              model.checkedCompanionToken == token, !model.shownAutoOffers.contains(token),
-              model.autoSetupToken == nil, model.directPairingToken == nil,
-              direct.pending == nil, direct.status != nil else { return nil }
-        return token
-    }
-
     private func companionAction(_ action: String) -> String {
         switch model.link.companionState {
         case "ready": return action
@@ -4825,27 +5507,6 @@ private struct Dashboard: View {
         case "missing": return "将通过 USB 安装 VR LinkDesk 头显助手。\n\n"
         default: return "将先检查 VR LinkDesk 头显助手的状态。\n\n"
         }
-    }
-
-    private var autoSetupAction: String {
-        companionAction(model.autoSetupRestoresPairing ? "重新配对并开启自动重连" :
-                        model.autoSetupIncludesPairing ? "配对并开启自动重连" : "开启自动重连")
-    }
-
-    private var autoSetupTitle: String {
-        if model.autoSetupRestoresPairing { return "重新配对并开启无线调试自动重连？" }
-        return model.autoSetupIncludesPairing ? "配对并开启无线调试自动重连？" : "设置无线调试自动重连？"
-    }
-
-    private var autoSetupDescription: String {
-        let repair = model.autoSetupRestoresPairing ? "头显助手已补装，原有头显端配对需要重新建立。\n\n" : ""
-        let pairing = model.autoSetupIncludesPairing
-            ? "请先在头显上核对电脑地址并确认配对。\n\n" : ""
-        let wireless = model.link.communityAvailable == true
-            ? "将授予助手修改系统设置的权限，信任当前 Wi-Fi 接入点并开启无线调试。"
-            : "请在头显中按系统提示开启无线调试并完成系统调试授权。"
-        return repair + companionSetupNote + pairing + wireless + "\n\n" +
-            "传统无线调试连接未加密，请仅在可信网络使用。请保持电脑端运行，重启头显后请手动打开头显助手。"
     }
 
     private var folder: some View {
@@ -4926,7 +5587,7 @@ private struct Dashboard: View {
                         let status = s.title
                         Circle().fill(deviceStatusColor(status)).frame(width:10,height:10)
                             .accessibilityHidden(true)
-                        Text(status).foregroundStyle(.primary).fixedSize(horizontal:true,vertical:false)
+                        Text(status).foregroundStyle(deviceStatusColor(status)).fixedSize(horizontal:true,vertical:false)
                     }
                     Divider().frame(height:18)
                     HStack(spacing:5) {
@@ -5122,21 +5783,99 @@ private struct Dashboard: View {
         }
     }
 
-    private var records: some View { TaskRecordsView(history:model.history,resultFilter:logResult) }
+    private var records: some View { TaskRecordsView(history:model.history,resultFilter:logResult,locate:{ step in
+        model.navigate(.devices,step:step,assistant:step == nil)
+    },retry:{ step in
+        model.navigate(.devices,step:step,assistant:step == nil)
+        guard !direct.flowInput(model).controlsBlocked else { return }
+        model.perform()
+        direct.refresh(model.link,verifyPairing:true)
+    }) }
+}
+
+enum TaskRecordsLayout {
+    static let categories = ["全部", "连接与配对", "头显日志", "应用管理", "文件管理", "空间管理", "截图、录屏与投屏", "更新与设置", "其他"]
+    static let sidebarWidth: CGFloat = 226
+    static let dividerWidth: CGFloat = 1
+    static let horizontalInsets: CGFloat = 40
+    static let minimumWindowWidth: CGFloat = 1000
+
+    static func requiredCategoryWidth(font: NSFont = .systemFont(ofSize: 13)) -> CGFloat {
+        let buttons = categories.reduce(CGFloat(0)) { total, category in
+            let text = (category as NSString).size(withAttributes: [.font: font]).width
+            return total + ceil(text) + 14
+        }
+        return buttons + CGFloat(max(categories.count - 1, 0)) * DeskControlStyle.actionGap + horizontalInsets
+    }
+
+    static var availableCategoryWidth: CGFloat {
+        minimumWindowWidth - sidebarWidth - dividerWidth
+    }
+}
+
+private struct LogDetailsStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                configuration.isExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
+                        .frame(width: 14).accessibilityHidden(true)
+                    if configuration.isExpanded { Text("收起详情") } else { configuration.label }
+                }
+                .foregroundStyle(Color.accentColor)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if configuration.isExpanded { configuration.content }
+        }
+    }
 }
 
 struct TaskRecordsView: View {
     let history: [Record]
     var resultFilter = "全部结果"
+    var locate: ((DeviceFlowStepID?) -> Void)?
+    var retry: ((DeviceFlowStepID?) -> Void)?
     @State private var recordCategory = "全部"
+    @State private var topic = "全部"
+    private static let topics = ["全部","USB","配对","无线调试","Wi-Fi","自动重连","助手"]
+    private func eventDetails(_ record:Record) -> some View {
+        let step = ["USB":DeviceFlowStepID.usb,"配对":.pair,"无线调试":.wireless,"Wi-Fi":.connect,"自动重连":.auto][record.connectionTopic ?? ""]
+        let events = (record.events ?? []).filter(\.safe).sorted(by:TaskRecordEvent.precedes)
+        return DisclosureGroup("查看详情") {
+            VStack(alignment:.leading,spacing:6) {
+                ForEach(events,id:\.id) { event in
+                    Text("\(event.stage) · \(event.message)").fixedSize(horizontal:false,vertical:true)
+                    if event.state == "failed" { Text("代码：\(event.code)").foregroundStyle(.secondary) }
+                    if !event.action.isEmpty { Text("建议：\(event.action)").foregroundStyle(.secondary) }
+                }
+                HStack {
+                    if record.connectionTopic != nil {
+                        Button("定位步骤") { locate?(step) }
+                        if record.logOutcome == "failed" {
+                            Button("重新检测") { retry?(step) }.help("重新核验当前设备，到对应步骤确认后重试。")
+                        }
+                    }
+                    Button("复制诊断信息") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(events.map(\.diagnosticLine).joined(separator:"\n"),forType:.string)
+                    }
+                }.buttonStyle(.link)
+            }.frame(maxWidth:.infinity,alignment:.leading)
+        }.disclosureGroupStyle(LogDetailsStyle()).font(.system(size:13))
+    }
+
     var body: some View {
-        let categories = ["全部", "连接与配对", "应用管理", "文件管理", "空间管理", "截图、录屏与投屏", "更新与设置", "其他"]
+        let categories = TaskRecordsLayout.categories
         let selected = history.filter {
             (recordCategory == "全部" || $0.recordCategory == recordCategory) &&
-            (resultFilter == "全部结果" || $0.logOutcome == (resultFilter == "成功" ? "succeeded" : "failed"))
+            (recordCategory != "连接与配对" || topic == "全部" || $0.connectionTopic == topic) &&
+            (resultFilter == "全部结果" || $0.logOutcome == ["进行中":"running","已取消":"cancelled","成功":"succeeded","失败":"failed"][resultFilter])
         }
         return VStack(alignment:.leading,spacing:12) {
-            ScrollView(.horizontal,showsIndicators:false) {
+            ScrollView(.horizontal,showsIndicators:true) {
                 HStack(spacing:DeskControlStyle.actionGap) {
                     ForEach(categories,id:\.self) { category in
                         Button(category) { recordCategory = category }
@@ -5148,6 +5887,11 @@ struct TaskRecordsView: View {
                     }
                 }
             }.contentMargins(.horizontal,20,for:.scrollContent).padding(.top,12)
+            if recordCategory == "连接与配对" {
+                Picker("连接分类",selection:$topic) {
+                    ForEach(Self.topics,id:\.self) { Text($0).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().deskPagePadding()
+            }
             if selected.isEmpty {
                 VStack(spacing:20) {
                     Image(deskName:"clock",side:40).foregroundStyle(.tertiary)
@@ -5169,8 +5913,8 @@ struct TaskRecordsView: View {
                                     Image(nsImage:image).resizable().scaledToFit().frame(width:40,height:40)
                                         .accessibilityLabel(app.name.isEmpty ? app.package : app.name)
                                 }
-                                Image(deskName:running ? "clock" : success ? "checkmark.circle" : "exclamationmark.circle",side:18)
-                                    .foregroundStyle(running ? Color.accentColor : success ? Color.green : record.logOutcome == "cancelled" ? Color.secondary : Color.red).font(.title3)
+                                Image(deskName:running || record.logOutcome == "recorded" ? "clock" : success ? "checkmark.circle" : "exclamationmark.circle",side:18)
+                                    .foregroundStyle(running ? Color.accentColor : success ? Color.green : ["cancelled","recorded"].contains(record.logOutcome) ? Color.secondary : Color.red).font(.title3)
                                 VStack(alignment:.leading,spacing:5) {
                                     Text(app.map { $0.name.isEmpty ? $0.package : $0.name } ?? record.name).font(.headline).lineLimit(2)
                                     if let app {
@@ -5179,26 +5923,24 @@ struct TaskRecordsView: View {
                                     }
                                     HStack {
                                         Text(record.recordCategory)
+                                        Text(["succeeded":"成功","failed":"失败","cancelled":"已取消","running":"进行中"][record.logOutcome] ?? "")
                                         Text(record.date.formatted(date:.abbreviated,time:.shortened))
-                                        if let first = events.first, let last {
+                                        if record.recordCategory == "头显日志" {
+                                            if record.logOutcome == "recorded" { Text("过程记录") }
+                                        } else if let first = events.first, let last {
                                             TimelineView(.periodic(from:.now,by:1)) { context in
                                                 let seconds = running ? max(0,Int(context.date.timeIntervalSince1970 - first.startedAt)) : last.elapsedMs / 1000
                                                 Text("\(running ? "进行中" : "耗时") \(seconds) 秒")
                                             }
                                         }
                                     }.font(.caption).foregroundStyle(.secondary)
+                                    if let failure = record.failureSummary {
+                                        Text(failure).font(.callout).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true)
+                                    }
                                     if events.isEmpty {
                                         Text(record.result).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                                     } else {
-                                        ForEach(events,id:\.id) { event in
-                                            VStack(alignment:.leading,spacing:3) {
-                                                Text("\(event.stage) · \(event.message)").fixedSize(horizontal:false,vertical:true)
-                                                if event.state == "failed" {
-                                                    Text("代码：\(event.code)").font(.caption).foregroundStyle(.secondary)
-                                                }
-                                                if !event.action.isEmpty { Text("建议：\(event.action)").font(.caption).foregroundStyle(.secondary) }
-                                            }.font(.system(size:13))
-                                        }
+                                        eventDetails(record)
                                     }
                                 }.frame(maxWidth:.infinity,alignment:.leading)
                             }.padding(14).background(.background,in:RoundedRectangle(cornerRadius:12))
@@ -5234,6 +5976,55 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
     func menu(_ menu:NSMenu, willHighlight item:NSMenuItem?) {
         for entry in menuIcons.keys {
             updateActionTitle(entry,highlighted:entry === item)
+        }
+    }
+
+    private var menuFlow:DeviceFlowState { DeviceFlowModel.state(direct.flowInput(model)) }
+    private var menuRequests = [DeviceFlowStepID:DeviceFlowRequest]()
+    func menuWillOpen(_ menu:NSMenu) {
+        let flow = menuFlow
+        menuRequests.removeAll()
+        for entry in menu.items {
+            if entry.action == #selector(refreshDevices) {
+                entry.isEnabled = !model.working && model.connectionOperation.isEmpty && direct.pending == nil
+            }
+            guard entry.action == #selector(toggleConnection) || entry.action == #selector(toggleReconnect) else { continue }
+            let id:DeviceFlowStepID = entry.action == #selector(toggleConnection) ? .connect : .auto
+            let step = flow.step(id)
+            guard let title = step.buttonTitle, let action = step.action else { entry.isEnabled = false; continue }
+            menuRequests[id] = flow.request(for:action)
+            entry.isEnabled = menuRequests[id] != nil
+            entry.title = title
+            entry.setAccessibilityLabel(title)
+            if let icon = menuIcons[entry]?.image {
+                menuIcons[entry] = (title,icon)
+                updateActionTitle(entry,highlighted:false)
+            }
+        }
+    }
+
+    @objc private func openDevices() { showMainWindow(); model.navigate(.devices,step:.usb) }
+    @objc private func openRecords() { showMainWindow(); model.navigate(.history) }
+    @objc private func openSettings() { showMainWindow(); model.navigate(.settings) }
+    @objc private func refreshDevices() {
+        guard !model.working, model.connectionOperation.isEmpty, direct.pending == nil else { return }
+        model.perform(menu:true)
+        direct.refresh(model.link,verifyPairing:model.currentPairingNeedsRepair)
+    }
+    @objc private func toggleConnection() { runShortcut(.connect) }
+    @objc private func toggleReconnect() { runShortcut(.auto) }
+    private func runShortcut(_ id:DeviceFlowStepID) {
+        guard let request = menuRequests[id], menuFlow.accepts(request) else {
+            openDevices()
+            model.toast("设备状态已变化，请重新操作。",info:true)
+            return
+        }
+        if request.action == .disconnect {
+            showMainWindow()
+            model.disconnectFromMenu = true
+            model.disconnectRequest = request
+        } else {
+            model.perform(request.action.rawValue,token:request.token,menu:true)
         }
     }
 
@@ -5274,6 +6065,7 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
 
     private func startPrimary(login: Bool) {
         isPrimary = true
+        model.directSession = direct
         let item = NSStatusBar.system.statusItem(withLength:28)
         statusItem = item
         let menu = NSMenu()
@@ -5284,8 +6076,11 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
         menu.addItem(header)
         menu.addItem(.separator())
         let status = NSMenuItem()
-        let view = NSHostingView(rootView:ConnectionRows(model:model,direct:direct,inMenu:true)
-            .frame(width:280,height:112))
+        let view = NSHostingView(rootView:ConnectionRows(model:model,direct:direct,inMenu:true) { [weak self,weak menu] step in
+            menu?.cancelTracking()
+            self?.showMainWindow()
+            self?.model.navigate(.devices,step:step,assistant:step == nil)
+        }.frame(width:280,height:112))
         view.frame = NSRect(x:0,y:0,width:280,height:112)
         status.view = view
         menu.addItem(status)
@@ -5299,7 +6094,14 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
             self.updateActionTitle(entry,highlighted:false)
             entry.setAccessibilityLabel(title)
         }
-        addAction("显示 VR LinkDesk",icon:"eye",action:#selector(showMainWindow),target:self)
+        menu.autoenablesItems = false
+        addAction("打开我的设备",icon:"eye",action:#selector(openDevices),target:self)
+        addAction("刷新",icon:"arrow.clockwise",action:#selector(refreshDevices),target:self)
+        addAction("连接",icon:"wifi",action:#selector(toggleConnection),target:self)
+        addAction("开启自动重连",icon:"arrow.clockwise",action:#selector(toggleReconnect),target:self)
+        addAction("查看操作日志",icon:"clock",action:#selector(openRecords),target:self)
+        menu.addItem(.separator())
+        addAction("设置",icon:"gearshape",action:#selector(openSettings),target:self)
         addAction("退出 VR LinkDesk",icon:"power",action:#selector(NSApplication.terminate(_:)),target:NSApp)
         let inset = NSMenuItem()
         inset.isEnabled = false
@@ -5309,6 +6111,7 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
         connectionObserver = bindMenuLogo(item, links:model.$link.eraseToAnyPublisher())
         taskEventPoll = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
             self?.model.consumeTaskEvents()
+            self?.model.pollHeadsetLogs()
         }
         if login {
             model.startAudioInput()
@@ -5404,7 +6207,7 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
             window.title = "VR LinkDesk"
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
-            window.contentMinSize = NSSize(width:926,height:620)
+            window.contentMinSize = NSSize(width:TaskRecordsLayout.minimumWindowWidth,height:620)
             window.contentViewController = NSHostingController(rootView:Dashboard(model:model,direct:direct,hideMainWindow:{ [weak self] in
                 self?.hideMainWindow()
             }))
@@ -5412,6 +6215,17 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
             window.delegate = self
             window.setFrameAutosaveName("VR LinkDesk")
             if !window.setFrameUsingName("VR LinkDesk") { window.center() }
+            let minimumFrame = window.frameRect(forContentRect:NSRect(origin:.zero, size:window.contentMinSize))
+            if window.frame.width < minimumFrame.width || window.frame.height < minimumFrame.height {
+                var frame = window.frame
+                frame.size.width = max(frame.width,minimumFrame.width)
+                frame.size.height = max(frame.height,minimumFrame.height)
+                if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                    frame.origin.x = min(max(frame.origin.x,visible.minX),visible.maxX - frame.width)
+                    frame.origin.y = min(max(frame.origin.y,visible.minY),visible.maxY - frame.height)
+                }
+                window.setFrame(frame,display:false)
+            }
             mainWindow = window
         }
         if mainWindow?.isMiniaturized == true { mainWindow?.deminiaturize(nil) }

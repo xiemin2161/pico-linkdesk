@@ -9,6 +9,7 @@ import android.widget.ListView;
 import android.widget.BaseAdapter;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
@@ -35,23 +36,34 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 
+import static com.picoforge.linkdesk.companion.HeadsetOperation.Op.*;
+import static com.picoforge.linkdesk.companion.HeadsetOperation.Step.*;
+import static com.picoforge.linkdesk.companion.HeadsetOperation.record;
+
 public final class MainActivity extends Activity {
     private static final int NOTIFICATION_REQUEST = 1;
-    private Switch automatic;
     private TextView wirelessStatus;
     private TextView wirelessDetail;
     private View wirelessDot;
-    private LinearLayout automaticRow;
     private Button wirelessAction;
+    private Switch automaticWireless;
+    private WirelessFlow.View wirelessView = WirelessFlow.initial();
+    private boolean wirelessWasWaiting;
     private TextView directStatus;
     private TextView directDetail;
     private View directDot;
     private Button directAction;
     private Button pairedComputer;
+    private TextView computerStates;
     private LinearLayout pairingPage;
     private Pairing pairingCandidate;
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
+            if (pairingCandidate != null && pairingCandidate.checkRequest(MainActivity.this) == Pairing.REQUEST_STALE) {
+                record(PAIR, EXPIRED);
+                closePage();
+                showNotice(pairingRequestMessage(Pairing.REQUEST_STALE));
+            }
             refreshWireless();
             refreshDirectStatus();
             directStatus.postDelayed(this, 2000);
@@ -75,9 +87,11 @@ public final class MainActivity extends Activity {
             installUpdate(MainActivity.this, MainActivity.this::showNotice);
         }
     };
-    private boolean updatingSwitch;
     private boolean wirelessRequestedInNewIntent;
     private final Runnable hideNotice = () -> notice.setVisibility(View.GONE);
+    private final Runnable wirelessServiceChanged = () -> runOnUiThread(() -> {
+        if (!isFinishing()) refreshWireless();
+    });
 
     @Override
     protected void onCreate(Bundle state) {
@@ -144,72 +158,65 @@ public final class MainActivity extends Activity {
         headings.addView(versionRow);
         body.addView(header);
         separator(body, 24);
-        section(body, "无线调试", "line_wireless");
+        section(body, "无线调试", "line_wireless", () -> wirelessView.showGuide ? wirelessView.detail : WirelessSettings.INSTRUCTIONS);
         add(body, statusRow(true), 10);
-        automatic = new Switch(this);
-        automatic.setContentDescription("自动开启无线调试");
-        automatic.setTextColor(Color.rgb(26, 41, 62));
-        automatic.setTextSize(16);
-        automatic.setMinHeight(dp(64));
-        automatic.setSwitchPadding(dp(16));
-        automatic.setThumbTintList(new ColorStateList(
-                new int[][] {new int[] {android.R.attr.state_checked}, new int[] {}},
-                new int[] {0xffffffff, 0xfff9fcff}));
-        automatic.setTrackTintList(new ColorStateList(
-                new int[][] {new int[] {android.R.attr.state_checked}, new int[] {}},
-                new int[] {0xff347bd6, 0xffa7bbce}));
-        automatic.setOnCheckedChangeListener((button, enabled) -> {
-            if (updatingSwitch) return;
+        wirelessAction = button("开启无线调试", () -> {
+            WirelessFlow.View view = wirelessView;
+            if (!view.actionEnabled) return;
             try {
-                Wireless.setAutomatic(this, enabled);
-                showNotice(enabled ? "自动开启已设置。" : "自动开启已关闭。");
+                if (view.ready) {
+                    confirm(WIRELESS_MANUAL_DISABLE, "line_wireless", "关闭无线调试？",
+                            "断开 Wi-Fi 调试并暂停自动开启，保留配对。",
+                            "取消", "确认关闭", () -> {
+                                try {
+                                    Wireless.disable(this);
+                                    showNotice(WirelessFlow.CLOSED);
+                                } catch (IllegalStateException error) {
+                                    showNotice(wirelessFailure(error));
+                                }
+                                refreshWireless();
+                            });
+                } else {
+                    Wireless.startManual(this);
+                    showNotice(Wireless.awaitingConfirmation() ? WirelessFlow.STARTING : WirelessFlow.READY);
+                }
             } catch (IllegalStateException error) {
-                showNotice(error.getMessage());
-            }
-            refreshWireless();
-        });
-        automaticRow = new LinearLayout(this);
-        automaticRow.setGravity(Gravity.CENTER_VERTICAL);
-        automaticRow.setMinimumHeight(dp(68));
-        LinearLayout autoLabels = new LinearLayout(this);
-        autoLabels.setOrientation(LinearLayout.VERTICAL);
-        TextView autoTitle = text("自动开启无线调试", 16);
-        autoTitle.setTypeface(null, Typeface.BOLD);
-        autoLabels.addView(autoTitle);
-        TextView automaticDetail = text("打开头显助手时自动开启", 13);
-        automaticDetail.setTextColor(0xff747b84);
-        add(autoLabels, automaticDetail, 4);
-        automaticRow.addView(autoLabels, new LinearLayout.LayoutParams(0, -2, 1));
-        automaticRow.addView(automatic, new LinearLayout.LayoutParams(-2, -2));
-        automaticRow.setOnClickListener(view -> { if (automatic.isEnabled()) automatic.toggle(); });
-        lift(automaticRow);
-        add(body, automaticRow, 6);
-        wirelessAction = button("立即开启", () -> {
-            try {
-                boolean enabled = Wireless.enabled(this);
-                Wireless.setEnabled(this, !enabled);
-                showNotice(enabled ? "无线调试已关闭。" : "已请求开启无线调试，请按头显系统提示允许当前 Wi-Fi 网络。");
-            } catch (IllegalStateException error) {
-                showNotice(error.getMessage());
+                showNotice(wirelessFailure(error));
             }
             refreshWireless();
         });
         setButtonIcon(wirelessAction, "power");
         add(body, wirelessAction, 16);
+        automaticWireless = new Switch(this);
+        automaticWireless.setContentDescription("连上 Wi-Fi 时自动开启无线调试");
+        automaticWireless.setTextSize(15);
+        automaticWireless.setTextColor(0xff242d37);
+        automaticWireless.setMinHeight(dp(48));
+        automaticWireless.setEnabled(false);
+        lift(automaticWireless);
+        automaticWireless.setOnClickListener(v -> {
+            boolean enabled = automaticWireless.isChecked();
+            try {
+                Wireless.setAutomatic(this, enabled);
+                showNotice(WirelessSettings.automaticNotice(enabled));
+            } catch (IllegalStateException error) {
+                showNotice(wirelessFailure(error));
+            }
+            refreshWireless();
+        });
+        add(body, withHelp(automaticWireless, "连上 Wi-Fi 时自动开启无线调试", () -> WirelessSettings.AUTOMATIC_HINT), 8);
 
         separator(body, 24);
-        section(body, "头显助手连接", "line_transfer");
+        section(body, "头显助手连接", "line_transfer", () -> WirelessSettings.COMPUTER_HINT);
         add(body, statusRow(false), 16);
-        directAction = button("连接电脑", this::toggleDirect);
+        directAction = button("恢复助手连接", () -> {
+            if (!Pairing.enabled(this)) toggleDirect();
+        });
+        directAction.setEnabled(false);
         setButtonIcon(directAction, "link");
         add(body, directAction, 16);
         separator(body, 18);
-        add(body, text("VR LinkDesk 文件夹", 15), 16);
-        TextView guide = text("电脑端：文件管理 → VR LinkDesk 文件夹\n拖入文件或文件夹即可直接上传。\n将头显文件放入此文件夹，在电脑刷新后点「下载」。", 13);
-        guide.setTextColor(0xff646b76);
-        guide.setLineSpacing(dp(4), 1f);
-        add(body, guide, 8);
-        add(body, rowButton("打开 VR LinkDesk 文件夹", "line_folder", this::showFiles), 0);
+        add(body, withHelp(button("打开", this::showFiles), "VR LinkDesk 文件夹", () -> WirelessSettings.FILE_HINT), 0);
         pairedComputer = rowButton("已配对电脑", "line_computer", this::showComputer);
         add(body, pairedComputer, 0);
 
@@ -235,6 +242,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Wireless.watch(wirelessServiceChanged);
         update.attach(updateObserver);
         update.check(this, updateObserver, false);
         if (wirelessRequestedInNewIntent) wirelessRequestedInNewIntent = false;
@@ -242,10 +250,12 @@ public final class MainActivity extends Activity {
         directStatus.removeCallbacks(refresh);
         directStatus.post(refresh);
         DirectJob.resume(this);
+        WirelessKeepOnJob.start(this);
     }
 
     @Override
     protected void onPause() {
+        Wireless.unwatch(wirelessServiceChanged);
         update.detach(updateObserver);
         directStatus.removeCallbacks(refresh);
         super.onPause();
@@ -265,7 +275,7 @@ public final class MainActivity extends Activity {
         try {
             Wireless.resume(this);
         } catch (IllegalStateException error) {
-            showNotice(error.getMessage());
+            showNotice(wirelessFailure(error));
         }
         refreshWireless();
     }
@@ -299,6 +309,7 @@ public final class MainActivity extends Activity {
     private FrameLayout root;
     private LinearLayout page;
     private int fileRequest;
+    private HeadsetOperation.Op pageOperation;
 
     private void detachPage() {
         if (page == pairingPage) {
@@ -313,6 +324,7 @@ public final class MainActivity extends Activity {
         detachPage();
         if (previousList != null) {
             page = previousList;
+            pageOperation = previousListOperation;
             previousList = null;
             root.addView(page, root.indexOfChild(notice), new FrameLayout.LayoutParams(-1, -1));
             return;
@@ -323,14 +335,21 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (page != null) closePage();
-        else super.onBackPressed();
+        if (page != null) {
+            if (pageOperation == FILE_LIST) record(PAGE_BACK, COMPLETED);
+            else record(pageOperation, CANCELED);
+            closePage();
+        } else {
+            record(PAGE_BACK, COMPLETED);
+            super.onBackPressed();
+        }
     }
 
-    private LinearLayout page(String icon, String title) {
+    private LinearLayout page(HeadsetOperation.Op operation, String icon, String title) {
         fileRequest++;
         detachPage();
         previousList = null;
+        pageOperation = operation;
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(Color.WHITE);
@@ -344,14 +363,20 @@ public final class MainActivity extends Activity {
     }
 
     private void footer(LinearLayout panel, String cancel, String confirm, boolean danger, Runnable accept) {
+        HeadsetOperation.Op operation = pageOperation;
         LinearLayout bar = new LinearLayout(this);
         Button back = button(cancel, () -> {
-            if (panel == page) closePage();
+            if (panel == page) {
+                if (operation == FILE_LIST) record(PAGE_BACK, COMPLETED);
+                else record(operation, operation == PAIR ? REJECTED : accept == null ? COMPLETED : CANCELED);
+                closePage();
+            }
         });
         bar.addView(back, new LinearLayout.LayoutParams(0, dp(46), 1));
         if (accept != null) {
             Button next = button(confirm, () -> {
                 if (panel != page) return;
+                record(operation, APPROVED);
                 accept.run();
                 if (panel == page) closePage();
             });
@@ -363,8 +388,10 @@ public final class MainActivity extends Activity {
         add(panel, bar, 16);
     }
 
-    private void confirm(String icon, String title, String detail, String cancel, String action, Runnable run) {
-        LinearLayout panel = page(icon, title);
+    private void confirm(HeadsetOperation.Op operation, String icon, String title, String detail,
+                         String cancel, String action, Runnable run) {
+        LinearLayout panel = page(operation, icon, title);
+        record(operation, operation == FILE_INSTALL ? REQUESTED : OPENED);
         ScrollView scroll = new ScrollView(this);
         TextView info = text(detail, 16);
         info.setTextColor(0xff454c57);
@@ -376,7 +403,7 @@ public final class MainActivity extends Activity {
     }
 
     private void filePage(String location, List<TransferFolder.Entry> files) {
-        LinearLayout panel = page("line_folder", "传输文件");
+        LinearLayout panel = page(FILE_LIST, "line_folder", "传输文件");
         TextView summary = text(location + "  ·  " + files.size() + " 个文件", 14);
         summary.setTextColor(0xff646b76);
         add(panel, summary, 14);
@@ -456,16 +483,21 @@ public final class MainActivity extends Activity {
                 info.setOnClickListener(v -> openFile(file, false));
                 trash.setOnClickListener(v -> {
                     LinearLayout original = page;
-                    confirm("trash", "删除文件？", file.name + "\n\n此操作将永久删除头显中的文件。", "取消", "确认删除", () -> {
+                    confirm(FILE_DELETE, "trash", "删除文件？", file.name + "\n\n此操作将永久删除头显中的文件。", "取消", "确认删除", () -> {
                         try {
                             file.remove(MainActivity.this);
                             files.remove(file);
                             notifyDataSetChanged();
                             summary.setText(location + "  ·  " + files.size() + " 个文件");
+                            record(FILE_DELETE, COMPLETED);
                             showNotice("文件已删除");
-                        } catch (IOException | RuntimeException ex) { showNotice("删除失败，请刷新后重试。"); }
+                        } catch (IOException | RuntimeException ex) {
+                            record(FILE_DELETE, FAILED);
+                            showNotice("删除失败，请刷新后重试。");
+                        }
                     });
                     previousList = original;
+                    previousListOperation = FILE_LIST;
                 });
                 return row;
             }
@@ -491,6 +523,7 @@ public final class MainActivity extends Activity {
     static String pairingRequestMessage(int state) {
         switch (state) {
             case Pairing.REQUEST_BOUND: return "请先在头显助手中解除当前电脑的配对，再用 USB 配对新电脑。";
+            case Pairing.REQUEST_REPLACE: return "这台电脑请求解除上一台电脑的配对。";
             case Pairing.REQUEST_MIGRATION: return "请先在「已配对电脑」中选择保留的电脑。";
             default: return "配对请求已失效，请在电脑端重新发起。";
         }
@@ -499,28 +532,48 @@ public final class MainActivity extends Activity {
     private void offerPairing(Intent intent) {
         boolean submitted = intent.hasExtra("host") || intent.hasExtra("pin") || intent.hasExtra("token");
         if (!submitted) return;
+        record(PAIR, REQUESTED);
         Pairing pair = Pairing.from(this, intent);
+        intent.removeExtra("host");
+        intent.removeExtra("pin");
+        intent.removeExtra("token");
         if (pair == null) {
+            record(PAIR, FAILED);
             showNotice("配对信息无效，请从电脑重新发起。");
             return;
         }
         int state = pair.checkRequest(this);
-        if (state != Pairing.REQUEST_READY) {
+        boolean replacing = state == Pairing.REQUEST_REPLACE;
+        if (state != Pairing.REQUEST_READY && !replacing) {
+            record(PAIR, state == Pairing.REQUEST_STALE ? EXPIRED : FAILED);
             showNotice(pairingRequestMessage(state));
             return;
         }
         if (page != null && page == pairingPage &&
-                (pairingCandidate == null || pairingCandidate.checkRequest(this) == Pairing.REQUEST_READY)) return;
-        confirm("line_computer", "允许电脑连接？", pair.label()
-                        + "\n\n这台电脑将获得 VR LinkDesk 文件夹的读写权限。换电脑前需要先解除配对。",
-                "拒绝", "同意配对", () -> {
+                (pairingCandidate == null || pairingCandidate.checkRequest(this) == Pairing.REQUEST_READY
+                        || pairingCandidate.checkRequest(this) == Pairing.REQUEST_REPLACE)) return;
+        if (pairingCandidate != null) record(PAIR, EXPIRED);
+        confirm(PAIR, "line_computer", replacing ? "解除上一台电脑并配对？" : "允许电脑连接？", pair.label()
+                        + "\n\n" + (replacing
+                        ? "确认后会解除头显与上一台电脑的配对，再与这台电脑配对。上一台电脑将失去访问权限，头显文件会保留。"
+                        : "这台电脑将获得 VR LinkDesk 文件夹的读写权限。"),
+                "拒绝", replacing ? "解除并配对" : "同意配对", () -> {
+                    Pairing replaced = Pairing.current(this);
                     Pairing saved = pair.save(this);
                     if (saved == null) {
-                        showNotice(pairingRequestMessage(pair.checkRequest(this)));
+                        int status = pair.checkRequest(this);
+                        record(PAIR, status == Pairing.REQUEST_STALE ? EXPIRED : FAILED);
+                        showNotice(pairingRequestMessage(status));
                         return;
+                    }
+                    record(PAIR, SAVED);
+                    if (replaced != null && !replaced.pin.equals(saved.pin)) {
+                        WirelessHeartbeat.clear(replaced.pin);
+                        DirectJob.startRevocations(this);
                     }
                     DirectJob.stop(this, saved);
                     boolean scheduled = DirectJob.startApproved(this, saved);
+                    record(ASSISTANT_CONNECT, scheduled ? STARTED : FAILED);
                     refreshDirectStatus();
                     showNotice(scheduled ? "已配对，正在等待 Wi-Fi 连接。" : "已配对，请点击连接电脑重试。");
                 });
@@ -531,22 +584,29 @@ public final class MainActivity extends Activity {
     private void toggleDirect() {
         Pairing current = Pairing.current(this);
         if (current == null) {
+            record(ASSISTANT_CONNECT, FAILED);
             showNotice(Pairing.needsSelection(this) ? pairingRequestMessage(Pairing.REQUEST_MIGRATION)
                     : "请在电脑上用 USB 发起首次配对。");
             return;
         }
         boolean active = current.isActive(this);
+        HeadsetOperation.Op operation = !active ? ASSISTANT_CONNECT :
+                "等待连接".equals(current.status(this)) ? ASSISTANT_STOP_RETRY : ASSISTANT_DISCONNECT;
+        record(operation, REQUESTED);
         Pairing updated = current.changeActive(this, !active);
         if (updated == null) {
+            record(operation, FAILED);
             showNotice("配对已变更，请重新打开「已配对电脑」。");
             refreshDirectStatus();
             return;
         }
         DirectJob.stop(this, updated);
         if (active) {
+            record(operation, COMPLETED);
             showNotice("已断开 Wi-Fi 直连。");
         } else {
             boolean scheduled = DirectJob.start(this, updated);
+            record(operation, scheduled ? STARTED : FAILED);
             showNotice(scheduled ? "正在等待 Wi-Fi 连接。" : "暂时无法连接，请稍后重试。");
         }
         refreshDirectStatus();
@@ -559,10 +619,12 @@ public final class MainActivity extends Activity {
         }
         Pairing peer = Pairing.current(this);
         if (peer == null) {
+            record(COMPUTER_LIST, FAILED);
             showNotice("请在电脑上用 USB 配对这台头显。");
             return;
         }
-        LinearLayout panel = page("line_computer", "已配对电脑");
+        LinearLayout panel = page(COMPUTER_LIST, "line_computer", "已配对电脑");
+        record(COMPUTER_LIST, OPENED);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(16), dp(12), dp(16), dp(12));
@@ -573,8 +635,12 @@ public final class MainActivity extends Activity {
         TextView name = text(computerLabel(peer), 17);
         name.setTypeface(null, Typeface.BOLD);
         add(card, name, 0);
-        add(card, text("电脑与头显已配对", 15), 6);
-        add(card, rowButton("解除配对", "unpair", () -> offerRemoval(panel, peer)), 10);
+        computerStates = text("", 15);
+        computerStates.setSingleLine(false);
+        computerStates.setMaxLines(10);
+        computerStates.setLineSpacing(dp(8), 1);
+        add(card, computerStates, 6);
+        updateComputerStates(peer);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(card);
         panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -588,10 +654,11 @@ public final class MainActivity extends Activity {
 
     private void offerRemoval(LinearLayout panel, Pairing peer) {
         if (page != panel) return;
-        confirm("unpair", "解除电脑配对？", computerLabel(peer)
-                        + "\n\n解除后，这台电脑将失去对 VR LinkDesk 文件夹的访问权限。头显文件会保留。",
+        confirm(PAIR_REMOVE, "unpair", "解除电脑配对？", computerLabel(peer)
+                        + "\n\n停止本机自动重连。这台电脑将失去文件访问权限，头显文件会保留。",
                 "取消", "解除配对", () -> {
                     boolean removed = peer.forget(this);
+                    record(PAIR_REMOVE, removed ? COMPLETED : FAILED);
                     if (removed) {
                         WirelessHeartbeat.clear(peer.pin);
                         DirectJob.stop(this, peer);
@@ -599,16 +666,19 @@ public final class MainActivity extends Activity {
                     }
                     refreshDirectStatus();
                     previousList = null;
-                    showNotice(removed ? "已解除电脑配对。" : "配对已变更，请重新打开「已配对电脑」。");
+                    showNotice(!removed ? "配对已变更，请重新打开「已配对电脑」。"
+                            : "已解除电脑配对。");
                 });
         pairingPage = page;
         pairingCandidate = null;
         previousList = panel;
+        previousListOperation = COMPUTER_LIST;
     }
 
     private void showPairingSelection() {
         List<Pairing> peers = Pairing.all(this);
-        LinearLayout panel = page("line_computer", "选择要保留的电脑");
+        LinearLayout panel = page(PAIR_MIGRATION, "line_computer", "选择要保留的电脑");
+        record(PAIR_MIGRATION, OPENED);
         ScrollView scroll = new ScrollView(this);
         LinearLayout rows = new LinearLayout(this);
         rows.setOrientation(LinearLayout.VERTICAL);
@@ -616,10 +686,11 @@ public final class MainActivity extends Activity {
         for (Pairing peer : peers) {
             add(rows, rowButton(computerLabel(peer), "line_computer", () -> {
                 if (page != panel) return;
-                confirm("unpair", "保留这台电脑？", computerLabel(peer)
+                confirm(PAIR_KEEP, "unpair", "保留这台电脑？", computerLabel(peer)
                                 + "\n\n确认后会解除其余电脑的配对，头显上的文件会保留。",
                         "返回选择", "确认保留", () -> {
                             Pairing kept = peer.keep(this);
+                            record(PAIR_KEEP, kept == null ? FAILED : SAVED);
                             if (kept == null) {
                                 previousList = null;
                                 showComputer();
@@ -639,6 +710,7 @@ public final class MainActivity extends Activity {
                 pairingPage = page;
                 pairingCandidate = null;
                 previousList = panel;
+                previousListOperation = PAIR_MIGRATION;
             }), 0);
         }
         scroll.addView(rows);
@@ -663,24 +735,51 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void updateComputerStates(Pairing peer) {
+        if (computerStates == null || pageOperation != COMPUTER_LIST) return;
+        if (peer == null) {
+            computerStates.setText(coloredStates("未配对"));
+            return;
+        }
+        String assistant = peer.status(this);
+        computerStates.setText(coloredStates("USB 连接　" + (peer.usbConnected(this) ? "已连接" : "未连接")
+                + "\n电脑与头显配对　已配对"
+                + "\nWi-Fi 连接　" + (wirelessView.ready && WirelessHeartbeat.connected(peer.pin) ? "已连接" : "未连接")
+                + "\n头显助手连接　" + ("等待连接".equals(assistant) ? "等待重连" :
+                    "已断开".equals(assistant) ? "未连接" : assistant)));
+    }
+
+    private CharSequence coloredStates(String text) {
+        android.text.SpannableString result = new android.text.SpannableString(text);
+        int start = 0;
+        for (String line : text.split("\n")) {
+            int offset = line.lastIndexOf('　') + 1;
+            int color = WirelessSettings.badge(line.substring(offset)).ink;
+            result.setSpan(new android.text.style.ForegroundColorSpan(color), start + offset,
+                    start + line.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            start += line.length() + 1;
+        }
+        return result;
+    }
+
     private void refreshDirectStatus() {
         String state = directState(this);
         boolean selecting = "待选择".equals(state);
         boolean paired = !selecting && !"未配对".equals(state);
         boolean active = paired && Pairing.enabled(this);
         boolean online = "已连接".equals(state);
-        directStatus.setText("等待连接".equals(state) ? "未连接" : state);
+        directStatus.setText(state);
         directDetail.setText(selecting ? "请在「已配对电脑」中选择要保留的电脑。"
                 : paired ? (online ? "头显助手已连接电脑" : "头显助手尚未连接电脑")
                 : "请在电脑上用 USB 配对这台头显。");
-        setDot(directDot, online);
-        styleButton(directAction, active);
-        directAction.setText(active ? "断开连接" : "连接电脑");
-        directAction.setEnabled(paired);
+        setDot(directDot, directStatus);
+        directAction.setEnabled(paired && !active);
+        updateComputerStates(Pairing.current(this));
         pairedComputer.setEnabled(paired || selecting);
     }
 
     private void showFiles() {
+        record(FILE_LIST, REQUESTED);
         final int request = ++fileRequest;
         new Thread(() -> {
             try {
@@ -688,10 +787,13 @@ public final class MainActivity extends Activity {
                 List<TransferFolder.Entry> files = folder.entries();
                 String label = folder.folder();
                 runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed() && request == fileRequest)
+                    if (!isFinishing() && !isDestroyed() && request == fileRequest) {
                         filePage(label, files);
+                        record(FILE_LIST, COMPLETED);
+                    }
                 });
             } catch (IOException | RuntimeException error) {
+                record(FILE_LIST, FAILED);
                 runOnUiThread(() -> showNotice("无法读取 VR LinkDesk 文件夹，请检查头显存储空间。"));
             }
         }, "linkdesk-inbox-list").start();
@@ -702,12 +804,14 @@ public final class MainActivity extends Activity {
         String detail = entry.name + "\n\n" + android.text.format.Formatter.formatFileSize(this, entry.size);
         if (apk) detail += "\n\n请确认安装包来源可信。下一步将在系统安装界面确认。";
         LinearLayout listPage = page;
-        confirm(apk ? "tray" : "doc", apk ? "安装应用？" : "文件详情", detail,
+        confirm(apk ? FILE_INSTALL : FILE_DETAILS, apk ? "tray" : "doc", apk ? "安装应用？" : "文件详情", detail,
                 "返回列表", "继续安装", apk ? () -> requestInstall(entry) : null);
         previousList = listPage;
+        previousListOperation = FILE_LIST;
     }
 
     private LinearLayout previousList;
+    private HeadsetOperation.Op previousListOperation;
 
     private void requestInstall(TransferFolder.Entry entry) {
         installFile(this, entry, this::showNotice);
@@ -723,12 +827,17 @@ public final class MainActivity extends Activity {
 
     private static void installPackage(Activity activity, Uri apk, boolean update,
                                        java.util.function.Consumer<String> report) {
+        HeadsetOperation.Op operation = update ? UPDATE_INSTALL : FILE_INSTALL;
+        if (update) record(operation, REQUESTED);
         if (!activity.getPackageManager().canRequestPackageInstalls()) {
+            record(operation, PERMISSION_REQUIRED);
             try {
                 activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:" + activity.getPackageName())));
+                record(operation, SETTINGS_OPENED);
                 report.accept(update ? "允许此来源后，请返回并再次点击更新。" : "允许此来源后，请返回并再次选择 APK。");
             } catch (ActivityNotFoundException | SecurityException unavailable) {
+                record(operation, FAILED);
                 report.accept("当前固件无法打开安装授权设置。");
             }
             return;
@@ -742,30 +851,62 @@ public final class MainActivity extends Activity {
                 install.setClassName(handler.activityInfo.packageName, handler.activityInfo.name);
                 try {
                     activity.startActivity(install);
+                    record(operation, OPENED);
                     return;
                 } catch (ActivityNotFoundException | SecurityException unavailable) {
                     break;
                 }
             }
         }
+        record(operation, FAILED);
         report.accept("系统没有可用的安装界面，或无法读取该 APK。");
     }
 
     private void refreshWireless() {
         boolean supported = Wireless.supported(this);
         boolean unsupported = Wireless.state(this) == WirelessSupport.State.UNSUPPORTED;
-        boolean enabled = Wireless.enabled(this);
-        wirelessStatus.setText(unsupported ? "暂不支持" : !supported ? "需要授权" : enabled ? "已开启" : "未开启");
-        wirelessDetail.setText(unsupported ? "此设备或系统暂不支持助手控制无线调试" : !supported ? "请用 USB 连接电脑，在电脑端设置无线调试自动重连" : enabled ? "头显已准备好无线连接" : "开启后可无线连接电脑");
-        setDot(wirelessDot, enabled && supported);
-        updatingSwitch = true;
-        automatic.setChecked(Wireless.automatic(this));
-        updatingSwitch = false;
-        automatic.setEnabled(supported);
-        automaticRow.setEnabled(supported);
-        wirelessAction.setEnabled(supported);
-        wirelessAction.setText(enabled ? "关闭无线调试" : "立即开启");
-        styleButton(wirelessAction, enabled && supported);
+        Boolean current = Wireless.readEnabled(this);
+        Pairing peer = Pairing.current(this);
+        boolean connected = peer != null && WirelessHeartbeat.connected(peer.pin);
+        boolean serviceReady = Wireless.refreshService(current, connected);
+        boolean waiting = supported && Wireless.awaitingConfirmation();
+        boolean wasWaiting = wirelessWasWaiting;
+        boolean rolledBack = !waiting && supported && Wireless.settingsRequired();
+        SharedPreferences stored = getSharedPreferences("wireless-flow", MODE_PRIVATE);
+        boolean lastKnownReady = stored.getBoolean("ready", false);
+        WirelessFlow.Input input = new WirelessFlow.Input();
+        input.supported = supported;
+        input.unsupported = unsupported;
+        input.rawEnabled = current;
+        input.serviceReady = serviceReady;
+        input.confirming = Wireless.awaitingConfirmation();
+        input.connected = connected;
+        input.rolledBack = rolledBack;
+        input.serviceProbePending = Wireless.serviceProbePending();
+        input.lastKnownReady = lastKnownReady;
+        WirelessFlow.View view = WirelessFlow.resolve(input);
+        wirelessView = view;
+        wirelessWasWaiting = view.waiting;
+        if (view.rememberReady && !lastKnownReady) {
+            stored.edit().putBoolean("ready", true).apply();
+        } else if (view.clearMemory && lastKnownReady) {
+            stored.edit().remove("ready").apply();
+        }
+        wirelessStatus.setText(view.badge);
+        wirelessDetail.setText(WirelessSettings.brief(view));
+        setDot(wirelessDot, wirelessStatus);
+        wirelessAction.setEnabled(view.actionEnabled);
+        automaticWireless.setChecked(Wireless.automatic(this));
+        automaticWireless.setEnabled(view.supported);
+        wirelessAction.setText(view.actionLabel);
+        styleButton(wirelessAction, view.ready);
+        if (wasWaiting && !view.waiting && !view.completionNotice.isEmpty()) {
+            showNotice(view.completionNotice);
+        }
+    }
+
+    private static String wirelessFailure(IllegalStateException error) {
+        return WirelessFlow.failureMessage(error);
     }
 
     private int iconId(String name) {
@@ -802,10 +943,12 @@ public final class MainActivity extends Activity {
         return row;
     }
 
-    private void setDot(View dot, boolean active) {
+    private void setDot(View dot, TextView status) {
         GradientDrawable shape = new GradientDrawable();
         shape.setShape(GradientDrawable.OVAL);
-        shape.setColor(active ? 0xff34c759 : 0xffa5adb6);
+        int ink = WirelessSettings.badge(status.getText().toString()).ink;
+        shape.setColor(ink);
+        status.setTextColor(ink);
         dot.setBackground(shape);
     }
 
@@ -832,7 +975,37 @@ public final class MainActivity extends Activity {
         return result;
     }
 
+    private LinearLayout withHelp(View control, String title, java.util.function.Supplier<String> detail) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView icon = new ImageView(this);
+        icon.setImageDrawable(roundGlyph(control == automaticWireless ? "connection_wifi" : "line_folder"));
+        icon.setPadding(0, 0, dp(10), 0);
+        row.addView(icon, new LinearLayout.LayoutParams(dp(28), dp(18)));
+        row.addView(text(title, 15));
+        ImageView help = helpButton(title, detail);
+        row.addView(help, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        row.addView(control, new LinearLayout.LayoutParams(control == automaticWireless ? -2 : dp(116), dp(48)));
+        return row;
+    }
+
+    private ImageView helpButton(String title, java.util.function.Supplier<String> detail) {
+        ImageView help = new ImageView(this);
+        help.setImageDrawable(roundGlyph("line_question"));
+        help.setContentDescription(title + "说明");
+        help.setFocusable(true);
+        help.setOnClickListener(v -> confirm(HELP, "line_question", title + "说明",
+                detail.get(), "知道了", null, null));
+        lift(help);
+        return help;
+    }
+
     private void section(LinearLayout body, String title, String icon) {
+        section(body, title, icon, null);
+    }
+
+    private void section(LinearLayout body, String title, String icon, java.util.function.Supplier<String> detail) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         ImageView image = new ImageView(this);
@@ -840,9 +1013,10 @@ public final class MainActivity extends Activity {
         row.addView(image, new LinearLayout.LayoutParams(dp(32), dp(32)));
         TextView label = text(title, 20);
         label.setTypeface(null, Typeface.BOLD);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
         params.leftMargin = dp(12);
         row.addView(label, params);
+        if (detail != null) row.addView(helpButton(title, detail), new LinearLayout.LayoutParams(dp(48), dp(48)));
         add(body, row, 22);
     }
 

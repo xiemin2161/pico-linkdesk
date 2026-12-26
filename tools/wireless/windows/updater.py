@@ -64,16 +64,16 @@ def extract_release_items(body):
     return "\n".join(lines)
 
 
-def release_notes(current, available=None, path=None):
+def release_sections(current, available=None, path=None):
     try:
         current_notes = (path or Path(__file__).with_name("CURRENT_RELEASE.txt")).read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
         current_notes = ""
     sections = []
     if available and available.version != current:
-        sections.append(f"v{available.version}\n{extract_release_items(available.notes) or '暂无更新日志'}")
-    sections.append(f"v{current}\n{extract_release_items(current_notes) or '暂无更新日志'}")
-    return "\n\n".join(sections)
+        sections.append((f"v{available.version}（待更新）", extract_release_items(available.notes) or "暂无更新日志"))
+    sections.append((f"v{current}（当前版本）", extract_release_items(current_notes) or "暂无更新日志"))
+    return sections
 
 
 class TrustedRedirect(HTTPRedirectHandler):

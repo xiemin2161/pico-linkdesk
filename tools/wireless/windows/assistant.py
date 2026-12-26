@@ -26,6 +26,7 @@ from wx.lib.buttons import GenButton
 from wx.lib.wordwrap import wordwrap
 import wireless
 import direct_session
+import device_flow
 import desk
 import updater
 import task_events as events
@@ -172,6 +173,15 @@ def check_overport_update():
     return current, select_overport_update(release, current)
 
 
+def companion_check_token(status):
+    if status.get("usb"):
+        return status.get("autoToken")
+    if (status.get("online") and status.get("enrolled") and status.get("pairingVerified")
+            and not status.get("wifiPairingRevoked")):
+        return status.get("token")
+    return None
+
+
 def connection_label(s):
     if not s or not s.get("token"):
         return "未连接"
@@ -183,37 +193,49 @@ def connection_label(s):
 
 
 def headset_wireless_hint(state, direct):
-    target = state.get("token") if state.get("usb") or state.get("online") else None
-    if not (target and not state.get("wifiPairingRevoked") and direct.get("paired") and direct.get("online")
-            and not direct.get("awaitingConfirmation") and direct.get("headsetToken") == target):
-        direct = {}
-
-    def label(value):
-        return "已开启" if value is True else "已关闭" if value is False else "未知"
-
-    enabled = state.get("headsetWifiEnabled")
-    if not isinstance(enabled, bool):
-        enabled = direct.get("wirelessEnabled")
-    automatic = "不支持" if direct.get("wirelessSupported") is False else label(direct.get("wirelessAutomatic"))
-    return f"头显无线调试：{label(enabled)}，头显自动开启无线调试：{automatic}"
+    return device_flow.headset_wireless_hint(state, direct)
 
 
-def wifi_action(s):
-    if s.get("wifiPairingRevoked"):
-        return None
-    if s.get("online"):
-        return "disconnect"
-    if s.get("usb"):
-        return "on"
-    if s.get("enrolled") and s.get("endpoint"):
-        return "connect"
-    return None
+def headset_wireless_status(s, direct=None):
+    return device_flow.step(device_flow.describe(s, direct), "wireless")["label"]
+
+
+def wifi_action(s, paired=None):
+    direct = {"paired": bool(paired), "usbPairingVerified": bool(paired)} if paired is not None else {}
+    action = device_flow.step(device_flow.describe(s, direct), "connect")["action"]
+    return action or None
+
+
+def wifi_connection_status(s, paired=None):
+    direct = {"paired": bool(paired), "usbPairingVerified": bool(paired)} if paired is not None else {}
+    return device_flow.step(device_flow.describe(s, direct), "connect")["label"]
+
+
+def wifi_connection_hint(s, paired=None):
+    direct = {"paired": bool(paired), "usbPairingVerified": bool(paired)} if paired is not None else {}
+    return device_flow.step(device_flow.describe(s, direct), "connect")["desktop"]
+
+
+def headset_wireless_guidance(s):
+    return device_flow.step(device_flow.describe(s), "wireless")["headset"]
+
+
+def usb_connection_hint(s):
+    step = device_flow.step(device_flow.describe(s), "usb")
+    return step["detail"] or step["desktop"]
+
+
+def auto_reconnect_hint(s, paired=None, prepared=None):
+    state = dict(s or {})
+    if paired is not None:
+        state["pairingVerified"] = bool(paired)
+    if prepared is not None:
+        state["wirelessPrepared"] = bool(prepared)
+    direct = {"paired": paired is True, "usbPairingVerified": paired is True}
+    return device_flow.step(device_flow.describe(state, direct), "auto")["desktop"]
 
 
 CHECK_PATH = "M16.242641 16.242641A6 6 0 1 1 16.242641 7.757359L17.36 8.88 M13.68 8.88H17.36V5.2"
-
-
-INSTALL_PATH = "M12 6V18 M7 11L12 6 17 11"
 
 
 def update_arrow_segments(phase):
@@ -221,7 +243,8 @@ def update_arrow_segments(phase):
     segments = []
     radius = 8.1
     for offset in (-phase * 0.8, 24 - phase * 0.8):
-        for (x1, y1), (x2, y2) in (((12, 6), (12, 18)), ((7, 11), (12, 6)), ((12, 6), (17, 11))):
+        # The 16 pt arrow.up artwork occupies half the 32 pt circular frame.
+        for (x1, y1), (x2, y2) in (((12, 7.5), (12, 16.5)), ((8.5, 11), (12, 7.5)), ((12, 7.5), (15.5, 11))):
             y1 += offset
             y2 += offset
             dx, dy = x2 - x1, y2 - y1
@@ -241,21 +264,19 @@ def update_arrow_segments(phase):
 @lru_cache(maxsize=144)
 def update_progress_bitmap(size, start, sweep, phase):
     def point(angle):
-        return f"{12 + 10.6 * sin(radians(angle)):.2f} {12 - 10.6 * cos(radians(angle)):.2f}"
+        return f"{12 + 10.875 * sin(radians(angle)):.2f} {12 - 10.875 * cos(radians(angle)):.2f}"
 
     if sweep == 360:
-        progress = '<circle cx="12" cy="12" r="10.6" stroke-width="1.7"/>'
+        progress = '<circle cx="12" cy="12" r="10.875" stroke-width="1.875"/>'
     elif sweep:
-        progress = (f'<path d="M{point(start)} A10.6 10.6 0 {int(sweep > 180)} 1 {point(start + sweep)}" '
-                    'stroke-width="1.7"/>')
+        progress = (f'<path d="M{point(start)} A10.875 10.875 0 {int(sweep > 180)} 1 {point(start + sweep)}" '
+                    'stroke-width="1.875"/>')
     else:
         progress = ""
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
-           '<circle cx="12" cy="12" r="11.5" fill="#E0E7FF"/>'
-           '<circle cx="12" cy="12" r="10.6" fill="none" stroke="#A8B8EF" stroke-width="1"/>'
-           f'<g fill="none" stroke="#2549F8" stroke-linecap="round" stroke-linejoin="round">{progress}'
-           + "".join(f'<path d="M{x1:.3f} {y1:.3f} L{x2:.3f} {y2:.3f}" stroke-width="1.7"/>'
-                     for x1, y1, x2, y2 in update_arrow_segments(phase)) + '</g></svg>')
+           f'<g fill="none" stroke="#007AFF" stroke-linecap="round" stroke-linejoin="round">{progress}'
+           + "".join(f'<path d="M{x1:.3f} {y1:.3f} L{x2:.3f} {y2:.3f}" stroke-width="0.825"/>'
+                     for x1, y1, x2, y2 in (() if phase is None else update_arrow_segments(phase))) + '</g></svg>')
     pixels = wx.Size(size, size)
     return wx.BitmapBundle.FromSVG(svg.encode("utf-8"), pixels).GetBitmap(pixels)
 
@@ -294,7 +315,10 @@ def artwork_bitmap(filename, size):
 
 def connection_icons(size):
     return {key: artwork_bitmap(f"connection-{key}.svg", size)
-            for key in ("usb", "wifi", "pair", "assistant", "awake")}
+            for key in (*CONNECTION_KEYS, "awake")}
+
+
+CONNECTION_KEYS = ("usb", "pair", "wifi", "assistant")
 
 
 def request(mode, auto_token=None):
@@ -304,13 +328,14 @@ def request(mode, auto_token=None):
         try:
             message = wireless.run_logged(mode, auto_token)
         except RuntimeError as exc:
-            message, failed = str(exc), True
+            message, failed = device_flow.friendly_error(exc), True
         except Exception:
             message, failed = "操作失败，请检查设备和调试工具。", True
     try:
         return wireless.run("status"), message, failed
     except RuntimeError as exc:
-        return None, message if failed or mode == "repair-companion" and message else str(exc), True
+        error = device_flow.friendly_error(exc)
+        return None, message if failed or mode == "repair-companion" and message else error, True
     except Exception:
         return None, message if failed or mode == "repair-companion" and message else "未能读取状态，请检查调试工具。", True
 
@@ -668,6 +693,238 @@ class StorageMeter(RoundedSurface):
         dc.DrawBitmap(rounded_bitmap(w, h, base, tuple(layers)), 0, 0)
 
 
+class QueueCountBadge(RoundedSurface):
+    def __init__(self, parent):
+        self.text = "0"
+        super().__init__(parent, 5, "#EFEFF0", None)
+        self.SetFont(desk_font(14, True))
+        self.SetForegroundColour("#55555A")
+        self.SetLabel(self.text)
+
+    def SetLabel(self, text):
+        self.text = str(text)
+        self.SetName(f"安装队列 {self.text} 项")
+        extent = self.GetTextExtent(self.text)
+        width = max(self.FromDIP(26), extent.width + self.FromDIP(16))
+        size = (width, self.FromDIP(25))
+        self.SetMinSize(size)
+        self.SetSize(size)
+        self.Refresh()
+
+    def paint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        w, h = self.GetClientSize()
+        dc.DrawBitmap(rounded_bitmap(w, h, colour_key(self.GetParent().GetBackgroundColour()), (
+            (0, 0, w, h, self.FromDIP(5), colour_key(self.GetBackgroundColour())),
+        )), 0, 0)
+        dc.SetFont(self.GetFont())
+        dc.SetTextForeground(self.GetForegroundColour())
+        tw, th = dc.GetTextExtent(self.text)
+        draw_text(dc, self.text, (w-tw)//2, (h-th)//2)
+
+
+class DeviceStepBadge(RoundedSurface):
+    def __init__(self, parent, step):
+        super().__init__(parent, 11, "#EFEFF0", None)
+        self.number = str(step["number"])
+        self.SetName(f'第 {self.number} 步 · {step["title"]}')
+        self.SetFont(desk_font(11, True))
+        self.SetMinSize(self.FromDIP((22, 22)))
+        self.active = None
+        self.set_active(step["active"])
+
+    def set_active(self, active):
+        if self.active == active:
+            return
+        self.active = active
+        self.SetBackgroundColour("#0757FF" if active else "#EFEFF0")
+        self.SetForegroundColour("#FFFFFF" if active else "#757579")
+        self.Refresh()
+
+    def paint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        w, h = self.GetClientSize()
+        size = min(w, h)
+        dc.DrawBitmap(rounded_bitmap(w, h, colour_key(self.GetParent().GetBackgroundColour()), (
+            ((w-size)//2, (h-size)//2, size, size, size//2, colour_key(self.GetBackgroundColour())),
+        )), 0, 0)
+        dc.SetFont(self.GetFont())
+        dc.SetTextForeground(self.GetForegroundColour())
+        tw, th = dc.GetTextExtent(self.number)
+        draw_text(dc, self.number, (w-tw)//2, (h-th)//2)
+
+
+class QueueProgress(RoundedSurface):
+    def __init__(self, parent):
+        self.percent = 0
+        super().__init__(parent, 4, "#E9E9EC", None)
+        self.SetMinSize(self.FromDIP((-1, 8)))
+
+    def SetValue(self, percent):
+        self.percent = max(0, min(100, int(percent)))
+        self.SetName(f"安装进度 {self.percent}%")
+        self.Refresh()
+
+    def paint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        w, h = self.GetClientSize()
+        if w <= 2 or h <= 2:
+            return
+        radius = h / 2
+        layers = [(0, 0, w, h, radius, "#E9E9EC")]
+        filled = w * self.percent / 100
+        if filled > 0:
+            layers.append((0, 0, filled, h, min(radius, filled / 2), "#2F73F5"))
+        dc.DrawBitmap(rounded_bitmap(w, h, colour_key(self.GetParent().GetBackgroundColour()), tuple(layers)), 0, 0)
+
+
+class QueueFileIcon(wx.Panel):
+    def __init__(self, parent, kind):
+        super().__init__(parent, style=wx.BORDER_NONE)
+        self.kind = kind
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self.Bind(wx.EVT_PAINT, self.paint)
+        self.active = None
+        self.set_active(False)
+
+    def set_active(self, active):
+        if self.active == active:
+            return
+        self.active = active
+        side = 102 if active else 80
+        size = self.FromDIP((side, side))
+        self.SetMinSize(size)
+        self.SetSize(size)
+        self.Refresh()
+
+    def paint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        w, h = self.GetClientSize()
+        if min(w, h) < 4:
+            return
+        side = min(w, h)
+        inset = max(2, round(side * 0.06))
+        radius = side * 0.20
+        base = colour_key(self.GetParent().GetBackgroundColour())
+        dc.DrawBitmap(rounded_bitmap(w, h, base, (
+            (inset, inset, w-2*inset, h-2*inset, radius, "#D4E2FF"),
+            (inset+self.FromDIP(1), inset+self.FromDIP(1),
+             w-2*inset-2*self.FromDIP(1), h-2*inset-2*self.FromDIP(1),
+             max(0, radius-self.FromDIP(1)), "#F1F6FF"),
+        )), 0, 0)
+        glyph_key = "folder" if self.kind == "文件夹" else "doc"
+        glyph_size = max(18, round(side * 0.38))
+        glyph = icon_bitmap(glyph_size, GLYPHS[glyph_key], stroke="#2260D5", weight=1.8)
+        dc.DrawBitmap(glyph, (w-glyph.GetWidth())//2, round(h*0.15), True)
+        label = self.kind
+        font_size = max(12, round(side / 6.4))
+        dc.SetFont(desk_font(font_size, True))
+        dc.SetTextForeground(wx.Colour("#1A5AC8"))
+        tw, th = dc.GetTextExtent(label)
+        draw_text(dc, label, (w-tw)//2, round(h*0.63))
+
+
+def queue_file_size(path):
+    try:
+        return "应用文件夹" if path.is_dir() else space_size(path.stat().st_size)
+    except OSError:
+        return "大小未知"
+
+
+class InstallQueueRow(wx.Panel):
+    def __init__(self, parent, path, original=False):
+        super().__init__(parent, style=wx.BORDER_NONE)
+        self.SetBackgroundColour("#FFFFFF")
+        self.path = path
+        self.active = None
+        dip = self.FromDIP
+        kind = "文件夹" if path.is_dir() else path.suffix[1:].upper()
+        self.icon = QueueFileIcon(self, kind)
+        self.name = DeskLabel(self, label=("原包 · " if original else "") + path.name,
+                              style=wx.ST_ELLIPSIZE_MIDDLE | wx.ST_NO_AUTORESIZE, size=dip((40, 28)))
+        self.name.SetFont(desk_font(20, True))
+        self.name.SetForegroundColour("#282828")
+        self.name.SetToolTip(str(path))
+        self.state = DeskLabel(self, label="", style=wx.ALIGN_RIGHT | wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE,
+                               size=dip((280, 26)))
+        self.state.SetFont(desk_font(16))
+        self.state.SetForegroundColour("#0657FF")
+        self.percent = DeskLabel(self, label="0%", style=wx.ALIGN_RIGHT | wx.ST_NO_AUTORESIZE,
+                                 size=dip((48, 26)))
+        self.percent.SetFont(desk_font(16, True))
+        self.percent.SetForegroundColour("#0657FF")
+        self.waiting_icon = wx.StaticBitmap(self, bitmap=icon_bitmap(dip(16), GLYPHS["clock"], stroke="#6C6C70"))
+        self.waiting = DeskLabel(self, label="等待安装", style=wx.ST_NO_AUTORESIZE, size=dip((74, 26)))
+        self.waiting.SetFont(desk_font(16))
+        self.waiting.SetForegroundColour("#6C6C70")
+        top = wx.BoxSizer(wx.HORIZONTAL)
+        top.Add(self.name, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(10))
+        top.Add(self.state, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+        top.Add(self.percent, 0, wx.ALIGN_CENTER_VERTICAL)
+        top.Add(self.waiting_icon, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(6))
+        top.Add(self.waiting, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.bar = QueueProgress(self)
+        self.meta = DeskLabel(self, label=queue_file_size(path),
+                              style=wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE, size=dip((160, 32)))
+        self.meta.SetFont(desk_font(16))
+        self.meta.SetForegroundColour("#6C6C70")
+        self.cancel = DeskButton(self, label="取消")
+        bottom = wx.BoxSizer(wx.HORIZONTAL)
+        bottom.Add(self.meta, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(12))
+        bottom.Add(self.cancel, 0, wx.ALIGN_CENTER_VERTICAL)
+        body_content = wx.BoxSizer(wx.VERTICAL)
+        body_content.Add(top, 0, wx.EXPAND)
+        body_content.Add(self.bar, 0, wx.EXPAND | wx.TOP, dip(8))
+        body_content.Add(bottom, 0, wx.EXPAND | wx.TOP, dip(8))
+        body = wx.BoxSizer(wx.HORIZONTAL)
+        body.Add(self.icon, 0, wx.ALIGN_TOP)
+        body.Add(body_content, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(15))
+        layout = wx.BoxSizer(wx.VERTICAL)
+        layout.Add(body, 0, wx.EXPAND)
+        layout.AddSpacer(dip(14))
+        layout.Add(divider(self), 0, wx.EXPAND)
+        layout.AddSpacer(dip(14))
+        self.SetSizer(layout)
+        self.set_active(False)
+
+    def set_active(self, active):
+        if self.active == active:
+            return
+        self.active = active
+        self.icon.set_active(active)
+        self.bar.Show(active)
+        self.state.Show(active)
+        self.percent.Show(active)
+        self.waiting_icon.Show(not active)
+        self.waiting.Show(not active)
+        if active:
+            self.percent.SetLabelText("0%")
+            self.bar.SetValue(0)
+        self.InvalidateBestSize()
+        self.Layout()
+        parent = self.GetParent()
+        if parent is not None and hasattr(parent, "FitInside"):
+            parent.Layout()
+            parent.FitInside()
+        self.Refresh()
+
+    def set_progress(self, value, message):
+        if not self.active:
+            self.set_active(True)
+        value = max(0, min(100, int(value)))
+        self.state.SetLabelText(message)
+        self.state.SetToolTip(message)
+        self.percent.SetLabelText(f"{value}%")
+        self.bar.SetValue(value)
+
+    def set_message(self, message):
+        self.state.SetLabelText(message)
+        self.state.SetToolTip(message)
+
+    def set_cancelling(self):
+        self.set_message("正在取消…")
+
+
 def battery_bitmap(size, percent, charging=False):
     bolt = '<path d="M14 1L8 8H12L10 13L17 6H13Z" fill="white" stroke="#24C65C" stroke-width=".45"/>' if charging else ""
     amount = 19 * min(100, max(0, percent)) / 100
@@ -699,9 +956,237 @@ class RoundedEdit(RoundedSurface):
         event.Skip()
 
 
+class UpdateBadge(RoundedSurface):
+    def __init__(self, parent):
+        super().__init__(parent, 4, "#DFF2E5", None)
+        self.caption = DeskLabel(self, label="")
+        self.caption.SetFont(desk_font(11, True))
+        self.caption.SetForegroundColour("#168341")
+        layout = wx.BoxSizer(wx.HORIZONTAL)
+        layout.Add(self.caption, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, self.FromDIP(6))
+        self.SetSizer(layout)
+        self.Hide()
+
+    def display(self, title):
+        self.caption.SetLabelText(title)
+        self.SetName(title)
+        self.SetMinSize(self.Sizer.MinSize + (0, self.FromDIP(6)))
+        self.Show(bool(title))
+        self.Parent.Layout()
+        self.Parent.Refresh()
+
+
 class SettingsGroup(RoundedSurface):
     def __init__(self, parent):
         super().__init__(parent, 12, "#F7F7F8", None)
+
+
+def scroll_thumb(length, minimum, position, visible, total):
+    """Return the pixel origin and extent, using the owner's native scroll units."""
+    if length <= 0 or visible <= 0 or total <= visible:
+        return 0, 0
+    size = min(length, max(minimum, round(length * visible / total)))
+    limit = total - visible
+    return round((length - size) * max(0, min(position, limit)) / limit), size
+
+
+class OverlayScrollBar(wx.Window):
+    """A sibling of the viewport so scrolling its contents never moves the thumb."""
+    def __init__(self, owner, metrics, move, *, horizontal=False, native=False):
+        super().__init__(owner.GetParent(), style=wx.BORDER_NONE)
+        self.Hide()
+        self.owner, self.metrics, self.move = owner, metrics, move
+        self.horizontal = horizontal
+        self.native = native
+        self.drag_offset = None
+        self.last = None
+        self.active_until = 0
+        self.paint_key = None
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self.SetCanFocus(False)
+        self.Bind(wx.EVT_PAINT, self.paint)
+        self.Bind(wx.EVT_LEFT_DOWN, self.press)
+        self.Bind(wx.EVT_LEFT_UP, self.release)
+        self.Bind(wx.EVT_MOUSE_CAPTURE_LOST, self.release)
+        self.Bind(wx.EVT_MOTION, self.motion)
+        self.Bind(wx.EVT_MOUSEWHEEL, self.wheel)
+        owner.Bind(wx.EVT_WINDOW_DESTROY, self.owner_destroyed)
+        owner.Bind(wx.EVT_SIZE, self.resized)
+        owner.Bind(wx.EVT_SHOW, self.resized)
+        owner.Bind(wx.EVT_SCROLLWIN, self.resized)
+        owner.Bind(wx.EVT_MOUSEWHEEL, self.resized)
+        self.Bind(wx.EVT_ENTER_WINDOW, self.resized)
+        self.Bind(wx.EVT_LEAVE_WINDOW, self.resized)
+        self.timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.sync, self.timer)
+        self.timer.Start(120)
+
+    def owner_destroyed(self, event):
+        event.Skip()
+        if self and event.GetEventObject() is self.owner:
+            self.timer.Stop()
+            if not self.GetParent().IsBeingDeleted():
+                self.Destroy()
+
+    def resized(self, event):
+        event.Skip()
+        if self:
+            wx.CallAfter(self.sync)
+
+    def set_interval(self, delay):
+        if self.timer.GetInterval() != delay:
+            self.timer.Start(delay)
+
+    def sync(self, event=None):
+        if not self or not self.owner:
+            return
+        if not self.owner.IsShownOnScreen():
+            if self.IsShown():
+                self.release()
+                self.Hide()
+            self.set_interval(750)
+            return
+        width, height = self.owner.GetClientSize()
+        x, y = self.owner.GetPosition()
+        thickness = self.FromDIP(10 if self.horizontal else 12)
+        if self.native:
+            thickness = self.owner.GetSize().width - width
+            width += thickness
+        elif getattr(self.owner, "separate_scroll_track", False):
+            width += thickness
+        length = width if self.horizontal else height
+        position, visible, total = self.metrics()
+        origin, size = scroll_thumb(length, self.FromDIP(28), position, visible, total)
+        if (not size and not self.native) or min(width, height) <= thickness or thickness <= 0:
+            if self.IsShown():
+                self.release()
+                self.Hide()
+            self.last = None
+            self.set_interval(250)
+            return
+        rect = ((x, y + height - thickness, width, thickness) if self.horizontal else
+                (x + width - thickness, y, thickness, height))
+        if tuple(self.Rect) != rect:
+            self.SetSize(*rect)
+        if not self.IsShown():
+            self.Show()
+            self.Raise()
+        now = monotonic()
+        if position != self.last:
+            self.active_until = now + 0.8
+            self.last = position
+        hover = self.HasCapture() or self.GetScreenRect().Contains(wx.GetMousePosition())
+        active = hover or now < self.active_until
+        key = (origin, size, thickness, hover, active)
+        if key != self.paint_key:
+            self.paint_key = key
+            self.Refresh(False)
+        self.set_interval(33 if active else 180)
+
+    def paint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        dc.SetBackground(wx.Brush(self.owner.GetBackgroundColour()))
+        dc.Clear()
+        if not self.paint_key:
+            return
+        origin, size, thickness, hover, active = self.paint_key
+        if not size:
+            return
+        extent = min(thickness, self.FromDIP(7 if hover else 5))
+        inset = (thickness - extent) / 2
+        gc = wx.GraphicsContext.Create(dc)
+        if gc:
+            gc.SetPen(wx.TRANSPARENT_PEN)
+            gc.SetBrush(wx.Brush("#88888D" if hover else "#A6A6AB" if active else "#DFDFE2"))
+            rect = ((origin, inset, size, extent) if self.horizontal else (inset, origin, extent, size))
+            gc.DrawRoundedRectangle(*rect, extent / 2)
+
+    def press(self, event):
+        if not self.paint_key:
+            return
+        start, size = self.paint_key[:2]
+        point = event.GetX() if self.horizontal else event.GetY()
+        self.drag_offset = point - start if start <= point < start + size else size // 2
+        self.CaptureMouse()
+        self.motion(event)
+
+    def motion(self, event):
+        if self.drag_offset is None:
+            return
+        position, visible, total = self.metrics()
+        length = self.ClientSize.width if self.horizontal else self.ClientSize.height
+        _, size = scroll_thumb(length, self.FromDIP(28), position, visible, total)
+        if size and length > size:
+            point = event.GetX() if self.horizontal else event.GetY()
+            ratio = min(1, max(0, (point - self.drag_offset) / (length - size)))
+            self.move(round((total - visible) * ratio))
+            self.sync()
+
+    def release(self, event=None):
+        self.drag_offset = None
+        if self.HasCapture():
+            self.ReleaseMouse()
+
+    def wheel(self, event):
+        event.SetEventObject(self.owner)
+        self.owner.GetEventHandler().ProcessEvent(event)
+
+
+class DeskScroller(wx.ScrolledWindow):
+    def __init__(self, parent, *, style):
+        super().__init__(parent, style=style)
+        self.horizontal = bool(style & wx.HSCROLL)
+        self.ShowScrollbars(wx.SHOW_SB_NEVER, wx.SHOW_SB_NEVER)
+        self.overlay_bar = OverlayScrollBar(self, self.scroll_metrics, self.scroll_to, horizontal=self.horizontal)
+        if self.horizontal:
+            self.wheel_remainder = 0
+            self.Bind(wx.EVT_MOUSEWHEEL, self.horizontal_wheel)
+
+    def scroll_metrics(self):
+        axis = 0 if self.horizontal else 1
+        unit = self.GetScrollPixelsPerUnit()[axis]
+        visible, total = self.ClientSize[axis], self.VirtualSize[axis]
+        if unit <= 0 or total <= visible:
+            return 0, 0, 0
+        return self.GetViewStart()[axis], max(1, visible // unit), (total + unit - 1) // unit
+
+    def scroll_to(self, position):
+        if self.horizontal:
+            self.Scroll(position, -1)
+        else:
+            self.Scroll(-1, position)
+
+    def horizontal_wheel(self, event):
+        delta = event.GetWheelDelta()
+        if delta <= 0 or self.VirtualSize.width <= self.ClientSize.width:
+            event.Skip()
+            return
+        sign = 1 if event.GetWheelAxis() == wx.MOUSE_WHEEL_HORIZONTAL else -1
+        self.wheel_remainder += sign * event.GetWheelRotation() * max(1, event.GetLinesPerAction())
+        steps = int(self.wheel_remainder / delta)
+        self.wheel_remainder -= steps * delta
+        self.scroll_to(max(0, self.GetViewStart()[0] + steps))
+        self.overlay_bar.sync()
+
+
+class DeviceScroller(DeskScroller):
+    """Lay out the whole device workflow even with hidden native scrollbars."""
+    def __init__(self, parent, *, style):
+        super().__init__(parent, style=style)
+        self.Bind(wx.EVT_SIZE, self.on_resize)
+
+    def on_resize(self, event):
+        event.Skip()
+        wx.CallAfter(self.Layout)
+
+    def Layout(self):
+        if not self or not self.Sizer:
+            return False
+        self.FitInside()
+        x, y = self.CalcScrolledPosition(0, 0)
+        self.Sizer.SetDimension(x, y, self.ClientSize.width,
+                                max(self.ClientSize.height, self.Sizer.MinSize.height))
+        return True
 
 
 def scroll_contents(window, right=CONTENT_RIGHT):
@@ -715,13 +1200,16 @@ def scroll_contents(window, right=CONTENT_RIGHT):
 def action_style(label):
     names = {
         "关闭头显无线调试": "power", "VR LinkDesk 官方主页": "arrow.up.right.square", "查看 overport 项目与许可": "arrow.up.right.square", "设置": "gearshape", "复制地址": "doc.on.doc", "打开": "wifi", "断开": "wifi.slash", "解除配对": "link.badge.minus",
-        "连接": "link", "USB 配对": "link", "核验配对": "link", "移动": "folder.move", "复制": "doc.on.doc",
+        "连接": "link", "配对": "link", "准备无线调试": "link", "开启自动重连": "arrow.clockwise",
+        "关闭自动重连": "power", "移动": "folder.move", "复制": "doc.on.doc",
         "详情": "info.circle", "诊断": "stethoscope",
         "VR LinkDesk 文件夹": "tray", "根目录": "folder", "返回": "arrow.turn.up.left",
         "返回首页": "chevron.left", "排序": "arrow.up.arrow.down", "新建文件夹": "folder.badge.plus",
         "选择文件": "doc", "选择文件夹": "folder", "上传文件": "arrow.up.circle", "下载": "arrow.down",
         "粘贴电脑内容": "clipboard", "恢复": "arrow.uturn.backward", "关闭": "power", "重新设置": "gearshape",
-        "取消": "xmark", "开始扫描": "magnifyingglass", "停止录制": "stop.fill",
+        "取消": "xmark", "取消请求": "xmark", "开始扫描": "magnifyingglass", "停止录制": "stop.fill",
+        "立即重试": "arrow.clockwise", "重新发送": "arrow.clockwise",
+        "检查助手更新": "arrow.clockwise",
     }
     danger = label in ("清理", "手动清理", "彻底删除") or label.startswith(("关闭头显无线调试", "永久删除", "清除", "清空", "删除", "卸载", "解除配对", "一键清理"))
     key = names.get(label)
@@ -797,11 +1285,110 @@ def action_border(base, hovered, pressed):
     return "#FFCECB" if base == "#FDE9E9" else "#DAE3F5"
 
 
+class ReleaseNotes(DeskScroller):
+    """Size selectable text to its wrapped lines. Only the outer viewport scrolls."""
+    separate_scroll_track = True
+
+    def __init__(self, parent, current):
+        super().__init__(parent, style=wx.VSCROLL | wx.BORDER_NONE)
+        self.SetBackgroundColour(parent.GetBackgroundColour())
+        self.SetName("更新日志")
+        self.SetScrollRate(0, self.FromDIP(4))
+        self.current = current
+        self.blocks = []
+        self.width = None
+        self.Bind(wx.EVT_SIZE, self.resize)
+        self.update_notes(None)
+
+    def update_notes(self, available):
+        sections = updater.release_sections(self.current, available)
+        if sections == getattr(self, "sections", None):
+            return
+        self.sections = sections
+        self.Scroll(0, 0)
+        self.DestroyChildren()
+        self.blocks.clear()
+        for title, notes in sections:
+            heading = DeskLabel(self, label=title)
+            heading.SetFont(desk_font(12, True))
+            text = wx.TextCtrl(self, value=notes, style=wx.TE_MULTILINE | wx.TE_READONLY |
+                               wx.TE_NO_VSCROLL | wx.BORDER_NONE)
+            text.SetName(title)
+            text.SetFont(desk_font(12))
+            text.SetBackgroundColour(self.GetBackgroundColour())
+            text.Bind(wx.EVT_MOUSEWHEEL, self.forward_wheel)
+            text.Bind(wx.EVT_KEY_DOWN, self.scroll_key)
+            self.blocks.append((heading, text))
+        self.width = None
+        self.reflow()
+
+    def forward_wheel(self, event):
+        target = self if self.VirtualSize.height > self.ClientSize.height else self.GetParent().GetParent()
+        event.SetEventObject(target)
+        target.GetEventHandler().ProcessEvent(event)
+
+    def scroll_key(self, event):
+        if event.GetModifiers() == wx.MOD_NONE and event.GetKeyCode() in (wx.WXK_PAGEUP, wx.WXK_PAGEDOWN):
+            start, visible, total = self.scroll_metrics()
+            if total > visible:
+                delta = visible if event.GetKeyCode() == wx.WXK_PAGEDOWN else -visible
+                self.Scroll(0, max(0, start + delta))
+                return
+        event.Skip()
+
+    def resize(self, event):
+        event.Skip()
+        if self.width != self.ClientSize.width:
+            wx.CallAfter(self.reflow)
+
+    def reflow(self):
+        if not self or self.width == self.ClientSize.width:
+            return
+        self.width = self.ClientSize.width
+        self.Scroll(0, 0)
+        dip = self.FromDIP
+        width = max(dip(80), self.width - dip(2))
+        top = 0
+        for heading, text in self.blocks:
+            if top:
+                top += dip(10)
+            height = heading.GetBestSize().height
+            heading.SetSize(0, top, width, height)
+            top += height + dip(4)
+            text.SetSize(0, top, width, dip(32))
+            lines = max(1, text.GetNumberOfLines())
+            height = lines * text.GetCharHeight() + dip(4)
+            text.SetSize(0, top, width, height)
+            top += height
+        self.SetVirtualSize((self.width, top))
+        self.SetMinSize((1, min(top, dip(160))))
+        settings = self.GetParent().GetParent()
+        settings.FitInside()
+        settings.Layout()
+        self.overlay_bar.sync()
+
+
+def row_scrollbar(view):
+    # These lists scroll by whole rows. Leave the native range intact so
+    # keyboard navigation and selection continue to scroll into view.
+    if isinstance(view, wx.VListBox):
+        def metrics():
+            visible = max(1, view.ClientSize.height // view.OnMeasureItem(0))
+            return view.GetVisibleBegin(), visible, view.GetItemCount()
+        move = view.ScrollToRow
+    else:
+        def metrics():
+            return max(0, view.GetTopItem()), max(1, view.GetCountPerPage()), view.GetCount()
+        move = view.SetFirstItem
+    return OverlayScrollBar(view, metrics, move, native=True)
+
+
 class DeskActionList(wx.ListBox):
     def __init__(self, parent, *, available=None, style=0, **kwargs):
-        super().__init__(parent, style=style | wx.LB_OWNERDRAW, **kwargs)
+        super().__init__(parent, style=style | wx.LB_OWNERDRAW | wx.BORDER_NONE, **kwargs)
         self.available = available
         self.hovered = wx.NOT_FOUND
+        self.overlay_bar = row_scrollbar(self)
         bind_hand_cursor(self, lambda point: self.HitTest(point) != wx.NOT_FOUND, available)
         self.Bind(wx.EVT_ENTER_WINDOW, self.on_hover)
         self.Bind(wx.EVT_MOTION, self.on_hover)
@@ -839,21 +1426,134 @@ def dialog_button(parent, id, label):
     return button
 
 
+class IdentityValue(DeskLabel):
+    """Keep the full identifier available even on narrow windows."""
+    def __init__(self, parent):
+        super().__init__(parent, label="未知", style=wx.ST_NO_AUTORESIZE)
+        self.full_text = "未知"
+        self.Bind(wx.EVT_SIZE, self.rewrap)
+
+    def SetLabelText(self, text):
+        self.full_text = text
+        self.rewrap()
+
+    def rewrap(self, event=None):
+        if event:
+            event.Skip()
+        dc = wx.ClientDC(self)
+        dc.SetFont(self.GetFont())
+        width = max(self.FromDIP(80), self.GetClientSize().width)
+        wrapped = wordwrap(self.full_text, width, dc, breakLongWords=True)
+        super().SetLabelText(wrapped)
+        height = max(self.FromDIP(20), (wrapped.count("\n") + 1) * dc.GetCharHeight())
+        if height != self.GetMinSize().height:
+            self.SetMinSize((1, height))
+            wx.CallAfter(self.fit_parent)
+
+    def fit_parent(self):
+        if self:
+            self.GetParent().Layout()
+            self.GetParent().FitInside()
+
+
+class DeviceInstruction(wx.Panel):
+    """Two role labels and width-aware instructions shared by all five steps."""
+
+    def __init__(self, parent, text):
+        super().__init__(parent, style=wx.BORDER_NONE)
+        self.SetBackgroundColour(parent.GetBackgroundColour())
+        self.rows = []
+        self.layout_key = None
+        caption = desk_font(11)
+        caption.SetWeight(wx.FONTWEIGHT_SEMIBOLD)
+        for role in ("电脑端", "头显端", "核验"):
+            name = DeskLabel(self, label=role, style=wx.ST_NO_AUTORESIZE)
+            value = DeskLabel(self, label="", style=wx.ST_NO_AUTORESIZE)
+            name.SetFont(caption)
+            value.SetFont(desk_font(12))
+            for control in (name, value):
+                control.SetForegroundColour("#747478")
+            self.rows.append((name, value))
+        self.SetLabel(text)
+        self.Bind(wx.EVT_SIZE, self.resize)
+
+    def SetLabel(self, text):
+        self.text = text
+        self.SetName(text)
+        self.reflow()
+
+    def SetToolTip(self, text):
+        super().SetToolTip(text)
+        for name, value in self.rows:
+            name.SetToolTip(text)
+            value.SetToolTip(text)
+
+    def resize(self, event):
+        event.Skip()
+        if self.reflow():
+            wx.CallAfter(self.fit_parent)
+
+    def fit_parent(self):
+        if self:
+            parent = self.GetParent()
+            parent.Layout()
+
+    def reflow(self):
+        dip = self.FromDIP
+        width = self.GetClientSize().width
+        key = (width, self.text, dip(12))
+        if key == self.layout_key:
+            return False
+        self.layout_key = key
+        label_width = dip(38)
+        left = label_width + dip(8)
+        available = max(dip(80), width - left)
+        message, _, verified = ("\n" + self.text).partition("\n核验：")
+        desktop, _, headset = message.partition("\n头显端：")
+        desktop = desktop.removeprefix("\n电脑端：").strip()
+        y = 0
+        for (name, value), content in zip(self.rows, (desktop, headset, verified)):
+            name.Show(bool(content))
+            value.Show(bool(content))
+            if not content:
+                continue
+            dc = wx.ClientDC(value)
+            dc.SetFont(value.GetFont())
+            lines = [wordwrap(line, available, dc) for line in content.split("\n")]
+            wrapped = "\n".join(lines)
+            value.SetLabelText(wrapped)
+            value.SetName(content)
+            line_height = max(dc.GetCharHeight(), name.GetCharHeight())
+            height = line_height * (wrapped.count("\n") + 1)
+            if y:
+                y += dip(7)
+            name.SetSize(0, y, label_width, line_height)
+            value.SetSize(left, y, available, height)
+            y += height
+        if self.GetMinSize().height == y:
+            return False
+        self.SetMinSize((1, y))
+        return True
+
+
 class DeviceStatusLabel(DeskLabel):
     negative = "#FF3B30"
 
     @classmethod
     def colour(cls, label):
-        if label in ("未连接", "未配对", "未开启", "检查失败", "无法读取状态"):
+        if label in ("未连接", "未配对", "未开启", "已断开", "已关闭", "已暂停", "头显离线",
+                     "USB 调试未开启", "USB 调试尚未授权", "未授权", "不支持", "需要配对",
+                     "已失效", "配对已失效", "检查失败", "无法读取状态",
+                     "无法唯一确认设备", "身份冲突", "无法核验"):
             return cls.negative
-        if label in ("已连接", "已配对", "已开启", "USB 已连接", "Wi-Fi 已连接"):
-            return "#138240"
-        if label in ("等待头显确认", "等待确认", "待核验", "需要配对", "检查助手", "检测中"):
-            return "#BC6500"
-        return "#747478"
+        if label in ("已连接", "已配对", "已开启", "USB 已连接", "Wi-Fi 已连接",
+                     "USB 调试已开启"):
+            return "#28CD41"
+        # 待授权、检测中、上次记录和未知状态均需等待确认。
+        return "#FFCC00"
 
-    def __init__(self, parent, label):
-        super().__init__(parent, label=label)
+    def __init__(self, parent, label, **kwargs):
+        super().__init__(parent, label=label, **kwargs)
         self.SetForegroundColour(self.colour(label))
 
     def SetLabel(self, label):
@@ -863,14 +1563,17 @@ class DeviceStatusLabel(DeskLabel):
 
 
 class ConnectionBadge(DeskLabel):
-    def __init__(self, parent):
+    def __init__(self, parent, *, capsule=False):
+        self.capsule = capsule
         super().__init__(parent, label="未连接", size=parent.FromDIP((64, 22)),
                          style=wx.ST_NO_AUTORESIZE | wx.ALIGN_CENTER_HORIZONTAL)
-        self.SetFont(desk_font(12))
+        self.SetFont(desk_font(11 if capsule else 12))
 
     def SetLabel(self, label):
         super().SetLabel(label)
-        self.SetMinSize(self.FromDIP((16 + 12 * len(label), 22)))
+        width, height = self.GetTextExtent(label)
+        self.SetMinSize((width + self.FromDIP(14 if self.capsule else 16),
+                         height + self.FromDIP(6) if self.capsule else self.FromDIP(22)))
         mirror = getattr(self, "menu_badge", None)
         if mirror and mirror.GetLabel() != label:
             mirror.SetLabel(label)
@@ -879,12 +1582,9 @@ class ConnectionBadge(DeskLabel):
 
     @staticmethod
     def colors(text):
-        return {"已配对": ("#E7F8EC", "#28B955"), "已连接": ("#E7F8EC", "#28B955"),
-                  "检测中": ("#FFF2DD", "#EE8600"),
-                  "待核验": ("#FFF2DD", "#EE8600"),
-                  "等待确认": ("#FFF2DD", "#EE8600"),
-                  "检查助手": ("#FFF2DD", "#EE8600"),
-                  "需要配对": ("#FFF2DD", "#EE8600")}.get(text, ("#FFEBEA", "#FF3B30"))
+        fg = DeviceStatusLabel.colour(text)
+        bg = "#" + "".join(f"{round(int(fg[i:i+2], 16)*0.12 + 255*0.88):02X}" for i in (1, 3, 5))
+        return bg, fg
 
     def paint_label(self, event):
         text = self.GetLabelText()
@@ -893,7 +1593,8 @@ class ConnectionBadge(DeskLabel):
         w, h = self.GetClientSize()
         if min(w, h) < 1:
             return
-        dc.DrawBitmap(rounded_bitmap(w, h, colour_key(self.GetParent().GetBackgroundColour()), ((0, 0, w, h, self.FromDIP(6), bg),)), 0, 0)
+        radius = h // 2 if self.capsule else self.FromDIP(6)
+        dc.DrawBitmap(rounded_bitmap(w, h, colour_key(self.GetParent().GetBackgroundColour()), ((0, 0, w, h, radius, bg),)), 0, 0)
         dc.SetFont(self.GetFont())
         dc.SetTextForeground(wx.Colour(fg))
         self.draw_line(dc, text, wx.ALIGN_CENTER_HORIZONTAL, w, (h-dc.GetCharHeight())//2)
@@ -917,9 +1618,13 @@ class DeskButton(GenButton):
                                   "segment": parent.GetBackgroundColour(),
                                   "plain": parent.GetBackgroundColour()}.get(kind, "#EFEFF0"))
         self.SetForegroundColour("#2549F8" if kind == "primary" else "#282828")
-        if kind == "circle" and type(self) is DeskButton:
+        if kind == "circle":
             self.SetMinSize(self.FromDIP((CONTROL_HEIGHT, CONTROL_HEIGHT)))
             self.SetSize(self.FromDIP((CONTROL_HEIGHT, CONTROL_HEIGHT)))
+            if icon is None:
+                glyph = GLYPHS["arrow.turn.up.left" if label == "返回上一级" else "arrow.clockwise"]
+                self.icon = icon_bitmap(self.FromDIP(ACTION_ICON_SIZE), glyph, stroke="#282828")
+                self.disabled_icon = icon_bitmap(self.FromDIP(ACTION_ICON_SIZE), glyph, stroke="#A5A5A8")
         elif self.action:
             if icon is None and kind != "dialog":
                 glyph, danger = action_style(label)
@@ -1105,6 +1810,47 @@ class DeskBitmapButton(DeskButton):
             dc.SetBrush(wx.TRANSPARENT_BRUSH)
             dc.SetPen(wx.Pen("#1362C5" if focus else "#7699EF", self.FromDIP(2)))
             dc.DrawRoundedRectangle(0, 0, w - 1, h - 1, self.FromDIP(6))
+
+
+class DeskUpdateButton(DeskBitmapButton):
+    """Mac DeskCircularActionButton: 32 pt circle, 16 pt glyph, 2.5 pt progress."""
+    def __init__(self, parent, bitmap):
+        super().__init__(parent, bitmap, size=parent.FromDIP((CONTROL_HEIGHT, CONTROL_HEIGHT)))
+        self.ring_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda _: self.Refresh(), self.ring_timer)
+
+    def show_ring(self, visible):
+        if visible:
+            self.ring_timer.Start(33)
+        else:
+            self.ring_timer.Stop()
+        self.Refresh()
+
+    def OnPaint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        w, h = self.GetClientSize()
+        side = min(w, h)
+        if side < 4:
+            return
+        enabled = self.IsEnabled()
+        focused = self.hasFocus and self.keyboard_focus
+        base = self.GetParent().GetBackgroundColour()
+        def tint(alpha):
+            return "#" + "".join(f"{round(c + (accent - c) * alpha):02X}"
+                                  for c, accent in zip(base.Get(), (0, 122, 255)))
+        fill = tint(0.18 if enabled and not self.up else 0.13 if enabled and self.hover else 0.09)
+        border = "#007AFF" if focused else tint(0.20)
+        edge = self.FromDIP(2 if focused else 1)
+        x, y = (w - side) // 2, (h - side) // 2
+        layers = ((x, y, side, side, side/2, border),
+                  (x + edge, y + edge, side - 2*edge, side - 2*edge, side/2 - edge, fill))
+        dc.DrawBitmap(rounded_bitmap(w, h, colour_key(base), layers), 0, 0)
+        bitmap = self.current_bitmap()
+        if not enabled and not self.ring_timer.IsRunning() and bitmap is self.icon:
+            bitmap = wx.Bitmap(bitmap.ConvertToImage().AdjustChannels(1, 1, 1, 0.43))
+        dc.DrawBitmap(bitmap, (w - bitmap.GetWidth()) // 2, (h - bitmap.GetHeight()) // 2, True)
+        if self.ring_timer.IsRunning():
+            dc.DrawBitmap(update_progress_bitmap(side, int(monotonic()*30) % 60 * 6, 79, None), x, y, True)
 
 
 class MediaCard(DeskBitmapButton):
@@ -1366,7 +2112,7 @@ class CleanupRing(wx.Panel):
         gc.DrawText(self.detail, (width - w) / 2, height / 2 + self.FromDIP(30))
 
 
-class CleanupReportList(wx.ScrolledWindow):
+class CleanupReportList(DeskScroller):
     EMPTY = {"items": ("magnifyingglass", "暂无结果，可重新扫描"),
              "trash": ("trash", "回收站为空"), "history": ("clock", "暂无清理记录")}
 
@@ -1543,7 +2289,7 @@ class CleanupPage:
         title.SetFont(desk_font(14, True))
         protection_header.Add(title, 0, wx.ALIGN_CENTER_VERTICAL)
         retry_icon = icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["arrow.clockwise"], stroke="#394255")
-        self.refresh_root = DeskButton(protection, label="刷新目录", kind="circle", icon=retry_icon)
+        self.refresh_root = DeskButton(protection, label="刷新目录", kind="circle")
         self.refresh_root.icon_only = True
         self.refresh_root.SetToolTip("刷新目录")
         self.refresh_root.Bind(wx.EVT_BUTTON, lambda _: self.reload_protection())
@@ -1584,7 +2330,7 @@ class CleanupPage:
         settings.SetBackgroundColour("#FFFFFF")
         sections.AddPage(settings, "设置")
         settings.SetSizer(wx.BoxSizer(wx.VERTICAL))
-        settings_scroll = wx.ScrolledWindow(settings, style=wx.VSCROLL | wx.BORDER_NONE)
+        settings_scroll = DeskScroller(settings, style=wx.VSCROLL | wx.BORDER_NONE)
         settings_scroll.SetBackgroundColour("#FFFFFF")
         settings_scroll.SetScrollRate(0, dip(12))
         settings.GetSizer().Add(settings_scroll, 1, wx.EXPAND)
@@ -2088,6 +2834,7 @@ class ProtectionRows(wx.VListBox):
         self.Bind(wx.EVT_MOUSEWHEEL, self.leave)
         self.Bind(wx.EVT_SCROLLWIN, self.leave)
         bind_hand_cursor(self, lambda point: self.target(point) is not None, self.actionable_at)
+        self.overlay_bar = row_scrollbar(self)
 
     def reset(self):
         self.lock_timer.Stop()
@@ -2500,7 +3247,7 @@ class FileRows(FileInteraction, wx.VListBox):
         self.action_icons = {}
         for label in ("下载", "复制", "移动", "详情", "删除"):
             path, danger = action_style(label)
-            self.action_icons[label] = icon_bitmap(self.FromDIP(ACTION_ICON_SIZE), path, stroke="#B32D36" if danger else "#394255")
+            self.action_icons[label] = icon_bitmap(self.FromDIP(ACTION_ICON_SIZE), path, stroke="#FF3B30" if danger else "#282828")
         self.Bind(wx.EVT_LEFT_DOWN, self.press)
         self.Bind(wx.EVT_LEFT_UP, self.release)
         self.bind_pointer_events()
@@ -2508,6 +3255,7 @@ class FileRows(FileInteraction, wx.VListBox):
         self.Bind(wx.EVT_KEY_DOWN, self.key)
         self.Bind(wx.EVT_LISTBOX, frame.update_file_actions)
         self.Bind(wx.EVT_CONTEXT_MENU, self.show_menu)
+        self.overlay_bar = row_scrollbar(self)
 
     def OnMeasureItem(self, index):
         return self.FromDIP(52)
@@ -2537,10 +3285,13 @@ class FileRows(FileInteraction, wx.VListBox):
         background = self.item_fill(index, self.IsSelected(index), "#FFFFFF")
         for label, box in controls:
             hovered = (self.hovered_item, self.hovered_action) == (index, label) and self.frame.file_actions_ready()
-            fill = action_surface("#FDE9E9" if label == "删除" else "#EFEFF0", hovered, self.pressed == (index, label))
-            layer = (0, 0, box.width, box.height, box.height / 2, fill)
-            dc.DrawBitmap(rounded_bitmap(box.width, box.height, background,
-                                         (layer,)), box.x, box.y)
+            base = "#FDE9E9" if label == "删除" else "#EFEFF0"
+            pressed = self.pressed == (index, label)
+            edge = dip(1)
+            layers = ((0, 0, box.width, box.height, box.height / 2, action_border(base, hovered, pressed)),
+                      (edge, edge, box.width - 2*edge, box.height - 2*edge, box.height / 2 - edge,
+                       action_surface(base, hovered, pressed)))
+            dc.DrawBitmap(rounded_bitmap(box.width, box.height, background, layers), box.x, box.y)
             icon = self.action_icons[label]
             dc.DrawBitmap(icon, box.x + (box.width - icon.Width) // 2,
                           box.y + (box.height - icon.Height) // 2, True)
@@ -2577,7 +3328,7 @@ class FileRows(FileInteraction, wx.VListBox):
                 return index, label
         return index, ""
 
-class FileGrid(FileInteraction, wx.ScrolledWindow):
+class FileGrid(FileInteraction, DeskScroller):
     """Paint only visible tiles. Match the Mac adaptive grid in device-independent units."""
     def __init__(self, parent, frame):
         super().__init__(parent, style=wx.VSCROLL | wx.BORDER_NONE | wx.WANTS_CHARS)
@@ -2745,10 +3496,8 @@ class AppList:
         self.search.Bind(wx.EVT_CHAR_HOOK, self.search_key)
         self.search.Bind(wx.EVT_TEXT, lambda _: frame.render_apps(self))
         refresh_label = "刷新复测" if deep else "刷新"
-        self.reload = DeskButton(page, label=refresh_label, kind="circle",
-                                 icon=icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["arrow.clockwise"], stroke="#394255"))
+        self.reload = DeskButton(page, label=refresh_label, kind="circle")
         self.reload.SetToolTip(refresh_label)
-        self.reload.disabled_icon = icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["arrow.clockwise"], stroke="#A5A5A8")
         self.reload.Bind(wx.EVT_BUTTON, lambda _: frame.load_apps(notify=True))
         self.sort = DeskButton(page, label="排序", kind="compact")
         self.sort.Bind(wx.EVT_BUTTON, self.toggle_sort)
@@ -2766,7 +3515,7 @@ class AppList:
             instructions.Wrap(dip(700))
             instructions.SetForegroundColour("#747478")
             body.Add(instructions, 0, wx.EXPAND | wx.BOTTOM, dip(8))
-        self.view = wx.ScrolledWindow(page, style=wx.VSCROLL | wx.BORDER_NONE)
+        self.view = DeskScroller(page, style=wx.VSCROLL | wx.BORDER_NONE)
         self.view.SetBackgroundColour("#FFFFFF")
         self.view.SetScrollRate(0, dip(12))
         self.rows = scroll_contents(self.view)
@@ -2855,7 +3604,8 @@ class TrayPopup(wx.PopupTransientWindow):
         details.AddSpacer(dip(5))
         connection = wx.BoxSizer(wx.HORIZONTAL)
         self.dot = wx.StaticBitmap(self)
-        self.link = label()
+        self.link = DeviceStatusLabel(self, label="未连接")
+        self.link.SetFont(desk_font(12))
         self.cell = wx.StaticBitmap(self)
         self.charge = label()
         for field, gap in ((self.dot, 5), (self.link, 16), (self.cell, 3), (self.charge, 0)):
@@ -2880,7 +3630,7 @@ class TrayPopup(wx.PopupTransientWindow):
         self.update_summary(frame)
         body.Add(divider(self), 0, wx.EXPAND | wx.ALL, dip(6))
         self.rows = []
-        for (title, source), key in zip(frame.connection_badges, ("usb", "pair", "wifi", "assistant"), strict=True):
+        for (title, source), key in zip(frame.connection_badges, CONNECTION_KEYS, strict=True):
             row = wx.BoxSizer(wx.HORIZONTAL)
             row.Add(wx.StaticBitmap(self, bitmap=icons[key]), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(ACTION_GAP))
             name = DeskLabel(self, label=title)
@@ -2891,12 +3641,27 @@ class TrayPopup(wx.PopupTransientWindow):
             source.menu_badge = badge
             badge.SetLabel(source.GetLabel())
             self.rows.append((name, badge))
+            for item in (name, badge):
+                bind_hand_cursor(item)
+                item.Bind(wx.EVT_LEFT_UP, lambda _, k=key: (self.Dismiss(), wx.CallAfter(frame.locate_connection, k)))
             row.Add(badge, 0, wx.ALIGN_CENTER_VERTICAL)
             row.SetMinSize(dip((248, 28)))
             body.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, dip(16))
         body.Add(divider(self), 0, wx.EXPAND | wx.ALL, dip(6))
-        self.show_button = action("显示 VR LinkDesk", frame.show_from_tray, glyph("eye"))
-        self.quit_button = action("退出 VR LinkDesk", frame.exit_application, icons["awake"])
+        self.show_button = action("打开我的设备", lambda: frame.locate_connection(""), glyph("eye"))
+        refresh = action("刷新", lambda: frame.tray_action("status"), glyph("arrow.clockwise"))
+        view = frame.compute_device_flow()
+        controls = [self.show_button, refresh]
+        for key, icon in (("connect", icons["wifi"]), ("auto", glyph("arrow.clockwise"))):
+            step = device_flow.step(view, key)
+            trigger = action(step["button"], lambda k=key: frame.tray_action(k, view), icon)
+            trigger.Enable(step["enabled"])
+            controls.append(trigger)
+        controls.append(action("查看操作日志", lambda: frame.show_page(HISTORY_PAGE), glyph("clock")))
+        body.Add(divider(self), 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(6))
+        controls.append(action("设置", lambda: frame.show_page(SETTINGS_PAGE), glyph("gearshape")))
+        self.quit_button = action("退出 VR LinkDesk", frame.exit_application, glyph("power"))
+        self.controls = controls + [self.quit_button]
         body.AddSpacer(dip(7))
         self.Fit()
         self.Bind(wx.EVT_PAINT, self.paint_border)
@@ -2944,9 +3709,12 @@ class TrayPopup(wx.PopupTransientWindow):
         else:
             picture = headset_mark(dip(48), "#347BFF", "#347BFF")
         self.picture.SetBitmap(picture)
-        self.model_name.SetLabelText(frame.install_model.GetLabel() if connected else "未知")
+        identity = device_flow.identity_values(frame.auto_status.get("deviceIdentity"))
+        serial = identity["serial"]
+        model = frame.install_model.GetLabel() if connected else identity["model"]
+        self.model_name.SetLabelText(model + (" · …" + serial[-4:] if len(serial) > 4 else ""))
         self.dot.SetBitmap(frame.connection_dots[connected])
-        self.link.SetLabelText(frame.link.GetLabel() if connected else "未连接")
+        self.link.SetLabel(frame.link.GetLabel() if connected else "未连接")
         charge = frame.battery_text.GetLabel() if connected else "未知"
         value = charge.removesuffix("%")
         self.cell.SetBitmap(battery_bitmap(dip((22, 12)), int(value) if value.isdecimal() else 0, connected and getattr(frame, "charging", False)))
@@ -2961,7 +3729,10 @@ class TrayPopup(wx.PopupTransientWindow):
         if key == wx.WXK_ESCAPE:
             self.Dismiss()
         elif key in (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_TAB):
-            (self.quit_button if self.show_button.HasFocus() else self.show_button).SetFocus()
+            options = [item for item in self.controls if item.IsEnabled()]
+            position = next((i for i, item in enumerate(options) if item.HasFocus()), -1)
+            shift = -1 if key == wx.WXK_UP or event.ShiftDown() else 1
+            options[(position + shift) % len(options)].SetFocus()
         else:
             event.Skip()
 
@@ -2979,6 +3750,8 @@ class Assistant(wx.Frame):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.apps_worker = ThreadPoolExecutor(max_workers=1)
         self.awake_worker = ThreadPoolExecutor(max_workers=1)
+        self.headset_log_worker = ThreadPoolExecutor(max_workers=1)
+        self.headset_log_future = None
         self.thumb_worker = ThreadPoolExecutor(max_workers=1)
         self.update_worker = ThreadPoolExecutor(max_workers=1)
         self.media_worker = ThreadPoolExecutor(max_workers=2)
@@ -3002,6 +3775,9 @@ class Assistant(wx.Frame):
         self.exit_requested = False
         self.last_error = ""
         self.auto_status = {}
+        self.device_flow_operation = ""
+        self.device_flow_view = {}
+        self.quiet_status_failures = 0
         self.auto_prompted = set()
         self.reconnect_prompt_open = False
         self.reconnect_requested = None
@@ -3075,18 +3851,26 @@ class Assistant(wx.Frame):
         nav.AddStretchSpacer()
         self.usb_badge, self.wifi_badge, self.direct_badge = (ConnectionBadge(side) for _ in range(3))
         self.pair_badge = ConnectionBadge(side)
-        self.connection_badges = (("USB 调试", self.usb_badge), ("电脑与头显配对", self.pair_badge), ("Wi-Fi 无线调试", self.wifi_badge),
-                             ("头显助手连接", self.direct_badge))
+        self.connection_badges = (("USB 连接", self.usb_badge), ("电脑与头显配对", self.pair_badge),
+                                  ("Wi-Fi 连接", self.wifi_badge),
+                                  ("头显助手连接", self.direct_badge))
         self.pair_badge.SetLabel("检测中")
         self.direct_badge.SetLabel("检测中")
         status_icons = connection_icons(dip(16))
-        for (title, badge), key in zip(self.connection_badges, ("usb", "pair", "wifi", "assistant"), strict=True):
+        for (title, badge), key in zip(self.connection_badges, CONNECTION_KEYS, strict=True):
             row = wx.BoxSizer(wx.HORIZONTAL)
-            row.Add(wx.StaticBitmap(side, bitmap=status_icons[key]), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(ACTION_GAP))
-            row.Add(DeskLabel(side, label=title), 0, wx.ALIGN_CENTER_VERTICAL)
-            if badge is self.direct_badge:
-                self.add_assistant_help(side, row)
-            row.AddStretchSpacer()
+            icon = wx.StaticBitmap(side, bitmap=status_icons[key])
+            gap = wx.Panel(side, style=wx.BORDER_NONE)
+            gap.SetBackgroundColour(side.GetBackgroundColour())
+            gap.SetMinSize((1, dip(22)))
+            for target in (icon, gap, badge):
+                bind_hand_cursor(target)
+                target.Bind(wx.EVT_LEFT_UP, lambda _, k=key: self.locate_connection(k))
+            row.Add(icon, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+            name = DeskButton(side, title, kind="plain", size=dip((len(title) * 13 + 6, 22)))
+            name.Bind(wx.EVT_BUTTON, lambda _, k=key: self.locate_connection(k))
+            row.Add(name, 0, wx.ALIGN_CENTER_VERTICAL)
+            row.Add(gap, 1, wx.EXPAND)
             row.Add(badge, 0, wx.ALIGN_CENTER_VERTICAL)
             nav.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, dip(9))
             nav.AddSpacer(dip(6))
@@ -3115,7 +3899,8 @@ class Assistant(wx.Frame):
         layout.Add(side, 0, wx.EXPAND)
         layout.Add(divider(panel, vertical=True), 0, wx.EXPAND)
         main = self.main_layout = wx.BoxSizer(wx.VERTICAL)
-        layout.Add(main, 1, wx.EXPAND | wx.LEFT | wx.TOP | wx.BOTTOM, dip(20))
+        layout.Add(main, 1, wx.EXPAND | wx.BOTTOM, dip(12))
+        main.AddSpacer(dip(20))
         self.heading = DeskLabel(panel)
         self.heading.SetFont(desk_font(PAGE_TITLE_SIZE, True))
         self.other_device = DeskLabel(panel)
@@ -3123,6 +3908,7 @@ class Assistant(wx.Frame):
         self.other_device.Hide()
         self.other_device_dot.Hide()
         page_title = wx.BoxSizer(wx.HORIZONTAL)
+        page_title.AddSpacer(dip(20))
         page_title.Add(self.heading, 1, wx.ALIGN_CENTER_VERTICAL)
         page_title.Add(self.other_device_dot, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(12))
         page_title.Add(self.other_device, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(8))
@@ -3140,14 +3926,14 @@ class Assistant(wx.Frame):
                 switches.append(button)
             page_title.Add(group, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(8))
             group.Hide()
-        self.refresh = DeskButton(panel, "刷新", kind="circle", size=dip((40, 26)),
-                                  icon=icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["arrow.clockwise"], stroke="#414143"))
+        self.refresh = DeskButton(panel, "刷新", kind="circle")
         self.refresh.SetToolTip("刷新连接状态")
         page_title.Add(self.refresh, 0, wx.ALIGN_CENTER_VERTICAL)
         self.log_result = None
         self.log_switch = SegmentGroup(panel)
         self.log_buttons = {}
-        for title, outcome in (("全部结果", None), ("成功", "succeeded"), ("失败", "failed")):
+        for title, outcome in (("全部结果", None), ("进行中", "running"), ("成功", "succeeded"),
+                               ("失败", "failed"), ("已取消", "cancelled")):
             choice = DeskButton(self.log_switch, title, kind="segment")
             choice.Bind(wx.EVT_BUTTON, lambda _, value=outcome: self.select_log_result(value))
             self.log_switch.GetSizer().Add(choice, 0, wx.EXPAND)
@@ -3161,9 +3947,9 @@ class Assistant(wx.Frame):
         self.clear_log_button.Bind(wx.EVT_BUTTON, lambda _: self.reset_records())
         self.clear_log_button.Hide()
         page_title.Add(self.clear_log_button, 0, wx.ALIGN_CENTER_VERTICAL)
-        page_title.AddSpacer(dip(CONTENT_RIGHT))
+        page_title.AddSpacer(dip(28))
         main.Add(page_title, 0, wx.EXPAND | wx.BOTTOM, dip(14))
-        main.Add(divider(panel), 0, wx.EXPAND | wx.RIGHT, dip(CONTENT_RIGHT))
+        main.Add(divider(panel), 0, wx.EXPAND)
         header = self.device_header = wx.BoxSizer(wx.HORIZONTAL)
         self.preview = wx.Panel(panel, size=dip((148, 110)))
         self.preview.SetMinSize(dip((148, 110)))
@@ -3173,6 +3959,7 @@ class Assistant(wx.Frame):
         self.photo = wx.StaticBitmap(self.preview, bitmap=wx.Bitmap(1, 1))
         self.photo.Hide()
         self.image_name = ""
+        header.AddSpacer(dip(20))
         header.Add(self.preview, 0, wx.RIGHT, dip(22))
         identity = wx.BoxSizer(wx.VERTICAL)
         self.install_model = DeskButton(panel, "我的设备", kind="compact",
@@ -3182,19 +3969,18 @@ class Assistant(wx.Frame):
         self.connection_dots = {connected: icon_bitmap(dip(10), "", color)
                                 for connected, color in ((True, "#34C759"), (False, DeviceStatusLabel.negative))}
         self.connection_dot = wx.StaticBitmap(panel, bitmap=self.connection_dots[False])
-        self.link = DeskLabel(panel, label="未连接", style=wx.ST_ELLIPSIZE_END)
-        self.link.SetForegroundColour("#282828")
-        self.link.SetFont(desk_font(16, True))
+        self.link = DeviceStatusLabel(panel, label="未连接", style=wx.ST_ELLIPSIZE_END)
+        self.link.SetFont(desk_font(16))
         connection_row = wx.BoxSizer(wx.HORIZONTAL)
         connection_row.Add(self.connection_dot, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(6))
         connection_row.Add(self.link, 0, wx.ALIGN_CENTER_VERTICAL)
         self.battery_icon = wx.StaticBitmap(panel, bitmap=battery_bitmap(dip((26,14)), 0))
         self.battery_text = DeskLabel(panel, label="未知")
-        self.battery_text.SetFont(desk_font(16, True))
+        self.battery_text.SetFont(desk_font(16))
         connection_row.Add(divider(panel, vertical=True, height=dip(18)), 0,
                            wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, dip(8))
         connection_row.Add(self.battery_icon, 0, wx.ALIGN_CENTER_VERTICAL)
-        connection_row.Add(self.battery_text, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(6))
+        connection_row.Add(self.battery_text, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(5))
         identity.Add(self.install_model, 0, wx.BOTTOM, dip(5))
         identity.Add(connection_row, 0, wx.TOP, dip(7))
         header.Add(identity, 1, wx.ALIGN_CENTER_VERTICAL)
@@ -3204,7 +3990,8 @@ class Assistant(wx.Frame):
         storage.SetMinSize(dip((194, -1)))
         storage_title = DeskLabel(panel, label="存储空间")
         storage_title.SetFont(desk_font(16, True))
-        self.storage = DeskLabel(panel, label="未知")
+        self.storage = DeskLabel(panel, label="未知", style=wx.ST_NO_AUTORESIZE)
+        self.storage.SetMinSize(dip((194, 22)))
         self.storage.SetFont(desk_font(16))
         self.meter = StorageMeter(panel)
         self.meter.bar_color = "#0657FF"
@@ -3214,14 +4001,14 @@ class Assistant(wx.Frame):
         heading.Add(storage_title, 0, wx.ALIGN_CENTER_VERTICAL)
         storage.Add(heading, 0, wx.BOTTOM, dip(6))
         storage.Add(self.storage)
-        storage.Add(self.meter, 0, wx.EXPAND | wx.TOP, dip(12))
+        storage.Add(self.meter, 0, wx.EXPAND | wx.TOP, dip(10))
         header.Add(storage, 0, wx.ALIGN_CENTER_VERTICAL)
-        header.AddSpacer(dip(CONTENT_RIGHT))
+        header.AddSpacer(dip(28))
         main.Add(header, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(4))
         self.device_header_line = divider(panel)
-        main.Add(self.device_header_line, 0, wx.EXPAND | wx.BOTTOM, dip(12))
+        main.Add(self.device_header_line, 0, wx.EXPAND)
         self.book = wx.Simplebook(panel)
-        self.page_item = main.Add(self.book, 1, wx.EXPAND | wx.LEFT, 0)
+        self.page_item = main.Add(self.book, 1, wx.EXPAND | wx.LEFT, dip(20))
         self.content_indicator = wx.ActivityIndicator(panel, size=dip((32, 32)), name="正在加载")
         self.content_indicator.SetBackgroundColour(panel.GetBackgroundColour())
         self.content_indicator.Hide()
@@ -3254,42 +4041,101 @@ class Assistant(wx.Frame):
         self.app_tabs, install, uninstall = self.section_pages(apps, section_labels[APPS_PAGE], INSTALL_TAB)
         self.space_tabs, cleanup, deep = self.section_pages(space, section_labels[SPACE_PAGE], CLEANUP_TAB)
         self.build_other_page(other)
-        self.device_scroller = panel = wx.ScrolledWindow(device_page, style=wx.VSCROLL | wx.BORDER_NONE)
+        self.device_scroller = panel = DeviceScroller(device_page, style=wx.VSCROLL | wx.BORDER_NONE)
         panel.SetBackgroundColour("#FFFFFF")
         panel.SetScrollRate(0, dip(12))
-        body = scroll_contents(panel)
+        body = scroll_contents(panel, 28)
         device_page.GetSizer().Add(panel, 1, wx.EXPAND)
         icons = connection_icons(dip(18))
-        row = self.device_connection_row(panel, body, "USB 调试", icons["usb"], separator=False)
-        self.usb_status = DeviceStatusLabel(panel, label="正在读取")
+        initial_flow = device_flow.describe({})
+        self.device_flow_view = initial_flow
+        self.step_badges = {}
+        self.step_help = {}
+        self.expanded_steps = set()
+        self.help_motion = {}
+        self.help_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.animate_help, self.help_timer)
+        self.connection_target = ""
+        self.pending_resend = None
+        self.cancel_connect = False
+        self.can_cancel_connect = False
+        self.menu_source = False
+        self.last_verified = ""
+        self.verified_assistant_at = ""
+        self.usb_picker = DeskButton(panel, "选择头显  ▾", kind="compact")
+        self.usb_picker.Bind(wx.EVT_BUTTON, self.choose_usb_headset)
+        self.usb_picker.Hide()
+        body.Add(self.usb_picker, 0, wx.TOP, dip(12))
+        self.saved_identity = None
+        self.saved_identity_token = None
+        self.identity_last_read = DeskLabel(panel, label="上次读取")
+        self.identity_last_read.SetFont(desk_font(11))
+        self.identity_last_read.SetForegroundColour("#747478")
+        self.identity_last_read.Hide()
+        body.Add(self.identity_last_read, 0, wx.TOP, dip(12))
+        self.identity_values = {}
+        fields = wx.FlexGridSizer(cols=4, vgap=dip(8), hgap=dip(10))
+        fields.AddGrowableCol(1, 1)
+        fields.AddGrowableCol(3, 1)
+        for key, label in device_flow.IDENTITY_FIELDS:
+            title = DeskLabel(panel, label=label)
+            title.SetFont(desk_font(13))
+            title.SetForegroundColour("#737378")
+            title.SetMinSize(dip((46, -1)))
+            fields.Add(title, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10 if len(self.identity_values) % 2 else 0))
+            value = IdentityValue(panel)
+            bind_hand_cursor(value)
+            value.Bind(wx.EVT_LEFT_UP, lambda _, control=value: self.copy_text(control.full_text, "已复制设备信息"))
+            value.SetFont(desk_font(13))
+            value.SetMinSize(dip((1, 20)))
+            value.SetForegroundColour("#282828")
+            fields.Add(value, 1, wx.EXPAND)
+            self.identity_values[key] = value
+        body.Add(fields, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(12))
+        body.Add(divider(panel), 0, wx.EXPAND)
+        row = self.device_connection_row(panel, body, "usb", icons["usb"], separator=False)
+        self.usb_status = DeviceStatusLabel(
+            panel, label=device_flow.step(initial_flow, "usb")["label"])
         row.Add(self.usb_status, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.usb_debug_status = ConnectionBadge(panel, capsule=True)
+        self.usb_debug_status.SetLabel(device_flow.step(initial_flow, "usb")["usbDebuggingStatus"])
+        row.Add(self.usb_debug_status, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10))
+        self.usb_retry = DeskButton(panel, "重新检测", kind="compact")
+        self.usb_retry.Bind(wx.EVT_BUTTON, lambda _: self.start())
+        row.Add(self.usb_retry, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(8))
+        self.usb_hint = self.device_hint(panel, body, device_flow.hint(initial_flow, "usb"))
         self.direct_row_setup(panel, body, icons["pair"])
-        row = self.device_connection_row(panel, body, "Wi-Fi 无线调试", icons["wifi"])
-        self.wifi_status = DeviceStatusLabel(panel, label="正在读取")
-        row.Add(self.wifi_status, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+        row = self.device_connection_row(panel, body, "wireless", icons["awake"])
+        self.headset_wifi_status = DeviceStatusLabel(
+            panel, label=device_flow.step(initial_flow, "wireless")["label"])
+        row.Add(self.headset_wifi_status, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.wireless_retry = DeskButton(panel, "重新检测", kind="compact")
+        self.wireless_retry.Bind(wx.EVT_BUTTON, lambda _: self.start())
+        row.Add(self.wireless_retry, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10))
+        self.headset_wifi_guidance = self.device_hint(
+            panel, body, device_flow.hint(initial_flow, "wireless"))
+        row = self.device_connection_row(panel, body, "connect", icons["wifi"])
+        self.wifi_status = DeviceStatusLabel(
+            panel, label=device_flow.step(initial_flow, "connect")["label"])
+        row.Add(self.wifi_status, 0, wx.ALIGN_CENTER_VERTICAL)
         self.primary = DeskButton(panel, "连接", kind="compact")
-        self.primary.SetName("连接 Wi-Fi 无线调试")
+        self.primary.SetName("连接头显 Wi-Fi")
         self.primary.SetBackgroundColour("#E4ECFF")
         self.primary.SetForegroundColour("#2549F8")
         self.primary.icon = icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["link"], stroke="#2549F8")
         self.primary.Disable()
-        row.Add(self.primary, 0, wx.ALIGN_CENTER_VERTICAL)
-        self.off = DeskButton(panel, "关闭头显无线调试", kind="compact")
-        row.Add(self.off, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
-        self.wifi_more = DeskButton(panel, "更多", kind="compact", icon=artwork_bitmap("ellipsis.circle.svg", dip(16)))
-        self.wifi_more.Bind(wx.EVT_BUTTON, self.toggle_wireless_details)
-        row.Add(self.wifi_more, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
+        row.Add(self.primary, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10))
+        self.cancel_wifi = DeskButton(panel, "取消", kind="compact")
+        self.cancel_wifi.Bind(wx.EVT_BUTTON, self.cancel_wifi_connection)
+        row.Add(self.cancel_wifi, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
+        self.wifi_connect_hint = self.device_hint(
+            panel, body, device_flow.hint(initial_flow, "connect"))
         self.wifi_clip = wx.Panel(panel, size=(1, 0))
         self.wifi_clip.SetBackgroundColour("#FFFFFF")
         self.wifi_details = details = wx.Panel(self.wifi_clip)
         details.SetBackgroundColour("#FFFFFF")
         details_layout = wx.BoxSizer(wx.VERTICAL)
         details.SetSizer(details_layout)
-        self.headset_wifi_hint = DeskLabel(details, label=headset_wireless_hint({}, {}),
-                                          style=wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE)
-        self.headset_wifi_hint.SetForegroundColour("#616165")
-        details_layout.Add(self.headset_wifi_hint, 0, wx.EXPAND | wx.TOP, dip(16))
-        body.Add(self.wifi_clip, 0, wx.EXPAND)
         self.wifi_clip.Hide()
         self.wifi_expanded = False
         self.wifi_fraction = 0.0
@@ -3304,7 +4150,7 @@ class Assistant(wx.Frame):
         self.copy = DeskButton(details, "复制", kind="compact")
         row.Add(self.copy, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(8))
         row.SetMinSize(dip((-1, CONTROL_HEIGHT)))
-        details_layout.Add(row, 0, wx.EXPAND | wx.TOP, dip(16))
+        details_layout.Add(row, 0, wx.EXPAND | wx.TOP, dip(12))
         row = wx.BoxSizer(wx.HORIZONTAL)
         location_icon = icon_bitmap(dip(ROW_ICON_SIZE), "M12 21C10 18 6 14.5 6 9.5A6 6 0 0 1 18 9.5C18 14.5 14 18 12 21Z M10 9.5A2 2 0 1 0 14 9.5A2 2 0 1 0 10 9.5", stroke="#363638")
         row.Add(wx.StaticBitmap(details, bitmap=location_icon), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
@@ -3312,30 +4158,80 @@ class Assistant(wx.Frame):
         self.address_source = DeskLabel(details, label="等待头显")
         row.Add(self.address_source, 0, wx.ALIGN_CENTER_VERTICAL)
         row.SetMinSize(dip((-1, CONTROL_HEIGHT)))
-        details_layout.Add(row, 0, wx.EXPAND | wx.TOP, dip(16))
+        details_layout.Add(row, 0, wx.EXPAND | wx.TOP, dip(12))
+        assistant_row = wx.BoxSizer(wx.HORIZONTAL)
+        assistant_row.Add(wx.StaticBitmap(details, bitmap=icons["assistant"]), 0,
+                          wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
+        assistant_title = DeskLabel(details, label="头显助手连接")
+        assistant_title.SetFont(desk_font(13))
+        assistant_title.SetForegroundColour("#282828")
+        assistant_row.Add(assistant_title, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.add_step_help(details, assistant_row, "assistant", "头显助手连接")
+        self.assistant_version = DeskLabel(details, label="版本未知",
+                                           style=wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE)
+        self.assistant_version.SetFont(desk_font(12))
+        self.assistant_version.SetForegroundColour("#737378")
+        self.assistant_version.SetMinSize(dip((1, 20)))
+        assistant_row.Add(self.assistant_version, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, dip(10))
+        self.assistant_status = DeviceStatusLabel(details, label="正在读取")
+        assistant_row.Add(self.assistant_status, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        self.check_frames = [icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["arrow.clockwise"],
+                                         angle=i * 15, stroke="#282828") for i in range(24)]
+        self.install_icon = icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["arrow.up"], stroke="#007AFF")
+        self.assistant_update_token = None
+        self.assistant_action = ""
+        self.assistant_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.spin_assistant, self.assistant_timer)
+        self.off = DeskButton(details, "关闭头显无线调试", kind="compact")
+        assistant_row.Add(self.off, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10))
+        self.check_assistant = DeskUpdateButton(details, self.check_frames[0])
+        self.check_assistant.Bind(wx.EVT_BUTTON, self.recheck_assistant)
+        assistant_row.Add(self.check_assistant, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
+        details_layout.Add(assistant_row, 0, wx.EXPAND | wx.TOP, dip(12))
+        info = self.assistant_info = wx.Panel(details)
+        info.SetBackgroundColour(details.GetBackgroundColour())
+        info.SetSizer(wx.BoxSizer(wx.VERTICAL))
+        details_layout.Add(info, 0, wx.EXPAND)
+        self.assistant_contact = DeskLabel(info, label="")
+        self.assistant_comparison = DeskLabel(info, label="")
+        for line in (self.assistant_contact, self.assistant_comparison):
+            line.SetForegroundColour("#747478")
+            line.SetFont(desk_font(12))
+            line.Hide()
+            inset = wx.BoxSizer(wx.HORIZONTAL)
+            inset.Add(line, 0, wx.LEFT, dip(26))
+            info.Sizer.Add(inset, 0, wx.TOP, dip(6))
+        self.build_test_awake(details, details_layout, icons["awake"])
 
         reconnect_icon = icon_bitmap(dip(ROW_ICON_SIZE), GLYPHS["arrow.clockwise"], stroke="#363638")
-        row = self.device_connection_row(panel, body, "无线调试自动重连", reconnect_icon, separator=False)
-        self.auto_label = DeviceStatusLabel(panel, label="未开启")
-        row.Add(self.auto_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
-        self.auto_stop = DeskButton(panel, "关闭", kind="compact")
+        row = self.device_connection_row(panel, body, "auto", reconnect_icon)
+        self.auto_label = DeviceStatusLabel(
+            panel, label=device_flow.step(initial_flow, "auto")["label"])
+        row.Add(self.auto_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(10))
+        self.retry_now = DeskButton(panel, "立即重试", kind="compact")
+        self.retry_now.Bind(wx.EVT_BUTTON, self.retry_auto_connection)
+        row.Add(self.retry_now, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(ACTION_GAP))
+        self.auto_stop = DeskButton(panel, "关闭自动重连", kind="compact")
         self.auto_stop.SetBackgroundColour("#FDE9E9")
         self.auto_stop.SetForegroundColour("#B32D36")
         self.auto_stop.icon = icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["power"], stroke="#B32D36")
         self.auto_stop.SetName("关闭自动重连")
         self.auto_stop.Bind(wx.EVT_BUTTON, lambda _: self.start("auto-off"))
-        row.Add(self.auto_stop, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(ACTION_GAP))
-        self.auto_button = DeskButton(panel, "设置", kind="compact")
-        self.auto_button.SetName("设置无线调试自动重连")
-        self.auto_button.Bind(wx.EVT_BUTTON, lambda _: self.configure_reconnect())
+        row.Add(self.auto_stop, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.auto_stop.Hide()
+        self.auto_button = DeskButton(panel, "开启自动重连", kind="compact")
+        self.auto_button.SetName("开启自动重连")
+        self.auto_button.Bind(wx.EVT_BUTTON, self.start_auto_reconnect)
+        self.auto_button.Disable()
         row.Add(self.auto_button, 0, wx.ALIGN_CENTER_VERTICAL)
-
-
-        row = self.device_connection_row(panel, body, "头显助手连接", icons["assistant"])
-        self.assistant_status = DeviceStatusLabel(panel, label="正在读取")
-        row.Add(self.assistant_status, 0, wx.ALIGN_CENTER_VERTICAL)
-        self.device_hint(panel, body, "在头显上确认配对、控制唤醒、断开本机 Wi-Fi 调试或同步电脑信息时需要连接助手。")
-        self.build_test_awake(panel, body, icons["awake"])
+        self.auto_hint = self.device_hint(panel, body, device_flow.hint(initial_flow, "auto"))
+        body.Add(divider(panel), 0, wx.EXPAND | wx.TOP, dip(12))
+        self.wifi_more = DeskButton(panel, "更多操作", kind="compact", icon=artwork_bitmap("ellipsis.circle.svg", dip(16)))
+        self.wifi_more.Bind(wx.EVT_BUTTON, self.toggle_wireless_details)
+        body.Add(self.wifi_more, 0, wx.TOP, dip(12))
+        body.Add(self.wifi_clip, 0, wx.EXPAND)
+        self.render_device_flow()
         self.device_scroller.FitInside()
         install.SetBackgroundColour("#FFFFFF")
         self.original = DeskSwitch(install, "原包安装（仅下一批）")
@@ -3378,7 +4274,8 @@ class Assistant(wx.Frame):
         original_row = wx.BoxSizer(wx.HORIZONTAL)
         original_row.SetMinSize(dip((-1, CONTROL_HEIGHT)))
         original_row.Add(original_label, 0, wx.ALIGN_CENTER_VERTICAL)
-        original_help = DeskButton(install, label="原包安装说明", kind="circle", icon=help_icon)
+        original_help = DeskButton(install, label="原包安装说明", kind="plain", size=dip((24, 24)), icon=help_icon)
+        original_help.icon_only = True
         original_help.SetToolTip("查看原包安装说明")
         original_help.Bind(wx.EVT_BUTTON, self.show_original_guide)
         original_row.Add(original_help, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(6))
@@ -3411,10 +4308,19 @@ class Assistant(wx.Frame):
         self.original.Bind(wx.EVT_BUTTON, toggle_original)
         self.note.SetFont(desk_font(16))
         self.note.SetForegroundColour("#747478")
-        self.count = DeskLabel(install)
-        self.count.SetFont(brand.GetFont())
-        install.GetSizer().Add(self.count, 0, wx.TOP | wx.BOTTOM, dip(16))
-        self.rows = wx.ScrolledWindow(install, style=wx.VSCROLL)
+        self.queue_header = wx.Panel(install)
+        self.queue_header.SetBackgroundColour("#FFFFFF")
+        header = wx.BoxSizer(wx.HORIZONTAL)
+        self.count = DeskLabel(self.queue_header, label="安装队列")
+        self.count.SetFont(desk_font(25, True))
+        self.count.SetForegroundColour("#282828")
+        self.queue_total = QueueCountBadge(self.queue_header)
+        header.Add(self.count, 0, wx.ALIGN_CENTER_VERTICAL)
+        header.Add(self.queue_total, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10))
+        header.AddStretchSpacer()
+        self.queue_header.SetSizer(header)
+        install.GetSizer().Add(self.queue_header, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(16))
+        self.rows = DeskScroller(install, style=wx.VSCROLL)
         self.rows.SetScrollRate(0, dip(12))
         self.install_queue_rows = scroll_contents(self.rows)
         install.GetSizer().Add(self.rows, 1, wx.EXPAND)
@@ -3427,14 +4333,22 @@ class Assistant(wx.Frame):
         self.deep_list = AppList(self, deep, deep=True)
         self.build_files_page(files)
         self.cleanup = CleanupPage(self, cleanup)
-        self.history = wx.ScrolledWindow(records, style=wx.VSCROLL | wx.BORDER_NONE)
+        self.history = DeskScroller(records, style=wx.VSCROLL | wx.BORDER_NONE)
         self.history.SetBackgroundColour("#FFFFFF")
         self.history.SetScrollRate(0, dip(12))
-        history_content = scroll_contents(self.history)
-        filter_view = wx.ScrolledWindow(self.history, style=wx.HSCROLL | wx.BORDER_NONE)
+        history_content = scroll_contents(self.history, 28)
+        filter_view = DeskScroller(records, style=wx.HSCROLL | wx.BORDER_NONE)
         filter_view.SetBackgroundColour("#FFFFFF")
         filter_view.SetScrollRate(dip(10), 0)
-        filter_view.ShowScrollbars(wx.SHOW_SB_NEVER, wx.SHOW_SB_NEVER)
+        def fit_filter_bar(event):
+            overflow = filters.GetMinSize().width > event.GetSize().width
+            height = dip(CONTROL_HEIGHT + (10 if overflow else 0))
+            if filter_view.GetMinSize().height != height:
+                filter_view.SetMinSize((1, height))
+                wx.CallAfter(records.Layout)
+            filter_view.FitInside()
+            event.Skip()
+
         filter_view.SetMinSize(dip((1, CONTROL_HEIGHT)))
         filters = wx.BoxSizer(wx.HORIZONTAL)
         filter_view.SetSizer(filters)
@@ -3446,8 +4360,21 @@ class Assistant(wx.Frame):
             button.Bind(wx.EVT_BUTTON, lambda _, category=label: self.select_record_filter(category))
             filters.Add(button, 0, wx.RIGHT, dip(ACTION_GAP))
             self.record_filters[label] = button
-        filter_view.FitInside()
-        history_content.Add(filter_view, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(12))
+        self.expanded_records = set()
+        self.connection_log_filter = ""
+        filter_view.Bind(wx.EVT_SIZE, fit_filter_bar)
+        bar = wx.BoxSizer(wx.VERTICAL)
+        bar.Add(filter_view, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(12))
+        self.log_steps = SegmentGroup(records)
+        self.step_filters = {}
+        for title, key in (("全部", ""), *device_flow.LOG_STEPS.items()):
+            choice = DeskButton(self.log_steps, title, kind="segment")
+            choice.Bind(wx.EVT_BUTTON, lambda _, value=key: self.select_connection_log(value))
+            self.log_steps.GetSizer().Add(choice, 0, wx.EXPAND)
+            self.step_filters[key] = choice
+        self.log_steps.Hide()
+        bar.Add(self.log_steps, 0, wx.BOTTOM, dip(12))
+        records.GetSizer().Add(bar, 0, wx.EXPAND | wx.RIGHT, dip(28))
         self.history.Bind(wx.EVT_CONTEXT_MENU, self.show_record_options)
         self.history.Bind(wx.EVT_CHAR_HOOK, self.record_menu_key)
         self.history_rows = wx.BoxSizer(wx.VERTICAL)
@@ -3466,9 +4393,13 @@ class Assistant(wx.Frame):
                     self.entries = [record for record in saved[:100] if self.valid_saved_record(record)]
             except ValueError:
                 pass
+        self.live_task_ids.update(device_flow.resumable_tasks(self.entries))
         events.set_listener(lambda entry: wx.CallAfter(self.add_task_event, entry))
+        self.headset_log_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.poll_headset_logs, self.headset_log_timer)
+        self.headset_log_timer.Start(8000)
         settings_page = settings
-        settings = wx.ScrolledWindow(settings_page, style=wx.VSCROLL | wx.BORDER_NONE)
+        settings = DeskScroller(settings_page, style=wx.VSCROLL | wx.BORDER_NONE)
         settings.SetBackgroundColour("#FFFFFF")
         settings.SetScrollRate(0, dip(12))
         settings_body = scroll_contents(settings, 36 + CONTENT_RIGHT)
@@ -3546,35 +4477,29 @@ class Assistant(wx.Frame):
         box, about = group("关于 VR LinkDesk")
         version_row = wx.BoxSizer(wx.HORIZONTAL)
         version_title = DeskLabel(box, label="版本")
-        version_row.Add(version_title, 1, wx.EXPAND)
+        version_row.Add(version_title, 1, wx.ALIGN_CENTER_VERTICAL)
         version_value = DeskLabel(box, label=version)
-        version_row.Add(version_value, 0, wx.EXPAND)
-        self.update_badge = DeskLabel(box, label=" 有新版本 ")
-        self.update_badge.SetForegroundColour("#14733C")
-        self.update_badge.SetBackgroundColour("#DEF7E7")
-        self.update_badge.Hide()
+        version_row.Add(version_value, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.update_badge = UpdateBadge(box)
         version_row.Add(self.update_badge, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
-        def button_frame(path, angle=0):
-            return icon_bitmap(dip(30), path, "#E0E7FF", angle, "#2549F8", weight=1.7)
-
-        self.check_frames = [button_frame(CHECK_PATH, i * 15) for i in range(24)]
-        self.install_icon = button_frame(INSTALL_PATH)
         self.spin_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.spin_update, self.spin_timer)
-        self.check_update_button = DeskBitmapButton(box, bitmap=self.check_frames[0],
-                                                  size=dip((32, 32)), style=wx.BORDER_NONE)
+        self.check_update_button = DeskUpdateButton(box, self.check_frames[0])
         self.check_update_button.SetName("检测更新")
         self.check_update_button.SetToolTip("检测更新")
         self.check_update_button.Bind(wx.EVT_BUTTON, lambda event: self.install_update(event)
                                       if self.available_update else self.check_updates(manual=True))
         version_row.Add(self.check_update_button, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
         about.Add(version_row, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, dip(6))
-        self.release_notes = wx.TextCtrl(box, value=updater.release_notes(self.current_version),
-                                         style=wx.TE_MULTILINE | wx.TE_READONLY | wx.BORDER_NONE)
-        self.release_notes.SetName("更新日志")
-        self.release_notes.SetMinSize(dip((-1, 110)))
-        self.release_notes.SetBackgroundColour(box.GetBackgroundColour())
-        about.Add(self.release_notes, 0, wx.EXPAND | wx.BOTTOM, dip(8))
+        about.Add(divider(box), 0, wx.EXPAND)
+        notes_title = DeskLabel(box, label="更新日志")
+        notes_title.SetFont(desk_font(12, True))
+        about.Add(notes_title, 0, wx.TOP | wx.BOTTOM, dip(8))
+        self.release_notes = ReleaseNotes(box, self.current_version)
+        notes_row = wx.BoxSizer(wx.HORIZONTAL)
+        notes_row.Add(self.release_notes, 1, wx.EXPAND)
+        notes_row.AddSpacer(dip(12))
+        about.Add(notes_row, 0, wx.EXPAND | wx.BOTTOM, dip(8))
         about.Add(divider(box), 0, wx.EXPAND)
 
         def add_link(parent, layout, label, url):
@@ -3586,11 +4511,12 @@ class Assistant(wx.Frame):
         box, guide = group("关于 overport")
         overport_row = wx.BoxSizer(wx.HORIZONTAL)
         overport_title = DeskLabel(box, label="本机 overport")
-        overport_row.Add(overport_title, 1, wx.EXPAND)
+        overport_row.Add(overport_title, 1, wx.ALIGN_CENTER_VERTICAL)
         self.overport_version = DeskLabel(box, label="正在读取版本…")
-        overport_row.Add(self.overport_version, 0, wx.EXPAND)
-        self.overport_button = DeskBitmapButton(box, bitmap=self.check_frames[0],
-                                              size=dip((32, 32)), style=wx.BORDER_NONE)
+        overport_row.Add(self.overport_version, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.overport_badge = UpdateBadge(box)
+        overport_row.Add(self.overport_badge, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(8))
+        self.overport_button = DeskUpdateButton(box, self.check_frames[0])
         self.overport_button.SetName("检测 overport 更新")
         self.overport_button.SetToolTip("检测 overport 更新")
         self.overport_button.Bind(wx.EVT_BUTTON, self.on_overport_update)
@@ -3650,7 +4576,7 @@ class Assistant(wx.Frame):
 
         box, guide = group("关于 VR LinkDesk 头显助手")
         guide_line(box, guide, "你可以通过 VR LinkDesk 头显助手开启无线调试。此功能需要头显系统支持。")
-        guide_line(box, guide, "首次连接时，请让头显和电脑接入同一个可信的 Wi-Fi，用 USB 数据线连接两台设备，在头显内允许调试，再按提示完成配对。若已启用「自动开启无线调试」，重启头显后打开助手即可。你可以在电脑端的「我的设备」中查看连接状态。")
+        guide_line(box, guide, "首次连接时，请让头显和电脑接入同一可信局域网，按「我的设备」五步操作。用 USB 数据线连接头显，允许调试后配对。打开头显助手，确认无线调试已开启，再回电脑端点击「连接」。开启自动重连后，头显重启时请手动打开头显助手。")
         guide.AddSpacer(dip(10))
         settings_body.AddSpacer(dip(12))
 
@@ -3727,7 +4653,7 @@ class Assistant(wx.Frame):
     def build_other_page(self, page):
         dip = self.FromDIP
         page.SetBackgroundColour("#FFFFFF")
-        scroller = wx.ScrolledWindow(page, style=wx.VSCROLL | wx.BORDER_NONE)
+        scroller = DeskScroller(page, style=wx.VSCROLL | wx.BORDER_NONE)
         scroller.SetBackgroundColour("#FFFFFF")
         scroller.SetScrollRate(0, dip(12))
         frame = scroll_contents(scroller)
@@ -3882,8 +4808,8 @@ class Assistant(wx.Frame):
         self.test_awake_switch = DeskSwitch(panel, "保持头显唤醒")
         self.test_awake_switch.Bind(wx.EVT_BUTTON, self.toggle_test_awake)
         row.Add(self.test_awake_switch, 0, wx.ALIGN_CENTER_VERTICAL)
-        note = DeskLabel(panel, label=(
-            "摘下头显后仍保持唤醒，方便调试，会增加耗电。关闭后恢复原息屏时间。退出电脑端不会自动关闭。"))
+        self.awake_description = "摘下头显后仍保持唤醒，方便调试，会增加耗电。关闭后恢复原息屏时间。退出电脑端不会自动关闭。"
+        note = self.awake_note = DeskLabel(panel, label=self.awake_description)
         note.SetForegroundColour("#747478")
         note.SetFont(desk_font(12))
         body.Add(divider(panel), 0, wx.EXPAND | wx.TOP, dip(16))
@@ -3897,7 +4823,15 @@ class Assistant(wx.Frame):
         enabled = bool(self.token and state.get("enabled"))
         writing = self.test_awake_future and getattr(self, "test_awake_action", "status") != "status"
         self.paint_switch(self.test_awake_switch, self.test_awake_action == "on" if writing else enabled)
-        self.test_awake_switch.Enable(bool(self.token and state.get("supported") and not writing))
+        busy = (getattr(self, "active", False) or getattr(getattr(self, "cleanup", None), "busy", False)
+                or (getattr(self, "pending", None) and not self.pending_quiet_status))
+        self.test_awake_switch.Enable(bool(self.token and state.get("supported") and not writing and not busy))
+        if hasattr(self, "awake_note"):
+            note = ("当前头显不支持此功能。" if self.token and state.get("supported") is False
+                    else self.awake_description)
+            if self.awake_note.GetLabel() != note:
+                self.awake_note.SetLabel(note)
+                self.wifi_details.Layout()
         if not self.token:
             self.test_awake_switch.SetToolTip("请连接 USB 调试，或在头显中授权 Wi-Fi 无线调试后重试。")
         elif writing:
@@ -4811,7 +5745,7 @@ class Assistant(wx.Frame):
         with wx.Dialog(self, title="安装说明", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER) as dialog:
             dip = dialog.FromDIP
             layout = wx.BoxSizer(wx.VERTICAL)
-            body = wx.ScrolledWindow(dialog, style=wx.VSCROLL | wx.BORDER_NONE)
+            body = DeskScroller(dialog, style=wx.VSCROLL | wx.BORDER_NONE)
             body.SetScrollRate(0, dip(12))
             content = scroll_contents(body, 18)
             for title, steps in (
@@ -4848,7 +5782,7 @@ class Assistant(wx.Frame):
         with wx.Dialog(self, title="Quest 应用转 PICO 应用说明", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER) as dialog:
             dip = dialog.FromDIP
             layout = wx.BoxSizer(wx.VERTICAL)
-            body = wx.ScrolledWindow(dialog, style=wx.VSCROLL | wx.BORDER_NONE)
+            body = DeskScroller(dialog, style=wx.VSCROLL | wx.BORDER_NONE)
             body.SetScrollRate(0, dip(12))
             content = scroll_contents(body, 18)
             lines = (
@@ -4896,8 +5830,8 @@ class Assistant(wx.Frame):
         show_other_device = index == OTHER_PAGE and bool(self.token)
         self.other_device.Show(show_other_device)
         self.other_device_dot.Show(show_other_device)
-        self.page_item.SetBorder(self.FromDIP(36 if index == SETTINGS_PAGE
-                                             else 4 if index == OTHER_PAGE else 0))
+        self.page_item.SetBorder(self.FromDIP(56 if index == SETTINGS_PAGE
+                                             else 24 if index == OTHER_PAGE else 20))
         self.book.SetSelection(index)
         self.log_switch.Show(index == HISTORY_PAGE)
         self.clear_log_button.Show(index == HISTORY_PAGE)
@@ -5075,14 +6009,15 @@ class Assistant(wx.Frame):
 
     def update_drop(self):
         compact = bool(self.queue)
-        self.count.SetLabel(f"安装队列   {len(self.queue)}")
+        self.queue_total.SetLabel(str(len(self.queue)))
+        self.queue_header.Layout()
         if self.compact == compact:
             return
         self.compact = compact
         parent = self.drop.GetParent()
         parent.GetSizer().GetItem(self.drop).SetProportion(0 if compact else 1)
         self.rows.Show(compact)
-        self.count.Show(compact)
+        self.queue_header.Show(compact)
         if self.drop.GetSizer():
             self.drop.GetSizer().Clear(False)
         box = wx.BoxSizer(wx.HORIZONTAL if compact else wx.VERTICAL)
@@ -5223,6 +6158,13 @@ class Assistant(wx.Frame):
         self.render_records()
         self.toast("已清空已结束的操作日志。")
 
+    def poll_headset_logs(self, event=None):
+        token = self.auto_status.get("autoToken")
+        if (self.closing or not self.auto_status.get("usb") or not token or self.checking_companion
+                or self.headset_log_future is not None and not self.headset_log_future.done()):
+            return
+        self.headset_log_future = self.headset_log_worker.submit(wireless.run, "headset-logs", token)
+
     def add_task_event(self, event):
         if self.closing or not events.valid_record(event):
             return
@@ -5233,7 +6175,8 @@ class Assistant(wx.Frame):
             group = {"events": []}
             self.entries.insert(0, group)
         rows = group["events"]
-        if any(row["id"] == event["id"] for row in rows):
+        if any(row["id"] == event["id"] or (row.get("terminal") and (
+                event.get("terminal") or event["at"] > row["at"])) for row in rows):
             return
         has_snapshot = False
         if "application" in event:
@@ -5245,7 +6188,14 @@ class Assistant(wx.Frame):
                     group["application"] = details
                     has_snapshot = True
         rows.append(event)
+        rows.sort(key=lambda row: (row["at"], bool(row.get("terminal"))))
         if event.get("terminal"):
+            del rows[rows.index(event) + 1:]
+        del rows[:-80]
+        if self.entries[0] is not group:
+            self.entries.remove(group)
+            self.entries.insert(0, group)
+        if rows[-1].get("terminal"):
             self.live_task_ids.discard(task_id)
         else:
             self.live_task_ids.add(task_id)
@@ -5277,20 +6227,41 @@ class Assistant(wx.Frame):
             ok = not failed and any(word in text for word in ("成功", "完成", "已卸载"))
             state = "cancelled" if "取消" in text else "succeeded" if ok else "failed"
             return name, date, [result] if result else [], state, None
-        rows = sorted(entry["events"], key=lambda row: row["at"])
+        rows = sorted(entry["events"], key=lambda row: (row["at"], bool(row.get("terminal"))))
         first, last = rows[0], rows[-1]
         date = strftime("%Y年%m月%d日 %H:%M", localtime(first["startedAt"]))
         running = first["taskId"] in self.live_task_ids and not last.get("terminal")
         state = "running" if running else last["state"] if last.get("terminal") else "cancelled"
-        timing = f"耗时 {last['elapsedMs'] // 1000} 秒"
-        if state == "cancelled":
-            timing = "已取消" if last.get("terminal") else "上次退出前未完成"
+        headset = first["category"] == "头显日志"
+        badge = {"succeeded": "成功", "failed": "失败", "cancelled": "已取消",
+                 "recorded": "", "running": "进行中"}[state]
+        summary = "   ".join(filter(None, (first["category"], badge, date)))
+        if headset:
+            timing = "过程记录" if state == "recorded" else ""
+        elif running:
+            timing = f"进行中 {max(0, int(time() - first['startedAt']))} 秒"
+        else:
+            timing = f"耗时 {last['elapsedMs'] // 1000} 秒" if last.get("terminal") else "上次退出前未完成"
         details = [f"{row['stage']} · {row['message']}"
                    + (f"\n代码：{row['code']}" if row["state"] == "failed" else "")
                    + (f"\n建议：{row['action']}" if row["action"] else "")
                    for row in rows]
-        return (first["task"], f"{first['category']}   {date}", [timing, *details], state,
-                first["startedAt"] if running else None)
+        return (first["task"], summary, [timing, *details], state,
+                first["startedAt"] if running and not headset else None)
+
+    def select_connection_log(self, key):
+        self.connection_log_filter = key
+        self.select_record_filter(self.record_filter)
+
+    def toggle_record(self, task_id):
+        self.expanded_records.symmetric_difference_update({task_id})
+        self.render_records()
+
+    def retry_connection(self, key):
+        self.locate_connection(key)
+        if not self.pending and not self.direct_busy:
+            self.direct_request("status")
+            self.start()
 
     def select_log_result(self, outcome):
         self.log_result = outcome
@@ -5298,22 +6269,31 @@ class Assistant(wx.Frame):
 
     def select_record_filter(self, category):
         self.record_filter = category
-        self.render_records()
-        self.history.Scroll(0, 0)
+        self.render_records(reset_scroll=True)
 
-    def render_records(self):
+    def render_records(self, *, reset_scroll=False):
         self.clear_log_button.Enable(bool(self.clearable_records()))
         host = self.history
+        page = host.GetParent()
         dip = self.FromDIP
         self.record_width = host.ClientSize.width
+        card_width = min(dip(760), max(dip(300), self.record_width - dip(28)))
         layout = self.history_rows
-        host.Freeze()
+        # The filter strip and list are siblings. When the second row appears,
+        # Windows must repaint the strip of background formerly under card 1.
+        page.Freeze()
         try:
+            if reset_scroll:
+                host.Scroll(0, 0)
             layout.Clear(True)
             self.task_record_labels = []
             for outcome, choice in self.log_buttons.items():
                 choice.set_selected(outcome == self.log_result)
             selected = self.record_filter
+            for key, button in self.step_filters.items():
+                button.set_selected(key == self.connection_log_filter)
+            self.log_steps.Show(selected == "连接与配对")
+            page.Layout()
             for category, button in self.record_filters.items():
                 active = category == selected
                 button.SetBackgroundColour("#E4E9FF" if active else "#F3F3F4")
@@ -5322,6 +6302,9 @@ class Assistant(wx.Frame):
             visible = []
             for entry in self.entries:
                 if selected != "全部" and selected != self.record_category(entry):
+                    continue
+                if (selected == "连接与配对" and self.connection_log_filter
+                        and self.connection_log_filter not in device_flow.log_steps(entry["events"])):
                     continue
                 contents = self.task_record_contents(entry)
                 if self.log_result is None or contents[3] == self.log_result:
@@ -5339,47 +6322,94 @@ class Assistant(wx.Frame):
                 card = RoundedSurface(host, 12, border="#E6E6E6")
                 name, date, details, state, started = contents
                 row = wx.BoxSizer(wx.HORIZONTAL)
-                glyph, color = {"running": ("clock", "#087BFF"), "succeeded": ("checkmark.circle", "#34C759"),
+                glyph, color = {"recorded": ("clock", "#727278"), "running": ("clock", "#087BFF"), "succeeded": ("checkmark.circle", "#34C759"),
                                 "failed": ("exclamationmark.circle", "#FF3B30"),
                                 "cancelled": ("exclamationmark.circle", "#727278")}[state]
                 mark = icon_bitmap(dip(ROW_ICON_SIZE), GLYPHS[glyph], stroke=color)
-                row.Add(wx.StaticBitmap(card, bitmap=mark), 0, wx.RIGHT, dip(12))
                 body = wx.BoxSizer(wx.VERTICAL)
-                application = self.saved_application(entry)
+                category = self.record_category(entry)
+                application = self.saved_application(entry) if category == "应用管理" else None
                 heading = (application["name"] or application["package"]) if application else name
-                if application:
-                    icon = self.application_bitmap(application["icon"], dip(40))
+                icon = self.application_bitmap(application["icon"], dip(40), fallback=False) if application else None
+                if icon:
                     art = wx.StaticBitmap(card, bitmap=icon)
-                    if not application["icon"]:
-                        art.SetName("未取得应用图标")
-                    row.Add(art, 0, wx.RIGHT, dip(10))
-                summary = (f"{name} · {date}" if application else date)
+                    art.SetName(heading)
+                    row.Add(art, 0, wx.RIGHT, dip(12))
+                row.Add(wx.StaticBitmap(card, bitmap=mark), 0, wx.RIGHT, dip(12))
                 structured = isinstance(entry, dict) and entry.get("events")
-                metadata = f"{summary}   {details[0]}" if structured else summary
-                lines = [heading, metadata]
+                connection = bool(structured and category in ("连接与配对", "头显日志"))
+                lines = [heading]
                 if application:
-                    lines.append(application["package"])
-                lines.extend(details[1:] if structured else details)
+                    if heading != application["package"]:
+                        lines.append(application["package"])
+                    if name != application["package"]:
+                        lines.append(name)
+                metadata_index = len(lines)
+                if structured:
+                    task_id = structured[0]["taskId"]
+                    expanded = task_id in self.expanded_records
+                    lines.append("   ".join(filter(None, (date, details[0]))))
+                else:
+                    badge = {"succeeded": "成功", "failed": "失败", "cancelled": "已取消"}[state]
+                    lines.append(f"{category}   {badge}   {date}")
+                failure = device_flow.failure_summary(structured) if structured else ""
+                if failure:
+                    lines.append(failure)
+                if structured:
+                    arrow = icon_bitmap(dip(14), GLYPHS["chevron.down"], stroke="#0657FF")
+                    if not expanded:
+                        arrow = wx.Bitmap(arrow.ConvertToImage().Rotate90(False))
+                    disclosure = DeskButton(card, "收起详情" if expanded else "查看详情",
+                                            kind="plain", icon=arrow)
+                    disclosure.SetMinSize((-1, dip(32)))
+                    disclosure.SetForegroundColour("#0657FF")
+                    disclosure.Bind(wx.EVT_BUTTON, lambda _, tid=task_id: self.toggle_record(tid))
+                    lines.append(None)
+                if not structured or expanded:
+                    lines.extend(details[1:] if structured else details)
                 for i, text in enumerate(lines):
+                    if text is None:
+                        body.Add(disclosure, 0, wx.EXPAND | wx.TOP, dip(6))
+                        continue
                     for part in text.splitlines():
                         line = DeskLabel(card)
-                        secondary = i == 1 or part.startswith(("代码：", "建议："))
+                        secondary = 0 < i <= metadata_index or part.startswith(("代码：", "建议："))
                         line.SetForegroundColour("#727278" if secondary else "#282828")
                         line.SetFont(desk_font(11 if secondary else CONTROL_TEXT_SIZE, i == 0))
+                        if text == failure:
+                            line.SetForegroundColour("#FF3B30")
+                            line.SetFont(desk_font(12))
                         line.SetLabelText(part)
-                        line.Wrap(max(dip(240), self.record_width - dip(CONTENT_RIGHT + 28 + ROW_ICON_SIZE + 12 + (50 if application else 0))))
+                        line.Wrap(max(dip(240), card_width - dip(28 + ROW_ICON_SIZE + 12 + (52 if icon else 0))))
                         body.Add(line, 0, wx.TOP, dip(0 if i == 0 else 3 if i > 1 and secondary else 5))
-                        if i == 1 and started is not None:
-                            self.task_record_labels.append((line, started, summary))
+                        if i == metadata_index and started is not None:
+                            self.task_record_labels.append((line, started, date))
+                if structured and expanded:
+                    actions = wx.BoxSizer(wx.HORIZONTAL)
+                    def control(label, callback):
+                        button = DeskButton(card, label, kind="plain")
+                        button.SetForegroundColour("#0657FF")
+                        button.Bind(wx.EVT_BUTTON, callback)
+                        actions.Add(button, 0, wx.RIGHT, dip(6))
+                    steps = device_flow.log_steps(structured) if connection else []
+                    if steps:
+                        control("定位步骤", lambda _, key=steps[-1]: self.locate_connection(key))
+                        if state == "failed":
+                            control("重新检测", lambda _, key=steps[-1]: self.retry_connection(key))
+                    control("复制诊断信息", lambda _, rows=structured:
+                            self.copy_text(device_flow.diagnostic_report(rows), "已复制脱敏诊断信息"))
+                    body.Add(actions)
                 row.Add(body, 1, wx.EXPAND)
                 card.SetSizer(wx.BoxSizer(wx.VERTICAL))
                 card.GetSizer().Add(row, 1, wx.EXPAND | wx.ALL, dip(14))
-                layout.Add(card, 0, wx.EXPAND | wx.BOTTOM, dip(10))
-            host.GetParent().Layout()
+                card.SetMinSize((card_width, -1))
+                layout.Add(card, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.BOTTOM, dip(10))
             host.Layout()
             host.FitInside()
         finally:
-            host.Thaw()
+            page.Thaw()
+        if reset_scroll:
+            page.Refresh(eraseBackground=True)
         self.update_task_elapsed()
 
     def enqueue(self, paths):
@@ -5395,33 +6425,12 @@ class Assistant(wx.Frame):
             if not path.is_dir() and path.suffix.lower() not in (".apk", ".zip"):
                 self.toast("仅支持 APK、ZIP 和应用文件夹。", True)
                 continue
-            row = wx.Panel(self.rows)
-            layout = wx.BoxSizer(wx.VERTICAL)
-            line = wx.BoxSizer(wx.HORIZONTAL)
-            name = DeskLabel(row, style=wx.ST_ELLIPSIZE_MIDDLE, size=self.FromDIP((180, 28)))
-            name.SetLabelText(("原包 · " if self.original.GetValue() else "") + path.name)
-            name.SetFont(name.GetFont().Larger().Bold())
-            kind = "文件夹" if path.is_dir() else path.suffix[1:].upper()
-            badge = DeskLabel(row, label=kind, size=self.FromDIP((62, 42)),
-                                  style=wx.ALIGN_CENTER_HORIZONTAL | wx.ALIGN_CENTER_VERTICAL)
-            badge.SetBackgroundColour("#EAF3FF")
-            badge.SetForegroundColour("#0956BF")
-            line.Add(badge, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, self.FromDIP(12))
-            line.Add(name, 1, wx.ALIGN_CENTER_VERTICAL)
-            state = DeskLabel(row, label="等待安装", style=wx.ST_ELLIPSIZE_END,
-                                  size=self.FromDIP((235, 24)))
-            state.SetForegroundColour("#0652BB")
-            line.Add(state, 0, wx.ALIGN_CENTER_VERTICAL)
-            cancel = DeskButton(row, label="取消")
-            line.Add(cancel)
-            layout.Add(line, 0, wx.EXPAND)
-            bar = wx.Gauge(row, size=self.FromDIP((-1, 11)))
-            layout.Add(bar, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, self.FromDIP(12))
-            row.SetSizer(layout)
-            job = (self.token, path, Event(), row, state, bar, cancel, self.original.GetValue(), self.selected_storage(self.install_storage))
-            cancel.Bind(wx.EVT_BUTTON, lambda _, j=job: self.cancel(j))
+            row = InstallQueueRow(self.rows, path, self.original.GetValue())
+            job = (self.token, path, Event(), row, row.state, row.bar, row.cancel,
+                   self.original.GetValue(), self.selected_storage(self.install_storage))
+            row.cancel.Bind(wx.EVT_BUTTON, lambda _, j=job: self.cancel(j))
             self.queue.append(job)
-            self.install_queue_rows.Add(row, 0, wx.EXPAND | wx.BOTTOM, self.FromDIP(15))
+            self.install_queue_rows.Add(row, 0, wx.EXPAND)
             added = True
         if added:
             self.original.SetValue(False)
@@ -5435,7 +6444,7 @@ class Assistant(wx.Frame):
     def cancel(self, job):
         if job is self.active:
             job[2].set()
-            job[4].SetLabel("正在取消…")
+            job[3].set_cancelling()
             job[6].Disable()
         elif job in self.queue:
             events.Task("应用管理", "安装头显应用").finish("cancelled", "PACKAGE_CANCELLED", "排队中的安装任务已取消。")
@@ -5455,9 +6464,8 @@ class Assistant(wx.Frame):
         if not self.closing and self.active is job and not job[2].is_set():
             if value >= 78:
                 job[6].Disable()
-            job[4].SetLabelText(f"{value}%   {message}")
-            job[4].SetToolTip(message)
-            job[5].SetValue(max(0, min(100, int(value))))
+            job[3].set_progress(value, message)
+            job[3].set_active(True)
 
     def observe(self, job):
         stop = job[2]
@@ -5469,7 +6477,7 @@ class Assistant(wx.Frame):
             self.toast(message, True)
         elif self.waiting[stop].is_file():
             self.waiting.pop(stop)
-            job[4].SetLabelText("转换结果已就绪")
+            job[3].set_message("转换结果已就绪")
         else:
             wx.CallLater(2000, self.observe, job)
             return
@@ -5495,6 +6503,9 @@ class Assistant(wx.Frame):
             self.toast("原头显已断开，请重新连接后添加应用。", True)
             wx.CallAfter(self.advance)
             return
+        for item in self.queue:
+            if item is not job:
+                item[3].set_active(False)
         self.active = job
         token, path, stop = job[:3]
         self.progress(job, 0, "准备安装")
@@ -5538,14 +6549,11 @@ class Assistant(wx.Frame):
         page.SetBackgroundColour("#FFFFFF")
         body = page.GetSizer()
         nav = wx.BoxSizer(wx.HORIZONTAL)
-        self.file_up = DeskButton(page, "返回上一级", kind="circle",
-                                  icon=icon_bitmap(dip(ACTION_ICON_SIZE), action_style("返回")[0]))
+        self.file_up = DeskButton(page, "返回上一级", kind="circle")
         self.file_up.icon_only = True
         self.file_up.SetToolTip("返回上一级")
-        self.file_reload = DeskButton(page, label="刷新", kind="circle",
-                                      icon=icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["arrow.clockwise"], stroke="#394255"))
+        self.file_reload = DeskButton(page, label="刷新", kind="circle")
         self.file_reload.SetToolTip("刷新")
-        self.file_reload.disabled_icon = icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["arrow.clockwise"], stroke="#A5A5A8")
         self.file_up.Bind(wx.EVT_BUTTON, lambda _: self.load_files(self.file_path.rpartition("/")[0], notify=True))
         self.file_reload.Bind(wx.EVT_BUTTON, lambda _: self.load_files(self.file_path, notify=True))
         self.file_location = DeskLabel(page, label="内部存储", style=wx.ST_ELLIPSIZE_MIDDLE | wx.ST_NO_AUTORESIZE)
@@ -6285,7 +7293,7 @@ class Assistant(wx.Frame):
                         child.Refresh()
 
     @staticmethod
-    def application_bitmap(icon, side):
+    def application_bitmap(icon, side, *, fallback=True):
         if icon:
             try:
                 with wx.LogNull():
@@ -6294,7 +7302,8 @@ class Assistant(wx.Frame):
                     return app_icon_bitmap(image, side)
             except (ValueError, wx.wxAssertionError):
                 pass
-        return wx.ArtProvider.GetBitmap(wx.ART_EXECUTABLE_FILE, wx.ART_OTHER, (side, side))
+        if fallback:
+            return wx.ArtProvider.GetBitmap(wx.ART_EXECUTABLE_FILE, wx.ART_OTHER, (side, side))
 
     def render_apps(self, listing=None, *, preserve_scroll=False):
         if listing is None:
@@ -6624,7 +7633,13 @@ class Assistant(wx.Frame):
         notice = wx.PopupWindow(owner, flags=wx.BORDER_NONE)
         notice.SetBackgroundStyle(wx.BG_STYLE_PAINT)
         notice.Bind(wx.EVT_PAINT, self.paint_notice)
+        notice.Bind(wx.EVT_LEFT_UP, self.notice_clicked)
         return notice
+
+    def notice_clicked(self, event):
+        self.hide_notice(None)
+        if self.notice_style == self.notice_styles["error"]:
+            self.show_page(HISTORY_PAGE)
 
     def paint_notice(self, event):
         notice = event.GetEventObject()
@@ -6662,6 +7677,8 @@ class Assistant(wx.Frame):
                     lines.append(line[start:i])
                     start, offset = i, widths[i - 1]
             lines.append(line[start:])
+        if error:
+            lines.append("查看日志")
         self.notice_lines = lines
         self.notice_line_height = max(dc.GetCharHeight(), dc.GetTextExtent("唤醒")[1])
         width = max(dc.GetTextExtent(line)[0] for line in lines) + self.FromDIP(32) + self.notice_style[2].GetWidth()
@@ -6672,13 +7689,14 @@ class Assistant(wx.Frame):
         notice.Show()
         notice.Refresh()
         notice.Update()
-        self.expiry.StartOnce(8000 if error else 4000)
+        self.expiry.StartOnce(6000 if error else 3000)
 
     def check_updates(self, *, manual=False):
         if self.closing or self.checking_update or self.updating:
             return
         self.checking_update = True
         self.check_update_button.Disable()
+        self.check_update_button.show_ring(True)
         self.check_manual = manual
         self.update_animation_start = monotonic()
         self.check_future = (self.update_worker.submit(events.execute, "更新与设置", "检查客户端更新",
@@ -6700,9 +7718,9 @@ class Assistant(wx.Frame):
             if total:
                 start, sweep = 0, min(360, round(360 * received / total))
             else:
-                start, sweep = int(elapsed * 30) % 30 * 12, 84
+                start, sweep = int(elapsed * 30) % 60 * 6, 79
             phase = int((elapsed % 1.2) * 30 / 1.2)
-            frame = update_progress_bitmap(self.FromDIP(30), start, sweep, phase)
+            frame = update_progress_bitmap(self.FromDIP(32), start, sweep, phase)
         else:
             frames = self.check_frames
             frame = frames[int(elapsed * len(frames) / 0.7) % len(frames)]
@@ -6713,6 +7731,7 @@ class Assistant(wx.Frame):
         if self.closing:
             return
         self.checking_update = False
+        self.check_update_button.show_ring(False)
         self.check_update_button.Enable()
         self.available_update = None
         error = ""
@@ -6723,10 +7742,9 @@ class Assistant(wx.Frame):
         except Exception:
             error = "无法检测更新，请稍后重试。"
         available = self.available_update
-        self.release_notes.SetValue(updater.release_notes(self.current_version, available))
+        self.release_notes.update_notes(available)
         action = f"更新至 v{available.version}" if available else "检测更新"
-        self.update_badge.SetLabel(" " + action + " ")
-        self.update_badge.Show(bool(available))
+        self.update_badge.display(action if available else "")
         icon = self.install_icon if available else self.check_frames[0]
         self.check_update_button.SetBitmap(icon)
         self.check_update_button.SetBitmapDisabled(icon)
@@ -6780,12 +7798,14 @@ class Assistant(wx.Frame):
             self.toast("正在检测 overport 更新…", info=True)
             action = check_overport_update
         self.overport_button.Disable()
+        self.overport_button.show_ring(True)
         future = self.update_worker.submit(events.execute, "更新与设置", "更新 overport", action)
         future.add_done_callback(lambda f: wx.CallAfter(self.finish_overport_update, f, bool(available)))
 
     def finish_overport_update(self, future, downloading):
         if self.closing:
             return
+        self.overport_button.show_ring(False)
         self.overport_button.Enable()
         try:
             result = future.result()
@@ -6798,6 +7818,7 @@ class Assistant(wx.Frame):
             return
         if downloading:
             self.overport_update = None
+            self.overport_badge.display("")
             self.overport_button.SetBitmap(self.check_frames[0])
             self.overport_button.SetName("检测 overport 更新")
             self.overport_button.SetToolTip("检测 overport 更新")
@@ -6807,6 +7828,7 @@ class Assistant(wx.Frame):
         self.overport_version.SetLabel(version or "未检测到版本")
         available = self.overport_update
         action = f"下载 overport {available.version}" if available else "检测 overport 更新"
+        self.overport_badge.display(f"更新至 {available.version}" if available else "")
         self.overport_button.SetBitmap(self.install_icon if available else self.check_frames[0])
         self.overport_button.SetName(action)
         self.overport_button.SetToolTip(action)
@@ -6923,8 +7945,8 @@ class Assistant(wx.Frame):
 
     def toggle_wireless_details(self, event):
         self.wifi_expanded = expanded = not self.wifi_expanded
-        self.wifi_more.SetLabel("收起" if expanded else "更多")
-        self.wifi_more.SetName("收起无线调试详情" if expanded else "展开无线调试详情")
+        self.wifi_more.SetLabel("收起高级操作" if expanded else "更多操作")
+        self.wifi_more.SetName("收起高级操作" if expanded else "展开高级操作")
         self.wifi_from = self.wifi_fraction
         self.wifi_started = monotonic()
         self.wifi_timer.Start(16)
@@ -6940,27 +7962,317 @@ class Assistant(wx.Frame):
         self.wifi_clip.SetMinSize((1, height))
         self.wifi_clip.Show(height > 0)
         self.device_scroller.Layout()
-        self.device_scroller.FitInside()
+        if t == 1 and self.wifi_expanded:
+            self.device_scroller.Scroll(0, self.device_scroller.scroll_metrics()[2])
+
+    def show_page(self, index):
+        self.show_from_tray()
+        self.select(index)
+
+    def locate_connection(self, key):
+        self.show_page(DEVICE_PAGE)
+        if key == "assistant":
+            if not self.wifi_expanded:
+                self.toggle_wireless_details(None)
+            wx.CallLater(220, self.scroll_to_assistant)
+            return
+        key = "connect" if key == "wifi" else key
+        if key in self.step_help:
+            self.expanded_steps.add(key)
+            self.render_device_flow()
+            button = self.step_help[key]
+            button.SetFocus()
+            x, y = self.device_scroller.CalcUnscrolledPosition(button.GetPosition())
+            self.device_scroller.Scroll(0, max(0, y // self.FromDIP(12) - 1))
+
+    def scroll_to_assistant(self):
+        if self and not self.closing and self.wifi_expanded and self.book.GetSelection() == DEVICE_PAGE:
+            self.wifi_more.SetFocus()
+            self.device_scroller.Scroll(0, self.device_scroller.scroll_metrics()[2])
+
+    def tray_action(self, key, snapshot=None):
+        self.show_from_tray()
+        current = self.compute_device_flow()
+        if self.direct_busy or current["busy"] or self.quiet_status_action or (self.pending and not self.pending_quiet_status):
+            self.toast("请等待当前操作完成。", info=True)
+            return
+        if snapshot and (snapshot["target"] != current["target"] or snapshot["fingerprint"] != current["fingerprint"]
+                         or not device_flow.step(current, key)["enabled"]):
+            self.toast("设备状态已变化，请重新确认。", info=True)
+            return
+        self.menu_source = True
+        try:
+            if key == "connect":
+                self.change_wifi_connection(None)
+            elif key == "auto":
+                if current["auto"]["showStop"]:
+                    self.start("auto-off")
+                else:
+                    self.start_auto_reconnect()
+            elif self.pending:
+                self.quiet_status_action = lambda: self.tray_action("status")
+            else:
+                self.start()
+            if self.quiet_status_action:
+                deferred = self.quiet_status_action
+                def from_menu():
+                    self.menu_source = True
+                    try:
+                        deferred()
+                    finally:
+                        self.menu_source = False
+                self.quiet_status_action = from_menu
+        finally:
+            self.menu_source = False
+
+    def copy_paired_identity(self, event):
+        text = self.paired_device_label.GetName()
+        if not text:
+            return
+        self.copy_text(text, "设备信息已复制")
+
+    def copy_text(self, text, message):
+        copied = False
+        if wx.TheClipboard.Open():
+            try:
+                copied = wx.TheClipboard.SetData(wx.TextDataObject(text))
+            finally:
+                wx.TheClipboard.Close()
+        self.toast(message if copied else "复制失败，请重试。", not copied)
+
+    def refresh_assistant_details(self, view):
+        version = device_flow.companion_version(self.auto_status, self.direct_state)
+        text = "版本 " + version if version else "版本未知"
+        self.assistant_version.SetLabelText(text)
+        self.assistant_version.SetToolTip(text)
+        expanded = "assistant" in self.expanded_steps
+        help_button = self.step_help["assistant"]
+        help_button.SetName("头显助手连接说明，" + ("已展开" if expanded else "已收起"))
+        help_button.SetToolTip("收起说明" if expanded else "展开说明")
+        contacted = self.verified_assistant_at if view["pair"]["hasPairing"] else ""
+        self.assistant_contact.SetLabel(f"最近通信　{contacted or '未知'}")
+        self.assistant_comparison.SetLabel(
+            f"客户端版本　{self.current_version}　　头显助手版本　{version or '未知'}")
+        if "assistant" not in self.help_motion:
+            self.assistant_comparison.Show(expanded)
+            self.assistant_contact.Show(expanded)
+            self.assistant_info.Show(expanded)
+            self.assistant_info.SetMinSize((1, self.assistant_info.Sizer.MinSize.height))
+            self.fit_assistant_details()
+
+    def refresh_assistant_button(self, view):
+        token = companion_check_token(self.auto_status)
+        paired = view["pair"]["hasPairing"] and not view["pair"]["repair"]
+        if not paired or token != self.assistant_update_token:
+            self.assistant_update_token = None
+        available = bool(self.assistant_update_token)
+        button = self.check_assistant
+        button.Enable(bool(token and paired and not view["busy"] and not self.pending
+                           and not self.assistant_action))
+        if self.assistant_action:
+            name = "正在更新头显助手" if self.assistant_action == "update-companion" else "正在检查头显助手"
+        else:
+            name = "更新头显助手" if available else "检查助手更新"
+            icon = self.install_icon if available else self.check_frames[0]
+            button.SetBitmap(icon)
+            button.SetBitmapDisabled(icon)
+        button.SetName(name)
+        button.SetToolTip(name)
+
+    def spin_assistant(self, event):
+        if self.closing or not self.assistant_action:
+            self.assistant_timer.Stop()
+            return
+        elapsed = monotonic() - self.assistant_started
+        if self.assistant_action == "update-companion":
+            frame = update_progress_bitmap(self.FromDIP(32), int(elapsed * 30) % 60 * 6, 79,
+                                           int((elapsed % 1.2) * 30 / 1.2))
+        else:
+            frames = self.check_frames
+            frame = frames[int(elapsed * len(frames) / 0.7) % len(frames)]
+        self.check_assistant.SetBitmapDisabled(frame)
+
+    def recheck_assistant(self, event):
+        view = self.compute_device_flow()
+        token = companion_check_token(self.auto_status)
+        if (self.pending or self.direct_busy or self.assistant_action or view["busy"] or self.file_drag
+                or self.file_picker_open or self.cleanup.busy or self.reconnect_prompt_open):
+            self.toast("请等待当前操作完成。", info=True)
+            return
+        if not token or not view["pair"]["hasPairing"] or view["pair"]["repair"]:
+            self.toast("请先连接已配对的头显。", True)
+            return
+        mode = "update-companion" if token == self.assistant_update_token else "check-companion"
+        self.start(mode, quiet=True, auto_token=token)
+
+    def complete_assistant_action(self, future, token):
+        delay = 0.7 - (monotonic() - self.assistant_started)
+        if not self.closing and delay > 0:
+            wx.CallLater(max(1, int(delay * 1000)), self.complete_assistant_action, future, token)
+            return
+        self.assistant_timer.Stop()
+        self.check_assistant.show_ring(False)
+        action, self.assistant_action = self.assistant_action, ""
+        self.finish(future, True, token, "" if action == "repair-companion" else action)
+
+    def assistant_result(self, mode, token, message, failed):
+        updating = mode == "update-companion"
+        if failed:
+            return ("更新头显助手失败，" if updating else "检查头显助手失败，") + (message or "请重试。"), True
+        if token != companion_check_token(self.auto_status) or self.auto_status.get("wifiPairingRevoked"):
+            self.assistant_update_token = None
+            return "头显连接已变化，请重新检查助手更新。", True
+        if updating:
+            self.assistant_update_token = None
+            return message or "头显助手更新完成。", False
+        self.assistant_update_token = token if message == "available" else None
+        return {
+            "current": ("头显助手版本与当前客户端版本一致", False),
+            "available": ("发现新版头显助手，请点击上箭头更新。", False),
+            "newer": ("头显助手版本更高，请升级电脑客户端。", False),
+            "missing": ("未找到头显助手，请连接 USB 并重新配对。", True),
+        }.get(message, ("未能识别头显助手版本，请重新检查。", True))
+
+    def toggle_step_help(self, key):
+        control = {"usb": self.usb_hint, "pair": self.direct_pair_hint,
+                   "wireless": self.headset_wifi_guidance,
+                   "connect": self.wifi_connect_hint, "auto": self.auto_hint,
+                   "assistant": self.assistant_info}[key]
+        start = control.Size.height if control.IsShown() else 0
+        previous = getattr(control, "text", "")
+        interrupted = self.help_motion.pop(key, None)
+        if interrupted and interrupted[1] == interrupted[2]:
+            for label in control.Children:
+                label.SetForegroundColour("#747478")
+        self.expanded_steps.symmetric_difference_update({key})
+        self.render_device_flow()
+        end = control.MinSize.height if control.IsShown() else 0
+        if not (start or end):
+            return
+        if key == "assistant":
+            self.assistant_contact.Show()
+            self.assistant_comparison.Show()
+        elif key not in self.expanded_steps and previous:
+            control.SetLabel(previous)
+        control.Show()
+        self.help_motion[key] = (control, start, end, monotonic(), 0.0)
+        self.help_timer.Start(16)
+        self.animate_help(None)
+
+    def fit_assistant_details(self):
+        if self.wifi_expanded and self.wifi_fraction == 1:
+            height = self.wifi_details.Sizer.MinSize.height
+            self.wifi_clip.SetMinSize((1, height))
+
+    def animate_help(self, event):
+        finished = False
+        reveal_bottom = "assistant" in self.help_motion and "assistant" in self.expanded_steps
+        now = monotonic()
+        for key, (control, start, end, last, progress) in list(self.help_motion.items()):
+            # Keep intermediate frames when the event loop stalls during a resize.
+            t = min(1.0, progress + min(0.25, (now - last) / 0.16))
+            self.help_motion[key] = (control, start, end, now, t)
+            fraction = t * t * (3 - 2 * t)
+            control.SetMinSize((1, round(start + (end - start) * fraction)))
+            if start == end:
+                for label in control.Children:
+                    label.SetForegroundColour(wx.Colour(*(round(255 - (255 - channel) * fraction)
+                                                          for channel in (116, 116, 120))))
+                    label.Refresh()
+            if t == 1:
+                del self.help_motion[key]
+                if key != "assistant":
+                    control.layout_key = None
+                finished = True
+        if not self.help_motion:
+            self.help_timer.Stop()
+        if finished:
+            self.render_device_flow()
+        else:
+            self.fit_assistant_details()
+            self.device_scroller.Layout()
+        if reveal_bottom and self.wifi_expanded:
+            self.device_scroller.Scroll(0, self.device_scroller.scroll_metrics()[2])
 
     def device_hint(self, panel, body, text):
-        hint = DeskLabel(panel, label=text)
-        hint.SetFont(desk_font(12))
-        hint.SetForegroundColour("#747478")
-        body.Add(hint, 0, wx.EXPAND | wx.TOP, self.FromDIP(6))
+        hint = DeviceInstruction(panel, text)
+        hint.SetToolTip(text)
+        body.Add(hint, 0, wx.EXPAND | wx.LEFT, self.FromDIP(32))
         return hint
 
-    def device_connection_row(self, panel, body, label, icon, *, separator=True):
+    def fit_connection_summary(self, summary, overflow):
+        if not summary or not overflow:
+            return
+        text = summary.GetName()
+        available = summary.GetClientSize().width
+        wrap = bool(text and available > 0 and summary.GetTextExtent(text)[0] > available)
+        if wrap == overflow.IsShown() and (text, available) == getattr(overflow, "summary_key", None):
+            if wrap and summary.GetLabelText():
+                summary.SetLabelText("")
+                summary.SetName(text)
+            return
+        overflow.summary_key = (text, available)
+        summary.SetLabelText("" if wrap else text)
+        summary.SetName(text)
+        if wrap:
+            dc = wx.ClientDC(overflow)
+            dc.SetFont(overflow.GetFont())
+            width = max(self.FromDIP(180), self.device_scroller.ClientSize.width - self.FromDIP(66))
+            value = wordwrap(text, width, dc)
+            overflow.SetLabelText(value)
+            overflow.SetMinSize((1, self.FromDIP(18) * len(value.splitlines())))
+        overflow.Show(wrap)
+        self.device_scroller.Layout()
+
+    def add_step_help(self, panel, row, key, title):
+        dip = self.FromDIP
+        help_icon = icon_bitmap(dip(15), GLYPHS["questionmark.circle"], stroke="#0674F9", weight=1.7)
+        button = DeskButton(panel, label=title + "说明", kind="plain", size=dip((22, 22)), icon=help_icon)
+        button.icon_only = button.pill = True
+        button.Bind(wx.EVT_BUTTON, lambda event: self.toggle_step_help(key))
+        self.step_help[key] = button
+        row.Add(button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10))
+
+    def device_connection_row(self, panel, body, key, icon, *, separator=True):
         dip = self.FromDIP
         row = wx.BoxSizer(wx.HORIZONTAL)
+        step = device_flow.step(self.device_flow_view, key)
+        badge = self.step_badges[key] = DeviceStepBadge(panel, step)
+        row.Add(badge, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(10))
         row.Add(wx.StaticBitmap(panel, bitmap=icon), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, dip(8))
-        title = DeskLabel(panel, label=label)
+        title = DeskLabel(panel, label=step["title"])
         title.SetFont(desk_font(13))
         title.SetForegroundColour("#282828")
-        row.Add(title, 1, wx.ALIGN_CENTER_VERTICAL)
+        row.Add(title, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.add_step_help(panel, row, key, step["title"])
+        if key == "pair":
+            summary = DeskLabel(panel, label="", style=wx.ST_ELLIPSIZE_MIDDLE | wx.ST_NO_AUTORESIZE)
+            summary.SetMinSize(dip((1, 20)))
+            summary.SetFont(desk_font(12))
+            summary.SetForegroundColour("#737378")
+            self.paired_device_label = summary
+            summary.Bind(wx.EVT_LEFT_UP, self.copy_paired_identity)
+            bind_hand_cursor(summary)
+            row.Add(summary, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, dip(10))
+        else:
+            row.AddStretchSpacer()
         if separator:
-            body.Add(divider(panel), 0, wx.EXPAND | wx.TOP, dip(16))
+            body.Add(divider(panel), 0, wx.EXPAND | wx.TOP, dip(12))
         row.SetMinSize(dip((-1, CONTROL_HEIGHT)))
-        body.Add(row, 0, wx.EXPAND | wx.TOP, dip(8 if label == "USB 调试" else 16))
+        body.Add(row, 0, wx.EXPAND | wx.TOP, dip(12))
+        if key == "pair":
+            overflow = DeskLabel(panel, label="", style=wx.ST_NO_AUTORESIZE)
+            overflow.SetFont(desk_font(12))
+            overflow.SetForegroundColour("#737378")
+            overflow.Hide()
+            body.Add(overflow, 0, wx.EXPAND | wx.LEFT, dip(32))
+            overflow.Bind(wx.EVT_LEFT_UP, self.copy_paired_identity)
+            bind_hand_cursor(overflow)
+            def resize_summary(event):
+                event.Skip()
+                wx.CallAfter(self.fit_connection_summary, summary, overflow)
+            summary.Bind(wx.EVT_SIZE, resize_summary)
+            summary.overflow = overflow
         return row
 
     def direct_row_setup(self, panel, body, icon):
@@ -6974,19 +8286,27 @@ class Assistant(wx.Frame):
         self.direct_pool = ThreadPoolExecutor(max_workers=1)
         self.direct_busy = False
         self.direct_status_pending = False
+        self.direct_pair_token = None
+        self.pair_refresh_attempts = 0
         self.direct_state = {}
-        line = self.device_connection_row(panel, body, "电脑与头显配对", icon)
+        line = self.device_connection_row(panel, body, "pair", icon)
         self.direct_pair_label = DeviceStatusLabel(panel, label="检测中")
         line.Add(self.direct_pair_label, 0, wx.ALIGN_CENTER_VERTICAL)
-        self.direct_pair = DeskButton(panel, "USB 配对", kind="compact")
+        self.direct_pair = DeskButton(panel, "配对", kind="compact")
         self.direct_forget = DeskButton(panel, "解除配对", kind="compact")
         for button, callback in [(self.direct_pair, self.pair_direct), (self.direct_forget, self.forget_direct)]:
-            line.Add(button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
+            line.Add(button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10))
             button.Bind(wx.EVT_BUTTON, callback)
             button.Disable()
         self.direct_forget.Hide()
-        self.direct_pair_hint = self.device_hint(panel, body, "请连接 USB 以核验配对。")
-        self.direct_pair_hint.Hide()
+        self.cancel_pair = DeskButton(panel, "取消请求", kind="compact")
+        self.resend_pair = DeskButton(panel, "重新发送", kind="compact")
+        for button in (self.cancel_pair, self.resend_pair):
+            line.Add(button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
+            button.Bind(wx.EVT_BUTTON, self.cancel_pair_request)
+            button.Hide()
+        self.direct_pair_hint = self.device_hint(
+            panel, body, device_flow.hint(device_flow.describe({}), "pair"))
         self.direct_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.refresh_shared_status, self.direct_timer)
         self.direct_timer.Start(3000)
@@ -7016,6 +8336,15 @@ class Assistant(wx.Frame):
     def refresh_shared_status(self, event):
         self.direct_request("status")
 
+    def cancel_pair_request(self, event):
+        state = self.direct_state
+        token = state.get("headsetToken")
+        if self.direct_busy or not state.get("awaitingConfirmation") or not state.get("pairingGeneration"):
+            return
+        self.pending_resend = token if event.GetEventObject() is self.resend_pair else None
+        self.setup_pair_token = None
+        self.direct_request("pair-cancel", pairingGeneration=state["pairingGeneration"])
+
     def direct_request(self, op, *, expected_pairing=None, **args):
         if self.closing or self.direct_busy:
             return
@@ -7029,11 +8358,18 @@ class Assistant(wx.Frame):
             args["wifiVerificationPending"] = bool(state.get("wifiVerificationPending"))
             args["wirelessToken"] = (state.get("token") or "") if state.get("online") else ""
         else:
+            if ((self.device_flow_operation and self.device_flow_operation != "pair") or
+                    (self.quiet_status_action is not None and self.pending and self.pending_quiet_status is True)):
+                self.toast("请等待当前操作完成。", info=True)
+                return
             self.direct_busy = True
-            self.set_connection_loading(self.direct_pair if op == "pair" else self.direct_forget, True)
-            self.toast("正在配对…" if op == "pair" else "正在解除配对…", info=True)
-            self.direct_pair.Disable()
-            self.direct_forget.Disable()
+            self.device_flow_operation = op
+            if op == "pair":
+                self.direct_pair_token = args.get("token")
+            self.render_device_flow()
+            self.direct_action_button = (self.direct_pair if op == "pair" else self.cancel_pair if op == "pair-cancel"
+                                         else self.direct_forget)
+            self.set_connection_loading(self.direct_action_button, True)
 
         def perform():
             if expected_pairing is not None:
@@ -7059,15 +8395,52 @@ class Assistant(wx.Frame):
             self.direct_status_pending = False
             if self.direct_busy:
                 return
+            if self.device_flow_operation in ("pair", "pair-cancel", "unpair", "unpair-local"):
+                self.device_flow_operation = ""
         else:
             self.direct_busy = False
+            if not (op == "pair" and result.get("ok")):
+                self.device_flow_operation = ""
             if op != "pair" or not result.get("ok"):
-                self.set_connection_loading(self.direct_pair if op == "pair" else self.direct_forget, False)
+                self.set_connection_loading(self.direct_pair if op == "pair" else self.direct_action_button, False)
         if self.closing:
             return
+        if (not result.get("ok") and op == "pair"
+                and result.get("errorCode") == "PAIR_OTHER_COMPUTER_BOUND"):
+            token = self.direct_pair_token
+            self.direct_pair_token = None
+            status = self.auto_status
+            if (token and status.get("autoToken") == token and status.get("autoAvailable")):
+                self.direct_timer.Stop()
+                try:
+                    with wx.MessageDialog(
+                        self,
+                        "这台头显已绑定另一台电脑。\n\n继续会解除上一台电脑的配对，再与这台电脑配对。"
+                        "上一台电脑将失去访问权限，头显文件会保留。",
+                        "解除上一台电脑并配对？",
+                        wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+                    ) as dialog:
+                        dialog.SetYesNoLabels("解除并配对", "取消")
+                        confirmed = dialog.ShowModal() == wx.ID_YES
+                finally:
+                    self.direct_timer.Start(3000)
+                if confirmed:
+                    self.direct_request("pair", token=token, replaceExisting=True)
+                else:
+                    self.setup_pair_token = None
+                    self.pair_refresh_attempts = 0
+                    self.render_device_flow()
+                return
         if op == "status":
             old = self.direct_state
-            self.direct_state = result["data"] if result["ok"] else {}
+            if result["ok"]:
+                self.direct_state = result["data"]
+                if self.direct_state.get("online"):
+                    self.verified_assistant_at = strftime("%Y年%m月%d日 %H:%M:%S")
+                elif old.get("headsetToken") != self.direct_state.get("headsetToken"):
+                    self.verified_assistant_at = ""
+            elif old.get("online"):
+                self.direct_state = dict(old, online=False, wirelessReady=False)
             self.set_connection_loading(self.direct_pair, bool(self.direct_state.get("awaitingConfirmation")))
             if (result["ok"] and old.get("awaitingConfirmation") and not self.direct_state.get("awaitingConfirmation")
                     and not (self.direct_state.get("online") or self.direct_state.get("usbPairingVerified"))
@@ -7087,29 +8460,264 @@ class Assistant(wx.Frame):
         if not result["ok"]:
             if op == "pair":
                 self.setup_pair_token = None
-            self.toast(result["error"], True)
+                self.direct_pair_token = None
+                self.pair_refresh_attempts = 0
+            if op == "pair-cancel":
+                self.pending_resend = None
+            if op != "status":
+                self.toast(result.get("error", "头显助手操作失败，请重试。"), True)
         elif op != "status":
-            if op == "unpair":
+            if op == "pair":
+                self.direct_pair_token = None
+                self.pair_refresh_attempts = 2
+            if op in ("unpair", "unpair-local"):
                 self.direct_state = {}
+                self.verified_assistant_at = ""
+                self.pair_refresh_attempts = 0
+                self.setup_pair_token = None
+                self.reconnect_requested = None
+                self.auto_status = dict(self.auto_status, online=False, autoEnabled=False, autoPaused=False,
+                                        wirelessPrepared=False, pairingVerified=False, enrolled=False,
+                                        endpoint="", wifiPairingRevoked=True)
+                self.expanded_steps.clear()
                 self.refresh_after_unpair()
+            elif op == "pair-cancel":
+                self.direct_state = {}
+                self.pair_refresh_attempts = 0
+                token, self.pending_resend = self.pending_resend, None
+                if token and self.auto_status.get("usb") and self.auto_status.get("autoToken") == token:
+                    self.setup_pair_token = token
+                    self.direct_request("pair", token=token)
+                    return
             self.toast(result["data"])
-        self.update_direct_pair_label()
-        self.update_headset_wireless_hint()
-        self.device_scroller.Layout()
-        self.device_scroller.FitInside()
-        if op in ("pair", "unpair"):
+        self.render_device_flow()
+        pairing_confirmed = bool(self.direct_state.get("paired")
+                                 and self.direct_state.get("headsetToken") == self.setup_pair_token)
+        if pairing_confirmed:
+            self.pair_refresh_attempts = 0
+        elif op == "status":
+            attempts = getattr(self, "pair_refresh_attempts", 0)
+            if isinstance(attempts, int) and attempts > 0:
+                self.pair_refresh_attempts = attempts - 1
+            if isinstance(attempts, int) and attempts > 1:
+                self.direct_request("status")
+                return
+        if op in ("pair", "pair-cancel", "unpair", "unpair-local"):
             self.direct_request("status")
         elif result["ok"]:
             self.finish_setup_pair()
             self.maybe_offer_first_setup()
 
+    def is_paired(self):
+        return bool(self.compute_device_flow()["pair"]["verified"])
+
+    def is_wireless_prepared(self):
+        return bool(self.compute_device_flow()["pair"]["prepared"])
+
+    def compute_device_flow(self, operation=None):
+        current = (getattr(self, "device_flow_operation", "")
+                   if operation is None else operation)
+        return device_flow.describe(
+            getattr(self, "auto_status", {}),
+            direct=getattr(self, "direct_state", {}),
+            needs_repair=self.current_pairing_needs_repair(),
+            operation=current,
+            checking_companion=bool(getattr(self, "checking_companion", False)),
+            companion_failed=bool(getattr(self, "companion_check_failed", False)),
+        )
+
+    def choose_usb_headset(self, event):
+        choices = device_flow.usb_choices(self.auto_status)
+        if len(choices) < 2:
+            self.toast("可选头显已变化，请刷新后重试。", True)
+            return
+        menu = wx.Menu()
+        try:
+            tokens = {}
+            for token, identity in choices.items():
+                label = "  ·  ".join(identity.values()).replace("&", "&&")
+                item = menu.Append(wx.ID_ANY, label)
+                tokens[item.GetId()] = token
+            selected = tokens.get(self.usb_picker.GetPopupMenuSelectionFromUser(
+                menu, (0, self.usb_picker.GetSize().height)))
+        finally:
+            menu.Destroy()
+        if selected:
+            self.start("select-usb", auto_token=selected)
+
+    def render_device_flow(self):
+        if not hasattr(self, "direct_pair_label"):
+            return
+        view = self.compute_device_flow()
+        self.device_flow_view = view
+        target = view["target"] or self.direct_state.get("headsetToken")
+        if target and target != self.connection_target:
+            self.expanded_steps.clear()
+            self.connection_target = target
+        steps = {item["id"]: item for item in view["steps"]}
+        for key, badge in self.step_badges.items():
+            badge.set_active(steps[key]["active"])
+        state = self.auto_status
+
+        identity = state.get("deviceIdentity")
+        token = state.get("autoToken") or state.get("token")
+        if state.get("wifiPairingRevoked") or self.direct_state.get("paired") is False:
+            self.saved_identity_token = self.saved_identity = None
+        elif token and identity:
+            self.saved_identity_token, self.saved_identity = token, dict(identity)
+        offline = bool(not identity and self.saved_identity and self.direct_state.get("paired")
+                       and self.direct_state.get("headsetToken") == self.saved_identity_token
+                       and (not token or token == self.saved_identity_token))
+        self.identity_last_read.Show(offline)
+        values = device_flow.identity_values(self.saved_identity if offline else identity)
+        for key, label in device_flow.IDENTITY_FIELDS:
+            field = self.identity_values[key]
+            field.SetLabelText(values[key])
+            field.SetName(f"{label} {values[key]}")
+            field.SetToolTip(values[key])
+        self.usb_retry.Show(steps["usb"]["label"] in ("无法唯一确认设备", "头显离线", "身份冲突", "不支持", "无法核验"))
+        self.usb_retry.Enable(not view["busy"] and not self.pending)
+        self.usb_picker.Show(len(device_flow.usb_choices(state)) > 1)
+        self.usb_picker.Enable(not view["busy"] and not view["pair"]["awaiting"]
+                               and not self.direct_busy and not self.quiet_status_action)
+
+        def show_hint(control, step):
+            key = step["id"]
+            expanded = key in self.expanded_steps
+            button = self.step_help[key]
+            button.SetName(step["title"] + "说明，" + ("已展开" if expanded else "已收起"))
+            button.SetToolTip("收起说明" if expanded else "展开说明")
+            if key in self.help_motion:
+                return
+            text = step["hint"] if expanded else step["brief"]
+            if expanded:
+                verified = self.last_verified
+                if verified:
+                    text += f"\n核验：{verified}"
+            control.SetLabel(text)
+            control.SetToolTip(text)
+            control.Show(bool(text))
+
+        usb = steps["usb"]
+        self.usb_status.SetLabel(usb["label"])
+        self.usb_status.SetToolTip(usb["detail"] or usb["label"])
+        self.usb_debug_status.SetLabel(usb.get("usbDebuggingStatus", ""))
+        self.usb_debug_status.SetToolTip(usb["usbDebuggingStatus"])
+        self.usb_badge.SetLabel({"USB 调试尚未授权": "待授权", "待选择头显": "待选择",
+                                 "无法唯一确认设备": "身份待核验"}.get(usb["label"], usb["label"]))
+        self.usb_badge.SetToolTip(usb["label"])
+        show_hint(self.usb_hint, usb)
+        pair = steps["pair"]
+        pair_hint = pair["label"]
+        paired_label = (self.direct_state.get("pairedDeviceLabel") or "") if view["pair"]["hasPairing"] else ""
+        self.paired_device_label.SetLabelText(paired_label)
+        self.paired_device_label.SetToolTip(paired_label)
+        self.paired_device_label.SetName(paired_label)
+        self.direct_pair_label.SetLabel(pair["label"])
+        self.direct_pair_label.SetToolTip(pair["detail"] or pair["label"])
+        self.pair_badge.SetLabel({"已配对，待准备": "待准备", "配对已失效": "已失效"}.get(pair["label"], pair["label"]))
+        self.pair_badge.SetToolTip(pair_hint)
+        assistant_label = view["pair"]["assistant"]
+        self.direct_badge.SetLabel(assistant_label)
+        self.direct_badge.SetToolTip(assistant_label)
+        self.assistant_status.SetLabel(assistant_label)
+        self.assistant_status.SetToolTip(assistant_label)
+        self.refresh_assistant_details(view)
+        self.refresh_assistant_button(view)
+        button = pair["button"] or "配对"
+        self.direct_pair.SetLabel(button)
+        self.direct_pair.SetToolTip(pair["detail"] or pair["desktop"])
+        self.direct_pair.Show(pair["action"] != "unpair")
+        self.direct_pair.Enable(bool(pair["enabled"]) and pair["action"] != "unpair")
+        self.direct_forget.Show(bool(view["pair"]["hasPairing"]))
+        self.direct_forget.Enable(bool(view["advanced"]["unpair"]))
+        pending_pair = view["pair"]["awaiting"]
+        self.cancel_pair.Show(pending_pair)
+        self.resend_pair.Show(pending_pair)
+        self.cancel_pair.Enable(bool(pending_pair and not self.direct_busy and self.direct_state.get("pairingGeneration")))
+        self.resend_pair.Enable(bool(self.cancel_pair.IsEnabled() and state.get("usb") and state.get("autoAvailable")))
+        show_hint(self.direct_pair_hint, pair)
+
+        wireless = steps["wireless"]
+        self.headset_wifi_status.SetLabel(wireless["label"])
+        self.headset_wifi_status.SetToolTip(wireless["label"])
+        show_hint(self.headset_wifi_guidance, wireless)
+        self.wireless_retry.Show(wireless["label"] in ("正在开启", "状态未知"))
+        self.wireless_retry.Enable(not view["busy"] and not self.pending)
+        summary = device_flow.headset_wireless_hint(state, self.direct_state)
+        self.off.Enable(bool(view["advanced"]["off"]))
+        self.off.SetToolTip(summary)
+
+        connect = steps["connect"]
+        self.wifi_status.SetLabel("取消中" if self.cancel_connect is True else connect["label"])
+        self.wifi_status.SetToolTip(connect["label"])
+        self.wifi_badge.SetLabel("已暂停" if not view["wifi"]["connected"] and state.get("autoPaused")
+                                 and state.get("autoEnabled") and not connect["loading"] else
+                                 "等待重连" if view["auto"]["retry"] and not connect["loading"] else
+                                 "未连接" if connect["label"] == "可连接" else connect["label"])
+        self.wifi_badge.SetToolTip(connect["label"])
+        show_hint(self.wifi_connect_hint, connect)
+        wifi_connected = bool(view["wifi"]["connected"])
+        wifi_show_disconnect = bool(view["wifi"].get("showDisconnect", wifi_connected))
+        primary_label = connect["button"] or ("断开连接" if wifi_connected else "连接")
+        if self.primary.GetLabel() != primary_label:
+            glyph = GLYPHS["wifi.slash" if wifi_show_disconnect else "link"]
+            colour = "#282828" if wifi_show_disconnect else "#2549F8"
+            self.primary.icon = icon_bitmap(self.FromDIP(ACTION_ICON_SIZE), glyph, stroke=colour)
+            self.primary.disabled_icon = icon_bitmap(
+                self.FromDIP(ACTION_ICON_SIZE), glyph, stroke="#A5A5A8")
+            self.primary.SetBackgroundColour("#F4F4F5" if wifi_show_disconnect else "#E4ECFF")
+            self.primary.SetForegroundColour(colour)
+        self.primary.SetLabel(primary_label)
+        self.primary.SetName(("断开" if wifi_show_disconnect else "连接") + "头显 Wi-Fi")
+        self.primary.SetToolTip(connect["desktop"])
+        self.primary.Enable(bool(connect["enabled"]))
+        self.cancel_wifi.Show(self.device_flow_operation == "connect")
+        self.cancel_wifi.Enable(bool(self.can_cancel_connect and not self.cancel_connect))
+        self.retry_now.Show(view["auto"]["retry"])
+        self.retry_now.Enable(view["auto"]["canRetry"])
+        self.retry_now.SetToolTip("重新发现并连接当前头显" if view["auto"]["canRetry"] else "等待头显开启无线调试。")
+
+        auto = steps["auto"]
+        self.auto_label.SetLabel(auto["label"])
+        self.auto_label.SetToolTip(auto["label"])
+        show_hint(self.auto_hint, auto)
+        auto_enabled = bool(view["auto"]["enabled"])
+        auto_show_stop = bool(view["auto"].get("showStop", auto_enabled))
+        self.auto_button.SetLabel("开启自动重连")
+        self.auto_button.SetName("开启自动重连")
+        self.auto_button.SetToolTip(auto["desktop"])
+        self.auto_button.Enable(bool(auto["enabled"]) and not auto_show_stop)
+        self.auto_button.Show(not auto_show_stop)
+        self.auto_stop.SetLabel("关闭自动重连")
+        self.auto_stop.SetName("关闭自动重连")
+        self.auto_stop.SetToolTip(auto["label"])
+        self.auto_stop.Enable(bool(auto["enabled"]) and auto_show_stop)
+        self.auto_stop.Show(auto_show_stop)
+
+        endpoint = state.get("endpoint")
+        self.wifi_address.SetLabel(endpoint or "未获取")
+        self.wifi_address.SetToolTip(endpoint or "未获取")
+        source = ("无线已核验" if wifi_connected else
+                  "实时读取" if state.get("live") else
+                  "上次记录" if endpoint else "等待头显")
+        if state.get("live"):
+            source += strftime("  %H:%M")
+        elif state.get("updated"):
+            source += strftime("  %m月%d日 %H:%M", localtime(state["updated"]))
+        self.address_source.SetLabel(source)
+        self.address_source.GetParent().Layout()
+        self.copy.Enable(bool(endpoint))
+        self.direct_forget.SetToolTip("同时断开本机 Wi-Fi 并关闭本机自动重连。")
+        for control in (self.primary, self.direct_pair, self.auto_button,
+                        self.auto_stop, self.off, self.direct_forget, self.cancel_pair):
+            if control in getattr(self, "connection_loading", ()):
+                control.Disable()
+        self.device_scroller.Layout()
+        self.fit_connection_summary(self.paired_device_label, self.paired_device_label.overflow)
+
     def update_headset_wireless_hint(self):
-        hint = headset_wireless_hint(self.auto_status, self.direct_state)
-        self.headset_wifi_hint.SetLabel(hint)
-        self.headset_wifi_hint.SetToolTip(hint)
-        self.wifi_status.SetToolTip(hint)
-        self.off.SetToolTip(hint)
-        self.auto_label.SetToolTip("本机自动重连设置。" + hint)
+        self.render_device_flow()
 
     def current_pairing_needs_repair(self):
         status = self.auto_status
@@ -7117,62 +8725,31 @@ class Assistant(wx.Frame):
         return bool(token and self.prefs.ReadBool("repairedHeadset/" + token, False))
 
     def update_direct_pair_label(self):
-        state = self.direct_state
-        current = self.auto_status.get("token") or self.auto_status.get("autoToken")
-        other = bool(current and state.get("headsetToken") and current != state["headsetToken"])
-        revoked = bool(self.auto_status.get("wifiPairingRevoked"))
-        awaiting = bool(state.get("awaitingConfirmation") and not other)
-        needs_repair = self.current_pairing_needs_repair()
-        paired = bool(state.get("paired") and not other and not revoked and not needs_repair and not awaiting)
-        has_pairing = bool(state.get("paired") and not other and not revoked and not awaiting)
-        if not awaiting:
-            self.direct_pair.SetLabel("核验配对" if has_pairing else "USB 配对")
-        usb = bool(self.auto_status.get("usb"))
-        self.direct_pair.Enable(bool(usb and not self.direct_busy and not self.checking_companion and not awaiting))
-        verified = (state.get("online") or (usb and state.get("usbPairingVerified"))
-                    or (current and current == state.get("headsetToken") and self.auto_status.get("pairingVerified")))
-        pending = paired and not verified
-        self.direct_pair_hint.Show(bool(pending and not usb))
-        self.direct_forget.Show(has_pairing)
-        self.direct_forget.Enable(has_pairing and not self.direct_busy)
-        if not state:
-            pair = "检测中"
-        elif other:
-            pair = "未配对"
-        elif awaiting:
-            pair = "等待确认"
-        elif needs_repair:
-            pair = "需要配对"
-        else:
-            pair = "待核验" if pending else "已配对" if paired else "未配对"
-        if self.checking_companion:
-            assistant = "检查助手"
-        elif self.companion_check_failed:
-            assistant = "检查失败"
-        elif paired:
-            assistant = "已连接" if state.get("online") else "未连接"
-        else:
-            assistant = pair
-        self.direct_badge.SetLabel(assistant)
-        self.assistant_status.SetLabel(assistant)
-        self.pair_badge.SetLabel(pair)
-        self.direct_pair_label.SetLabel(pair)
-        if self.auto_status.get("autoPending"):
-            self.auto_label.SetLabel("已开启" if pair == "已配对" else "待核验")
-        hint = (self.auto_status.get("hint") or "") if revoked else "" if other else state.get("pairingHint") or ""
-        self.direct_pair_label.SetToolTip(hint)
-        self.direct_pair.SetToolTip(hint)
-        self.assistant_status.SetToolTip(hint)
-        self.direct_badge.SetToolTip(hint)
+        self.render_device_flow()
+
+    def finish_companion_check(self, companion_token, failed):
+        self.checking_companion = False
+        current = companion_check_token(self.auto_status)
+        if companion_token:
+            self.companion_check_failed = bool(failed and (not self.auto_status or current == companion_token))
+            self.companion_retry_at = monotonic() + 30
+        if self.auto_status and current != self.checked_companion_token:
+            self.checked_companion_token = None
+            self.companion_check_failed = False
 
     def maybe_check_companion(self):
         status = self.auto_status
-        token = status.get("autoToken")
-        if (not status.get("usb") or not token or token == self.checked_companion_token
-                or self.pending or self.closing or self.file_drag or self.file_picker_open or self.cleanup.busy
+        token = companion_check_token(status)
+        # A verified USB check also covers the same headset after cable removal.
+        same = token == self.checked_companion_token and (
+            not status.get("usb") or status.get("usbSession") == getattr(self, "checked_usb_session", None))
+        retry = same and getattr(self, "companion_check_failed", False) and monotonic() >= self.companion_retry_at
+        if (not token or (same and not retry)
+                or self.pending or self.direct_busy or self.closing or self.file_drag or self.file_picker_open or self.cleanup.busy
                 or self.reconnect_prompt_open):
             return False
         self.checked_companion_token = token
+        self.checked_usb_session = status.get("usbSession")
         self.checking_companion = True
         self.companion_check_failed = False
         self.update_direct_pair_label()
@@ -7180,34 +8757,26 @@ class Assistant(wx.Frame):
         return True
 
     def maybe_offer_first_setup(self):
-        if self.login_background:
-            return
-        status = self.auto_status
-        token = status.get("autoToken")
-        if (self.closing or self.pending or self.direct_busy or self.active or self.queue or self.updating
-                or self.reconnect_prompt_open
-                or self.cleanup.busy or self.file_drag or self.file_picker_open or not self.direct_state
-                or not (status.get("autoOffer") or self.current_pairing_needs_repair())
-                or not status.get("autoAvailable") or not token or token != self.checked_companion_token
-                or token in self.auto_prompted):
-            return
-        if any(isinstance(window, wx.Dialog) and window.IsModal() for window in wx.GetTopLevelWindows()):
-            return
-        self.configure_reconnect(first=True)
+        # The five-step device page owns the explicit auto-reconnect action.
+        return
 
     def finish_setup_pair(self):
         token = self.setup_pair_token
-        if not token or self.direct_busy or self.pending or self.direct_state.get("awaitingConfirmation"):
+        if not token or self.direct_busy or self.direct_state.get("awaitingConfirmation"):
+            return
+        if self.pending:
+            if self.pending_quiet_status:
+                self.quiet_status_action = self.finish_setup_pair
             return
         self.setup_pair_token = None
         status = self.auto_status
         state = self.direct_state
+        view = self.compute_device_flow(operation="")
         if (not status.get("autoAvailable") or status.get("autoToken") != token
-                or state.get("headsetToken") != token or not state.get("paired")
-                or not (state.get("online") or state.get("usbPairingVerified"))):
+                or not device_flow.can_run(view, "prepare", token)):
             self.toast(state.get("pairingHint") or "未能确认头显配对，请重新连接 USB 后再试。", True)
             return
-        self.start("auto-on", auto_token=token)
+        self.start("prepare", auto_token=token)
 
     def companion_setup_copy(self, action):
         state = self.auto_status.get("companionState")
@@ -7220,46 +8789,116 @@ class Assistant(wx.Frame):
         return "检查并继续", "将先检查 VR LinkDesk 头显助手的状态。\n\n"
 
     def pair_direct(self, event):
-        token = self.auto_status.get("autoToken")
-        if not token or not self.auto_status.get("autoAvailable"):
-            self.toast("请用 USB 连接并授权头显，确认电脑和头显已接入同一 Wi-Fi。", info=True)
-            return
         if self.direct_busy or self.closing:
             return
-        action, setup_note = self.companion_setup_copy("核验配对" if self.direct_state.get("paired") else "配对")
+        view = self.compute_device_flow(operation="")
+        pair_step = device_flow.step(view, "pair")
+        action_name = pair_step["action"]
+        token = view["target"]
+        if (not token or not self.auto_status.get("autoAvailable")
+                or action_name not in ("pair", "prepare")
+                or not device_flow.can_run(view, action_name, token)):
+            self.toast(pair_step["desktop"] if pair_step else "请先连接 USB 后再继续。", True)
+            return
+        if action_name == "prepare":
+            action = "准备无线调试"
+            message = "将准备头显助手权限与当前 Wi-Fi 的无线调试授权。\n\n请保持 USB 连接，并确认电脑与头显已接入同一可信 Wi-Fi。"
+            title = "准备头显无线调试？"
+        else:
+            action, setup_note = self.companion_setup_copy(
+                "重新配对" if view["pair"]["repair"] else "配对")
+            message = setup_note + "如头显要求确认，请核对电脑地址后确认。"
+            title = "电脑与头显配对？"
         self.direct_timer.Stop()
         try:
-            with wx.MessageDialog(self, setup_note + "如头显要求确认，请核对电脑地址后确认。",
-                                  "电脑与头显配对？", wx.YES_NO | wx.NO_DEFAULT) as dlg:
+            with wx.MessageDialog(self, message, title,
+                                  wx.YES_NO | wx.NO_DEFAULT | wx.ICON_INFORMATION) as dlg:
                 dlg.SetYesNoLabels(action, "取消")
                 if dlg.ShowModal() == wx.ID_YES:
-                    if self.auto_status.get("autoToken") != token or not self.auto_status.get("autoAvailable"):
+                    current = self.compute_device_flow(operation="")
+                    if (self.auto_status.get("autoToken") != token
+                            or not self.auto_status.get("autoAvailable")
+                            or not device_flow.can_run(current, action_name, token)):
                         self.toast("USB 头显连接已变化，请重新连接后再配对。", True)
                     else:
-                        self.direct_request("pair", token=token)
+                        self.setup_pair_token = token
+                        if action_name == "prepare":
+                            self.finish_setup_pair()
+                        else:
+                            self.direct_request("pair", token=token)
+                else:
+                    events.Task("连接与配对", "配对电脑").finish("cancelled", "USER_CANCELLED", "已取消配对电脑。")
         finally:
             self.direct_timer.Start(3000)
 
     def forget_direct(self, event):
         if self.direct_busy or self.closing:
             return
-        state = self.direct_state
-        if not state.get("paired") or state.get("awaitingConfirmation"):
+        view = self.compute_device_flow(operation="")
+        if not view["advanced"]["unpair"]:
             return
+        state = self.direct_state
         pairing = (state.get("headsetToken") or "", state.get("host") or "")
         self.direct_timer.Stop()
         try:
-            with wx.MessageDialog(self, "将解除头显与本机的配对，并断开本机的 Wi-Fi 调试。再次使用需通过 USB 配对。",
-                                  "解除电脑与头显配对？", wx.YES_NO | wx.NO_DEFAULT) as dlg:
-                dlg.SetYesNoLabels("解除配对", "取消")
+            local = bool(state.get("pairingGeneration") and not (state.get("online") or self.auto_status.get("usb")
+                                                                 or self.auto_status.get("online")))
+            description = ("头显离线，仅移除本机记录。头显可能仍保留配对，请在头显中解除。" if local else
+                           "同时断开本机 Wi-Fi 并关闭本机自动重连。确定解除？")
+            label = "仅移除本机记录" if local else "解除配对"
+            with wx.MessageDialog(self, description, label + "？", wx.YES_NO | wx.NO_DEFAULT) as dlg:
+                dlg.SetYesNoLabels(label, "取消")
                 if dlg.ShowModal() == wx.ID_YES:
-                    connected = self.auto_status.get("token") or self.auto_status.get("autoToken")
-                    if connected and pairing[0] and connected != pairing[0]:
-                        self.toast("已连接其他头显，请重新确认后再解除配对。", True)
+                    current = self.compute_device_flow(operation="")
+                    if (not current["advanced"]["unpair"] or current["fingerprint"] != view["fingerprint"]
+                            or current["target"] != view["target"]):
+                        self.toast("头显配对状态已变化，请刷新后再操作。", True)
                     else:
-                        self.direct_request("unpair", expected_pairing=pairing)
+                        generation = state.get("pairingGeneration")
+                        self.direct_request("unpair-local" if local else "unpair", expected_pairing=pairing,
+                                            **({"pairingGeneration": generation} if generation else {}))
+                else:
+                    events.Task("连接与配对", "解除电脑配对").finish("cancelled", "USER_CANCELLED", "已取消解除电脑配对。")
         finally:
             self.direct_timer.Start(3000)
+
+    def start_auto_reconnect(self, event=None):
+        if self.closing or self.direct_busy:
+            return
+        if self.pending and self.pending_quiet_status:
+            if self.quiet_status_action is not None:
+                self.toast("已有操作等待执行。", info=True)
+                return
+            button = self.auto_button
+            self.connection_deferred_button = button
+            self.set_connection_loading(button, True)
+            self.toast("正在刷新设备状态，随后开启自动重连。", info=True)
+            previous = self.compute_device_flow()
+
+            def after_status():
+                self.connection_deferred_button = None
+                current = self.compute_device_flow(operation="")
+                current_step = device_flow.step(current, "auto")
+                token = current["target"]
+                if (previous["target"] == token and previous["fingerprint"] == current["fingerprint"]
+                        and device_flow.can_run(current, "auto-on", token)):
+                    self.start("auto-on", auto_token=token)
+                else:
+                    self.set_connection_loading(button, False)
+                    self.render_device_flow()
+                    self.toast(
+                        current_step["desktop"] if current_step
+                        else "当前无法开启自动重连。", True)
+
+            self.quiet_status_action = after_status
+            return
+        view = self.compute_device_flow(operation="")
+        auto_step = device_flow.step(view, "auto")
+        token = view["target"]
+        if not device_flow.can_run(view, "auto-on", token):
+            self.toast(auto_step["desktop"] if auto_step else "当前无法开启自动重连。", True)
+            return
+        self.start("auto-on", auto_token=token)
 
     def configure_reconnect(self, first=False, expected_token=None):
         if self.closing or self.cleanup.busy or self.file_drag or self.file_picker_open or self.reconnect_prompt_open:
@@ -7286,9 +8925,9 @@ class Assistant(wx.Frame):
         action, setup_note = self.companion_setup_copy(
             "重新配对并开启自动重连" if restore else "配对并开启自动重连" if pair else "开启自动重连")
         wireless = (
-            "将授予助手修改系统设置的权限，信任当前 Wi-Fi 接入点并开启无线调试。"
+            "将通过 USB 授予头显助手修改系统设置的权限，并自动授权当前 Wi-Fi 的接入点，用于开启和保持无线调试。无需在头显设置中操作。"
         ) if status.get("communityAvailable") else (
-            "请在头显中按系统提示开启无线调试并完成系统调试授权。"
+            "此设备不支持自动配置系统无线调试，请继续使用 USB 连接。"
         )
         repair_note = "头显助手已补装，原有头显端配对需要重新建立。\n\n" if restore else ""
         pairing = "请先在头显上核对电脑地址并确认配对。\n\n" if pair else ""
@@ -7315,34 +8954,93 @@ class Assistant(wx.Frame):
         else:
             self.schedule_refresh()
 
-    def change_wifi_connection(self, event):
-        status = self.auto_status
-        action = wifi_action(status)
-        if not action:
+    def retry_auto_connection(self, event):
+        view = self.compute_device_flow()
+        if not view["auto"]["canRetry"]:
             return
+        if device_flow.can_run(view, "connect"):
+            self.change_wifi_connection(event)
+        else:
+            self.direct_request("status")
+            self.start()
+
+    def cancel_wifi_connection(self, event):
+        if self.device_flow_operation == "connect" and not self.cancel_connect:
+            if not self.can_cancel_connect:
+                self.cancel_wifi.Disable()
+                self.toast("连接核验已结束，正在刷新状态。", info=True)
+                return
+            self.cancel_connect = True
+            self.cancel_wifi.Disable()
+            self.wifi_status.SetLabel("取消中")
+
+    def change_wifi_connection(self, event):
+        if self.direct_busy or self.device_flow_operation or self.quiet_status_action:
+            return
+        view = self.compute_device_flow(operation="")
+        connect_step = device_flow.step(view, "connect")
+        action = connect_step["action"]
+        token = view["target"]
+        if (action not in ("connect", "disconnect")
+                or not device_flow.can_run(view, action, token)):
+            if connect_step:
+                self.toast(connect_step["desktop"], info=True)
+            return
+        if action == "disconnect":
+            with wx.MessageDialog(self, "断开本机 Wi-Fi，自动重连将暂停。", "断开连接？",
+                                  wx.YES_NO | wx.NO_DEFAULT) as dialog:
+                dialog.SetYesNoLabels("断开连接", "取消")
+                if dialog.ShowModal() != wx.ID_YES:
+                    events.Task("连接与配对", "断开 Wi-Fi").finish("cancelled", "USER_CANCELLED", "已取消断开 Wi-Fi。")
+                    return
+            current = self.compute_device_flow()
+            if current["target"] != token or current["fingerprint"] != view["fingerprint"]:
+                self.toast("目标或状态已变化，请重新确认。", True)
+                return
         if self.pending and self.pending_quiet_status:
-            target_keys = ("token", "autoToken", "endpoint")
-            target = tuple(status.get(key) for key in target_keys)
+            if self.quiet_status_action is not None:
+                self.toast("已有操作等待执行。", info=True)
+                return
+            fingerprint = view["fingerprint"]
+            button = self.primary
+            self.connection_deferred_button = button
+            self.set_connection_loading(button, True)
+            self.toast("正在刷新设备状态，随后继续连接。", info=True)
 
             def change_after_status():
-                current = self.auto_status
-                if wifi_action(current) == action and tuple(current.get(key) for key in target_keys) == target:
+                self.connection_deferred_button = None
+                current = self.compute_device_flow(operation="")
+                if (current["fingerprint"] == fingerprint
+                        and current["target"] == token
+                        and device_flow.can_run(current, action, token)):
                     self.start(action)
                 else:
-                    self.toast("无线调试连接已变化，请重新确认后再操作。", info=True)
+                    self.set_connection_loading(button, False)
+                    self.render_device_flow()
+                    self.toast("设备状态已变化，请重新确认后再连接。", info=True)
 
             self.quiet_status_action = change_after_status
         else:
             self.start(action)
 
     def confirm(self, event):
+        view = self.compute_device_flow(operation="")
+        if not view["advanced"]["off"]:
+            self.toast("当前无法关闭头显无线调试，请刷新后重试。", True)
+            return
         self.poll.Stop()
-        with wx.MessageDialog(self, "关闭后，需重新开启头显无线调试才能通过 Wi-Fi 调试。",
+        with wx.MessageDialog(self, "将断开无线调试连接，并暂停自动开启和本机重连。",
                               "关闭头显无线调试？", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING) as dlg:
             dlg.SetYesNoLabels("关闭头显无线调试", "取消")
             if dlg.ShowModal() == wx.ID_YES:
-                self.start("off")
+                current = self.compute_device_flow()
+                if (current["advanced"]["off"] and current["target"] == view["target"]
+                        and current["fingerprint"] == view["fingerprint"]):
+                    self.start("off")
+                else:
+                    self.toast("头显连接状态已变化，请刷新后再操作。", True)
             else:
+                events.Task("连接与配对", "关闭头显无线调试").finish("cancelled", "USER_CANCELLED", "已取消关闭头显无线调试。")
                 self.schedule_refresh()
 
     def refresh_after_unpair(self):
@@ -7354,9 +9052,35 @@ class Assistant(wx.Frame):
             self.start(quiet=True)
 
     def start(self, mode="status", quiet=False, auto_token=None):
-        connection_button = {"on": self.primary, "connect": self.primary, "disconnect": self.primary,
+        if mode == "select-usb":
+            if auto_token not in device_flow.usb_choices(self.auto_status):
+                self.toast("目标头显已断开，请刷新后重新选择。", True)
+                return
+            if self.pending and self.pending_quiet_status and self.quiet_status_action is None:
+                self.quiet_status_action = lambda: self.start("select-usb", auto_token=auto_token)
+                self.usb_picker.Disable()
+                return
+            if self.pending or self.direct_busy or self.direct_state.get("awaitingConfirmation"):
+                self.toast("请等待当前操作完成后再选择头显。", info=True)
+                return
+        if mode in ("on", "enable"):
+            self.toast("无线调试只能在头显端开启，请在头显助手点击「开启无线调试」。", True)
+            return
+        if mode in device_flow.ACTIONABLE:
+            view = self.compute_device_flow(operation="")
+            token = auto_token if auto_token is not None else view["target"]
+            if not device_flow.can_run(view, mode, token):
+                step = next((item for item in view["steps"] if item["action"] == mode), None)
+                self.toast(step["desktop"] if step else "当前步骤条件尚未满足，请刷新后重试。", True)
+                return
+        elif mode == "off":
+            view = self.compute_device_flow(operation="")
+            if not view["advanced"]["off"]:
+                self.toast("当前无法关闭头显无线调试，请刷新后重试。", True)
+                return
+        connection_button = {"connect": self.primary, "disconnect": self.primary,
                              "off": self.off, "auto-on": self.auto_button, "auto-later": self.auto_button,
-                             "auto-off": self.auto_stop}.get(mode)
+                             "auto-off": self.auto_stop, "prepare": self.direct_pair}.get(mode)
         if self.pending and self.pending_quiet_status and not quiet and mode in ("off", "auto-off"):
             if self.quiet_status_action is not None:
                 self.toast("已有操作等待执行。", info=True)
@@ -7373,6 +9097,7 @@ class Assistant(wx.Frame):
                 else:
                     if connection_button:
                         self.set_connection_loading(connection_button, False)
+                    self.render_device_flow()
                     self.toast("设备状态已变化，请重新确认后再操作。", info=True)
 
             self.quiet_status_action = after_status
@@ -7383,20 +9108,32 @@ class Assistant(wx.Frame):
         if (self.pending or self.closing or self.file_drag or self.file_picker_open or self.cleanup.busy
                 or self.reconnect_prompt_open):
             return
+        assistant_job = mode in ("check-companion", "update-companion", "repair-companion")
+        if assistant_job:
+            self.assistant_action = mode
+            self.assistant_started = monotonic()
+            self.assistant_timer.Start(29)
+            self.check_assistant.show_ring(mode != "update-companion")
         self.poll.Stop()
+        if mode != "status":
+            self.device_flow_operation = mode
+        self.cancel_connect = False
+        self.can_cancel_connect = mode == "connect"
+        expected = self.auto_status.get("autoToken") or self.auto_status.get("token")
+        generation = self.direct_state.get("pairingGeneration")
+        menu = getattr(self, "menu_source", False) is True
         if connection_button:
             self.connection_operation_button = connection_button
             self.set_connection_loading(connection_button, True)
         self.pending_quiet_status = quiet and mode == "status"
         if not self.pending_quiet_status:
-            for button in (self.refresh, self.primary, self.off, self.copy, self.auto_stop):
-                button.Disable()
-            self.auto_button.Disable()
+            self.refresh.Disable()
             self.set_apps_enabled(False)
+        self.render_device_flow()
         if not quiet and mode != "status":
-            progress = {"on": "正在连接…", "connect": "正在连接…",
-                        "disconnect": "正在断开…", "off": "正在关闭…",
-                        "auto-on": "设置重连…", "auto-off": "停止重连…",
+            progress = {"connect": "正在连接…", "disconnect": "正在断开…", "off": "正在关闭…",
+                        "auto-on": "正在开启自动重连…", "auto-off": "正在关闭自动重连…",
+                        "prepare": "正在准备无线调试…", "select-usb": "正在选择头显…",
                         "auto-later": "正在保存…"}
             self.link.SetLabel(progress.get(mode, connection_label(self.auto_status)))
             self.panel.Layout()
@@ -7404,7 +9141,20 @@ class Assistant(wx.Frame):
         storage_due = monotonic() - self.storage_checked_at >= 12
 
         def read():
-            status, message, failed = request(mode, auto_token)
+            if mode == "connect":
+                with events.tracked("连接与配对", "手动连接 Wi-Fi") as task:
+                    status, message, failed = request(mode, auto_token)
+                    self.can_cancel_connect = False
+                    if self.cancel_connect:
+                        status, message, failed = self.finish_cancel_connect(status, expected, generation, task)
+                    elif failed or not status or not status.get("online") or status.get("token") != expected:
+                        message = message if failed and message else "未能核验目标的无线连接。"
+                        failed = True
+                        task.finish("failed", "WIFI_NOT_VERIFIED", "未能核验当前头显的无线连接。")
+                    else:
+                        message = "Wi-Fi 已连接，可以拔下 USB。" if status.get("usb") else "Wi-Fi 已连接。"
+            else:
+                status, message, failed = request(mode, auto_token)
             if quiet and mode == "status" and status is None:
                 status, message, failed = request(mode, auto_token)
             if failed and (task := events.current()):
@@ -7429,15 +9179,44 @@ class Assistant(wx.Frame):
                     except Exception:
                         pass
             return status, message, failed, info, targets
-        self.pending = (self.worker.submit(events.execute, "连接与配对", "刷新设备状态", read)
+        def invoke():
+            source = events.action_source.set("menu")
+            try:
+                return events.execute("连接与配对", "刷新设备状态", read) if mode == "status" else read()
+            finally:
+                events.action_source.reset(source)
+        self.pending = (self.worker.submit(invoke) if menu else
+                        self.worker.submit(events.execute, "连接与配对", "刷新设备状态", read)
                         if mode == "status" and not quiet else self.worker.submit(read))
-        self.pending.add_done_callback(lambda result: wx.CallAfter(
-            self.finish, result, quiet, auto_token if mode == "repair-companion" else None))
+        if assistant_job:
+            self.pending.add_done_callback(lambda result: wx.CallAfter(self.complete_assistant_action, result, auto_token))
+        else:
+            self.pending.add_done_callback(lambda result: wx.CallAfter(
+                self.finish, result, quiet, auto_token if mode == "repair-companion" else None))
 
-    def finish(self, result, quiet, companion_token=None):
+    def finish_cancel_connect(self, status, expected, generation, task):
+        same = (generation and generation == self.direct_state.get("pairingGeneration")
+                and expected and status and status.get("token") == expected)
+        if status and status.get("online") and same:
+            try:
+                with self.direct_session.pairing_lock:
+                    if direct_session.pairing_generation(self.direct_session.peer) != generation:
+                        raise RuntimeError("配对已变化。")
+                    wireless.run("disconnect", expected_token=expected)
+                status = wireless.run("status")
+            except Exception:
+                status = None
+        if not status or status.get("online"):
+            task.finish("failed", "WIFI_CANCEL_UNCONFIRMED", "无法核验取消结果，请刷新。")
+            return status, "无法核验取消结果，请刷新。", True
+        task.finish("cancelled", "USER_CANCELLED", "已取消连接。")
+        return status, "已取消连接。", False
+
+    def finish(self, result, quiet, companion_token=None, assistant_action=""):
         self.pending = None
         self.file_request = None
         self.clear_content_loading()
+        quiet_status = quiet and self.pending_quiet_status
         self.pending_quiet_status = False
         button = getattr(self, "connection_operation_button", None)
         if button:
@@ -7450,11 +9229,15 @@ class Assistant(wx.Frame):
         try:
             s, message, failed, info, targets = result.result()
         except Exception:
+            if not self.direct_busy:
+                self.device_flow_operation = ""
             deferred_action = self.quiet_status_action
             self.quiet_status_action = None
             if self.connection_deferred_button:
                 self.set_connection_loading(self.connection_deferred_button, False)
                 self.connection_deferred_button = None
+            if hasattr(self, "direct_pair_label"):
+                self.render_device_flow()
             if self.apps_request:
                 self.pending = self.apps_request
             if self.update_waiting:
@@ -7472,8 +9255,21 @@ class Assistant(wx.Frame):
                 if not self.pending:
                     self.schedule_refresh()
             return
+        if quiet_status and self.auto_status.get("wifiPairingRevoked") and s and s.get("online") and not self.direct_state.get("paired"):
+            self.schedule_refresh()
+            return
+        if quiet_status and s is None and self.auto_status:
+            self.quiet_status_failures += 1
+            if self.quiet_status_failures < 3:
+                self.schedule_refresh()
+                return
+        elif s is not None:
+            self.quiet_status_failures = 0
         if s is not None:
-            self.log_connection_change(self.auto_status, s)
+            if quiet_status:
+                self.log_connection_change(self.auto_status, s)
+            if s.get("online") or s.get("usb"):
+                self.last_verified = strftime("%H:%M:%S")
         previous_token = self.token
         self.token = (s or {}).get("token") or ""
         if previous_token != self.token:
@@ -7535,77 +9331,28 @@ class Assistant(wx.Frame):
             self.awake_route = route
             self.request_test_awake()
         self.auto_status = s or {}
-        self.checking_companion = False
-        if companion_token:
-            self.companion_check_failed = bool(failed and s and s.get("autoToken") == companion_token)
-        if s and (not s.get("usb") or s.get("autoToken") != self.checked_companion_token):
-            self.checked_companion_token = None
-            self.companion_check_failed = False
+        if not self.direct_busy:
+            self.device_flow_operation = ""
+        self.cancel_connect = False
+        if assistant_action:
+            message, failed = self.assistant_result(assistant_action, companion_token, message, failed)
+            if not failed:
+                self.checked_companion_token = companion_token
+                self.checked_usb_session = self.auto_status.get("usbSession")
+        elif companion_token and not failed:
+            self.assistant_update_token = None
+        self.finish_companion_check(companion_token, failed and not assistant_action)
         repaired = companion_token and message == "已补装 VR LinkDesk 头显助手。"
         if repaired:
             self.prefs.WriteBool("repairedHeadset/" + companion_token, True)
             self.prefs.Flush()
             self.auto_prompted.discard(companion_token)
-        self.update_direct_pair_label()
-        state = self.auto_status
-        usb = bool(state.get("usb") and state.get("token"))
-        wifi = bool(state.get("online") and state.get("token"))
-        action = wifi_action(state)
-        for status, badge, connected in ((self.usb_status, self.usb_badge, usb),
-                                         (self.wifi_status, self.wifi_badge, wifi)):
-            label = "已连接" if connected else "未连接"
-            if status is self.wifi_status and state.get("wifiVerificationPending"):
-                label = "待核验"
-            status.SetLabel(label)
-            badge.SetLabel(label)
-        usb_hint = ("USB 调试已授权。" if state.get("usb") else
-                    state.get("usbHint") or "使用 USB 数据线连接头显。")
-        self.usb_status.SetToolTip(usb_hint)
-        self.usb_badge.SetToolTip(usb_hint)
-        wifi_label = "断开连接" if wifi else "连接"
-        if self.primary.GetLabel() != wifi_label:
-            glyph = GLYPHS["wifi.slash" if wifi else "link"]
-            self.primary.icon = icon_bitmap(self.FromDIP(ACTION_ICON_SIZE), glyph, stroke="#282828" if wifi else "#2549F8")
-            self.primary.disabled_icon = icon_bitmap(self.FromDIP(ACTION_ICON_SIZE), glyph, stroke="#A5A5A8")
-            self.primary.SetLabel(wifi_label)
-            self.primary.SetBackgroundColour("#F4F4F5" if wifi else "#E4ECFF")
-            self.primary.SetForegroundColour("#282828" if wifi else "#2549F8")
-        self.primary.SetName(("断开" if wifi else "连接") + " Wi-Fi 无线调试")
-        revoked = bool(state.get("wifiPairingRevoked"))
-        wifi_hint = (state.get("hint") or "请通过 USB 重新配对。" if revoked else
-                     "仅断开本机的 Wi-Fi 连接。" if wifi else
-                     "请在可信网络中使用无线调试。" if action else
-                     "请先用 USB 连接头显，并在头显内允许 USB 调试。")
-        self.primary.SetToolTip(wifi_hint)
-        self.update_headset_wireless_hint()
-        self.primary.Enable(action is not None)
-
-        endpoint = state.get("endpoint")
-        self.wifi_address.SetLabel(endpoint or "未获取")
-        self.wifi_address.SetToolTip(endpoint or "未获取")
-        source = "无线已核验" if wifi else "实时读取" if state.get("live") else "上次记录" if endpoint else "等待头显"
-        if state.get("live"):
-            source += strftime("  %H:%M")
-        elif endpoint and state.get("updated"):
-            source += strftime("  %m月%d日 %H:%M", localtime(state["updated"]))
-        self.address_source.SetLabel(source)
-        self.address_source.GetParent().Layout()
-        self.copy.Enable(bool(endpoint))
-        self.off.Enable(bool(wifi or usb) and not revoked)
-        auto_enabled = bool(state.get("autoEnabled"))
-        self.auto_label.SetLabel("待核验" if state.get("autoPending") and self.direct_pair_label.GetLabel() != "已配对"
-                                 else "已开启" if auto_enabled else "未开启")
-        self.auto_button.SetLabel("重新设置" if auto_enabled else "设置")
-        self.auto_button.SetName(self.auto_button.GetLabel() + "无线调试自动重连")
-        self.auto_button.Enable(bool(s) and not revoked)
-        self.auto_stop.Show(auto_enabled)
-        self.auto_stop.Enable(auto_enabled)
-        self.auto_label.GetParent().Layout()
-        self.device_scroller.Layout()
-        self.device_scroller.FitInside()
+        self.render_device_flow()
         self.update_device_header()
         self.panel.Layout()
-        if message and (not companion_token or failed or repaired) and (not quiet or message != self.last_error):
+        if assistant_action:
+            self.toast(message, failed, info=not failed and (bool(self.assistant_update_token) or "版本更高" in message))
+        elif message and (not companion_token or failed or repaired or message in ("已同步内置头显助手，已保留原有数据。", "头显助手版本更高，请升级电脑客户端。")) and (not quiet or message != self.last_error):
             self.toast(message, failed)
         self.last_error = message if failed else ""
         if self.apps_request:
@@ -7632,7 +9379,8 @@ class Assistant(wx.Frame):
 
     def log_connection_change(self, previous, current):
         steps = current.get("connectionLog", [])
-        if not steps or steps == previous.get("connectionLog"):
+        if not steps or (steps == previous.get("connectionLog") and
+                         all(previous.get(key) == current.get(key) for key in ("token", "autoToken"))):
             return
         task = events.Task("连接与配对", "设备连接状态")
         task.emit("开始", "running", "TASK_STARTED", "正在执行。")
@@ -7701,6 +9449,7 @@ class Assistant(wx.Frame):
         self.poll.Stop()
         self.expiry.Stop()
         self.spin_timer.Stop()
+        self.assistant_timer.Stop()
         self.record_timer.Stop()
         if self.saved_task_batch:
             self.saved_task_batch.Stop()
@@ -7708,6 +9457,7 @@ class Assistant(wx.Frame):
             self.save_records()
         self.closing = True
         self.wifi_timer.Stop()
+        self.help_timer.Stop()
         self.clear_content_loading()
         if self.tray:
             self.tray.RemoveIcon()
@@ -7719,6 +9469,8 @@ class Assistant(wx.Frame):
         self.direct_pool.shutdown(wait=False)
         self.close_file_preview()
         self.apps_worker.shutdown(wait=False, cancel_futures=True)
+        self.headset_log_timer.Stop()
+        self.headset_log_worker.shutdown(wait=False, cancel_futures=True)
         self.awake_worker.shutdown(wait=False, cancel_futures=True)
         self.thumb_worker.shutdown(wait=False, cancel_futures=True)
         self.update_worker.shutdown(wait=False, cancel_futures=True)

@@ -14,6 +14,24 @@ public final class WirelessHeartbeat extends BroadcastReceiver {
 
     @Override public void onReceive(Context context, Intent intent) {
         String action = intent.getAction();
+        if ("com.picoforge.linkdesk.companion.WIRELESS_ARM".equals(action)) {
+            Wireless.setRefusedNetwork(context, 0);
+            WirelessKeepOnJob.start(context);
+            if (isOrderedBroadcast()) setResultCode(1);
+            return;
+        }
+        if ("com.picoforge.linkdesk.companion.WIRELESS_STOP".equals(action)) {
+            if (isOrderedBroadcast()) {
+                synchronized (Pairing.class) {
+                    Pairing peer = Pairing.current(context);
+                    boolean paused = peer != null && peer.pin.equals(intent.getStringExtra("pin"))
+                            && Wireless.pauseFromDesktop(context, peer.pin, peer.token,
+                                    intent.getStringExtra("timestamp"), intent.getStringExtra("proof"));
+                    setResultCode(paused ? 1 : 0);
+                }
+            }
+            return;
+        }
         boolean release = "com.picoforge.linkdesk.companion.PAIRING_RELEASE".equals(action);
         if (release || "com.picoforge.linkdesk.companion.PAIRING_STATUS".equals(action)) {
             if (isOrderedBroadcast()) {
@@ -33,6 +51,7 @@ public final class WirelessHeartbeat extends BroadcastReceiver {
                     clear(revoked.pin);
                     DirectJob.stop(context, revoked);
                     DirectJob.startRevocations(context);
+                    HeadsetOperation.record(HeadsetOperation.Op.PAIR_REMOVE, HeadsetOperation.Step.COMPLETED);
                 }
             }
             return;

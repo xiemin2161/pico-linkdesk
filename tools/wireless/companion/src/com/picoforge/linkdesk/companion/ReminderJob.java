@@ -144,7 +144,7 @@ public final class ReminderJob extends JobService {
         Notification notification = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("检查头显无线调试")
-                .setContentText("在头显系统设置检查无线调试，再到 VR LinkDesk 连接。")
+                .setContentText("打开 VR LinkDesk 头显助手检查并开启无线调试。")
                 .setContentIntent(action)
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(true)

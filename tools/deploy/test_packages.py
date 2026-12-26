@@ -128,12 +128,13 @@ class PackageTests(unittest.TestCase):
         (root / "__MACOSX").mkdir()
         (root / "__MACOSX" / "copy.apk").write_bytes(b"metadata")
         (root / "应用" / "._应用.apk").write_bytes(b"metadata")
-        (root / "应用" / "应用.apk").write_bytes(apk())
+        original = apk()  # ZIP timestamps differ if a second fixture crosses a clock tick.
+        (root / "应用" / "应用.apk").write_bytes(original)
         (data / OBB).write_bytes(b"main")
         (data / OBB.replace("main.", "patch.")).write_bytes(b"patch")
         self.assertEqual(self.run_install(root), PACKAGE)
         self.assertEqual(list(self.pushed.values()), [b"main", b"patch"])
-        self.assertEqual(self.installed, apk())
+        self.assertEqual(self.installed, original)
 
     def test_folder_with_two_apps_stops_before_install(self):
         (self.folder / "one.apk").write_bytes(apk())

@@ -31,6 +31,11 @@ final class HeartbeatProof {
         return matches(token, payload(pin, timestamp, online), proof);
     }
 
+    static boolean stopsWireless(String pin, String token, long timestamp, String proof, long now, long previous) {
+        return timestamp > previous && timestamp >= now - 30_000 && timestamp <= now + 30_000
+                && matches(token, "VRLinkDeskWirelessStop/v1\n" + pin + "\n" + timestamp, proof);
+    }
+
     static String verifiedName(String pin, String token, long timestamp, boolean online,
                                String encoded, String proof) {
         if (encoded == null || !encoded.matches("[A-Za-z0-9_-]{1,342}")

@@ -9,6 +9,7 @@ with patch.dict(os.environ, FORGE_ROOT=os.environ.get("LINKDESK_TEST_WORK", ".")
     import direct_session as d
 
 REVISION = "01234567-89ab-cdef-0123-456789abcdef"
+PROFILE = dict(manufacturer="PICO", brand="PICO", model="B3110", serial="test-headset")
 
 
 class UpdateHandoffTests(unittest.TestCase):
@@ -41,6 +42,79 @@ class UpdateHandoffTests(unittest.TestCase):
             self.assertTrue(session.request({"op": "begin-update-handoff"})["data"])
 
 class PairingTests(unittest.TestCase):
+    def test_bound_legacy_profile_backfill_survives_restart_without_live_device(self):
+        token = "a" * 64
+        old = dict(headsetToken=token, host="192.168.1.2", token="b"*64)
+        with TemporaryDirectory() as folder, patch.object(d, "HOME", Path(folder)), patch.object(
+                d, "CONFIG", Path(folder)/"peer.json"), patch.object(d.w, "DIRECT_FOLDER", Path(folder)), patch.object(
+                d.w, "folder", Path(folder)), patch.object(d.w, "device_identity", return_value=PROFILE) as read:
+            d.CONFIG.write_text(json.dumps(old))
+            session = d.Session()
+            session.remember_verified_device("c"*64, 3333, "wifi")
+            read.assert_not_called()
+            with patch.object(d.w, "run", return_value=(token, "B3110", 3333, "usb")), patch.object(
+                    d.w, "pairing_status", return_value=1):
+                session.check_usb_revocation(token)
+            self.assertEqual(d.w.paired_peer(), dict(old, deviceIdentity=PROFILE))
+            self.assertEqual(d.CONFIG.stat().st_mode & 0o777, 0o600)
+            with patch.object(d.Session, "start", side_effect=OSError):
+                self.assertEqual(d.Session().handle("status")["pairedDeviceLabel"],
+                                 "型号 B3110 · 序列号 test-headset")
+            d.CONFIG.unlink()
+            self.assertFalse(d.Session().handle("status")["pairedDeviceLabel"])
+
+    def test_legacy_pairing_is_upgraded_only_after_verified_usb_confirmation(self):
+        headset, secret = "a"*64, "b"*64
+        old = dict(headsetToken=headset, host="192.168.1.2", token=secret)
+        with TemporaryDirectory(dir=os.getenv("LINKDESK_TEST_WORK")) as folder, \
+             patch.object(d, "HOME", Path(folder)), patch.object(d, "CONFIG", Path(folder)/"peer.json"), \
+             patch.object(d.w, "folder", Path(folder)), patch.object(d.w, "DIRECT_FOLDER", Path(folder)), \
+             patch.object(d, "verified_usb", return_value=(5037, "usb", old["host"])), \
+             patch.object(d, "identity", return_value=("cert", "key", "c"*64)), \
+             patch.object(d.w, "verify_auto_peer", return_value="B3110"), \
+             patch.object(d.w, "device_identity", return_value=PROFILE), \
+             patch.object(d.w, "supports_wireless_setup", return_value=False), patch.object(d.w, "ensure_companion"), \
+             patch.object(d.w, "pairing_receipt", return_value=(1, REVISION)), \
+             patch.object(d.w, "confirm_pairing", return_value=True) as confirm:
+            d.CONFIG.write_text(json.dumps(old))
+            session = d.Session()
+            self.assertEqual(session.peer, old)
+            session.handle("pair", token=headset)
+            confirm.assert_called_once()
+            self.assertEqual(d.w.paired_peer(), dict(old, deviceIdentity=PROFILE))
+            self.assertEqual(d.CONFIG.stat().st_mode & 0o777, 0o600)
+
+    def test_changed_identity_cannot_reuse_existing_pairing(self):
+        with patch.object(d.w, "verify_auto_peer", return_value="B3110"), patch.object(
+                d.w, "ensure_companion") as ensure, patch.object(d.w, "pairing_receipt") as receipt:
+            for key in ("serial",):
+                with self.subTest(field=key), patch.object(
+                        d.w, "device_identity", return_value={**PROFILE, key: "changed"}):
+                    with self.assertRaisesRegex(RuntimeError, d.IDENTITY_CHANGED):
+                        d.Session().prepare_pairing(5037, "usb", "a"*64, "192.168.1.2",
+                                                    {"deviceIdentity": PROFILE})
+            ensure.assert_not_called()
+            receipt.assert_not_called()
+
+    def test_identity_switch_before_confirmation_rejects_both_lan_and_usb(self):
+        headset = "a"*64
+        for online in (True, False):
+            with self.subTest(online=online), patch.object(d.w, "run", return_value=(
+                    headset, "B3110", 5037, "usb")), patch.object(d.w, "verify_auto_peer", return_value="B3110"), \
+                    patch.object(d.w, "device_identity", return_value=dict(PROFILE, serial="other")), \
+                    patch.object(d.w, "pairing_receipt") as receipt:
+                session = d.Session()
+                session.bridge = Mock()
+                session.bridge.status.return_value = {"online": online}
+                session.pending = dict(headsetToken=headset, deviceIdentity=PROFILE, token="b"*64)
+                session.deadline = d.time.monotonic() + 180
+                with patch.object(session, "commit_pairing") as commit:
+                    session.advance_pairing(headset)
+                    commit.assert_not_called()
+                receipt.assert_not_called()
+                self.assertIsNone(session.pending)
+                self.assertEqual(session.pairing_hint, d.IDENTITY_CHANGED)
+
     def test_headset_revocation_persists_before_ack_and_is_seen_after_restart(self):
         headset = "a" * 64
         peer = {"headsetToken": headset, "host": "192.168.1.2", "token": "b" * 64}
@@ -72,6 +146,25 @@ class PairingTests(unittest.TestCase):
                 self.assertFalse(config.exists())
                 self.assertTrue(d.w.pairing_revoked(headset))
 
+    def test_new_pairing_clears_revoked_marker_and_restores_wireless_access(self):
+        headset = "a" * 64
+        peer = {"headsetToken": headset, "host": "192.168.1.3", "token": "c" * 64}
+        with TemporaryDirectory(dir=os.getenv("LINKDESK_TEST_WORK")) as directory:
+            folder = Path(directory)
+            direct = folder / "direct"
+            direct.mkdir()
+            config = direct / "peer.json"
+            with patch.object(d.w, "folder", folder), patch.object(d.w, "DIRECT_FOLDER", direct), \
+                 patch.object(d, "HOME", direct), patch.object(d, "CONFIG", config):
+                d.w.revoked_path(headset).touch()
+                d.w.legacy_revocation_path().write_text(headset, "ascii")
+                self.assertTrue(d.w.pairing_revoked(headset))
+                session = d.Session()
+                session.commit_pairing(peer)
+                self.assertFalse(d.w.pairing_revoked(headset))
+                self.assertFalse(d.w.legacy_revocation_path().exists())
+                self.assertEqual(json.loads(config.read_text("utf-8")), peer)
+
     def test_legacy_pairing_requires_positive_proof_before_wireless_operations(self):
         headset = "a" * 64
         peer = {"host": "192.168.1.2", "token": "b" * 64}
@@ -96,6 +189,118 @@ class PairingTests(unittest.TestCase):
             del peer["headsetToken"]
             self.assertEqual(d.w.pairing_status(headset, 5037, "wireless", peer), 0)
             self.assertEqual(companion.call_count, 3)
+
+    def test_stopped_companion_does_not_invalidate_the_verified_wireless_transport(self):
+        headset = "a" * 64
+        peer = {"headsetToken": headset, "token": "b" * 64}
+
+        def receipt_only(_token, _server, _transport, _peer, *, failures):
+            failures.append("RECEIPT")
+            return 0
+
+        with patch.object(d.w, "paired_peer", return_value=peer), \
+             patch.object(d.w, "pairing_revoked", return_value=False), \
+             patch.object(d.w, "legacy_revocation_unbound", return_value=False), \
+             patch.object(d.w, "pairing_status", side_effect=receipt_only), \
+             patch.object(d.w, "companion_sleeping", return_value=True) as sleeping:
+            d.w.require_wireless_pairing(headset, 3333, "192.168.1.9:37435")
+        sleeping.assert_called_once_with("192.168.1.9:37435", 3333)
+
+    def test_sleeping_companion_does_not_depend_on_a_cached_helper_state(self):
+        headset = "a" * 64
+        peer = {"headsetToken": headset, "token": "b" * 64}
+        failures = []
+        with patch.object(d.w, "verify_auto_peer", return_value="B3110"), \
+             patch.object(d.w, "certificate_pin", return_value="c" * 64), \
+             patch.object(d.w, "pairing_receipt", return_value=(0, "")), \
+             patch.object(d.w, "companion_sleeping", return_value=True), \
+             patch.object(d.w, "companion_state") as companion:
+            self.assertEqual(
+                d.w.pairing_status(headset, 3333, "192.168.1.9:37435", peer, failures=failures), 0)
+        self.assertEqual(failures, ["RECEIPT"])
+        companion.assert_not_called()
+
+    def test_running_or_unverifiable_companion_still_requires_a_receipt(self):
+        headset = "a" * 64
+        peer = {"headsetToken": headset, "token": "b" * 64}
+
+        def receipt_only(_token, _server, _transport, _peer, *, failures):
+            failures.append("RECEIPT")
+            return 0
+
+        with patch.object(d.w, "paired_peer", return_value=peer), \
+             patch.object(d.w, "pairing_revoked", return_value=False), \
+             patch.object(d.w, "legacy_revocation_unbound", return_value=False), \
+             patch.object(d.w, "pairing_status", side_effect=receipt_only), \
+             patch.object(d.w, "companion_sleeping", return_value=False), \
+             patch.object(d.w, "revoke_pairing") as revoke:
+            with self.assertRaises(d.w.PairingProbeError) as error:
+                d.w.require_wireless_pairing(headset, 3333, "192.168.1.9:37435")
+            self.assertEqual(error.exception.code, "WIFI_PAIRING_RECEIPT")
+            revoke.assert_not_called()
+
+    def test_stopped_companion_never_bypasses_explicit_pairing_revocation(self):
+        headset = "a" * 64
+        with patch.object(d.w, "pairing_revoked", return_value=True), \
+             patch.object(d.w, "pairing_status") as status, \
+             patch.object(d.w, "companion_sleeping", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "已撤销本机配对"):
+                d.w.require_wireless_pairing(headset, 3333, "192.168.1.9:37435")
+        status.assert_not_called()
+
+    def test_stopped_companion_does_not_bypass_a_concurrent_pairing_change(self):
+        headset = "a" * 64
+        peer = {"headsetToken": headset, "token": "b" * 64}
+        replacement = {"headsetToken": headset, "token": "d" * 64}
+
+        def receipt_only(_token, _server, _transport, _peer, *, failures):
+            failures.append("RECEIPT")
+            return 0
+
+        with patch.object(d.w, "paired_peer", side_effect=[peer, peer, replacement]), \
+             patch.object(d.w, "pairing_revoked", return_value=False), \
+             patch.object(d.w, "legacy_revocation_unbound", return_value=False), \
+             patch.object(d.w, "pairing_status", side_effect=receipt_only), \
+             patch.object(d.w, "companion_sleeping", return_value=True) as sleeping:
+            with self.assertRaises(d.w.PairingProbeError) as error:
+                d.w.require_wireless_pairing(headset, 3333, "192.168.1.9:37435")
+        self.assertEqual(error.exception.code, "WIFI_PAIRING_CHANGED")
+        sleeping.assert_called_once_with("192.168.1.9:37435", 3333)
+
+    def test_stopped_companion_does_not_bypass_revocation_during_the_probe(self):
+        headset = "a" * 64
+        peer = {"headsetToken": headset, "token": "b" * 64}
+
+        def receipt_only(_token, _server, _transport, _peer, *, failures):
+            failures.append("RECEIPT")
+            return 0
+
+        with patch.object(d.w, "paired_peer", return_value=peer), \
+             patch.object(d.w, "pairing_revoked", side_effect=[False, False, False, True]), \
+             patch.object(d.w, "legacy_revocation_unbound", return_value=False), \
+             patch.object(d.w, "pairing_status", side_effect=receipt_only), \
+             patch.object(d.w, "companion_sleeping", return_value=True) as sleeping:
+            with self.assertRaisesRegex(RuntimeError, "已撤销本机配对"):
+                d.w.require_wireless_pairing(headset, 3333, "192.168.1.9:37435")
+        sleeping.assert_called_once_with("192.168.1.9:37435", 3333)
+
+    def test_companion_process_probe_accepts_only_an_explicit_stopped_result(self):
+        outputs = [
+            (0, b"STOPPED\n", True),
+            (0, b"RUNNING\n", False),
+            (0, b"UNAVAILABLE\n", False),
+            (0, b"UNKNOWN:127\n", False),
+            (0, b"", False),
+            (1, b"STOPPED\n", False),
+            (0, b"noise\nSTOPPED\n", False),
+        ]
+        for returncode, stdout, expected in outputs:
+            result = Mock(returncode=returncode, stdout=stdout)
+            with self.subTest(returncode=returncode, stdout=stdout), \
+                 patch.object(d.w, "companion_command", return_value=result):
+                self.assertEqual(d.w.companion_sleeping("192.168.1.9:37435", 3333), expected)
+        with patch.object(d.w, "companion_command", side_effect=OSError("offline")):
+            self.assertFalse(d.w.companion_sleeping("192.168.1.9:37435", 3333))
 
     def test_awake_callback_requires_confirmed_current_peer_and_bound_headset(self):
         token = "a" * 64
@@ -153,6 +358,7 @@ class PairingTests(unittest.TestCase):
                 d.verified_usb("a"*64)
             via.assert_not_called()
 
+    @patch.object(d.w, "device_identity", new=Mock(return_value=PROFILE))
     def test_device_changed_or_install_failed(self):
         for model, failure in (("", None), ("PICO", RuntimeError("安装失败"))):
             with patch.object(d.w, "verify_auto_peer", return_value=model), \
@@ -163,6 +369,7 @@ class PairingTests(unittest.TestCase):
                     d.Session().prepare_pairing(None, "usb", "a"*64, "192.168.1.1", {})
                 receipt.assert_not_called()
 
+    @patch.object(d.w, "device_identity", new=Mock(return_value=PROFILE))
     def test_preflight_blocks_other_and_unresolved_legacy_binding_without_launching(self):
         headset = "a" * 64
         with patch.object(d, "CONFIG") as config, \
@@ -178,10 +385,86 @@ class PairingTests(unittest.TestCase):
                                             (5, REVISION, d.w.LEGACY_PAIRING_SELECTION),
                                             (1, "", d.w.PAIRING_UPDATE_REQUIRED)):
                 receipt.return_value = (code, revision)
-                self.assertEqual(session.request(dict(op="pair", token=headset)), dict(ok=False, error=message))
+                expected = dict(ok=False, error=message)
+                if code == 4:
+                    expected["errorCode"] = "PAIR_OTHER_COMPUTER_BOUND"
+                self.assertEqual(session.request(dict(op="pair", token=headset)), expected)
             launch.assert_not_called()
             bridge.assert_not_called()
             self.assertIsNone(session.pending)
+
+    @patch.object(d.w, "device_identity", new=Mock(return_value=PROFILE))
+    def test_force_replacement_is_explicit_and_keeps_original_binding_pending_confirmation(self):
+        headset = "a" * 64
+        with patch.object(d, "CONFIG") as config, \
+             patch.object(d, "identity", return_value=("cert", "key", "b" * 64)), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO"), \
+             patch.object(d.w, "supports_wireless_setup", return_value=False), \
+             patch.object(d.w, "ensure_companion"), \
+             patch.object(d.w, "pairing_receipt", return_value=(4, REVISION)), \
+             patch.object(d.secrets, "token_hex", side_effect=["c" * 64, "d" * 64, "e" * 64]):
+            config.is_file.return_value = False
+            session = d.Session()
+            with self.assertRaisesRegex(RuntimeError, "头显已配对其他电脑"):
+                session.prepare_pairing(None, "usb", headset, "192.168.1.2", {})
+            spatial, pin, peer, revision, status = session.prepare_pairing(
+                None, "usb", headset, "192.168.1.2", {}, replace_existing=True)
+        self.assertEqual(status, 4)
+        self.assertTrue(peer["replaceExisting"])
+        self.assertEqual(peer["token"], "e" * 64)
+        self.assertEqual(revision, REVISION)
+        self.assertFalse(spatial)
+
+    @patch.object(d.w, "device_identity", new=Mock(return_value=PROFILE))
+    def test_force_replacement_pending_request_ignores_bound_status_until_headset_approves(self):
+        headset = "a" * 64
+        session = d.Session()
+        session.pin = "b" * 64
+        session.pending = dict(headsetToken=headset, host="192.168.1.2", token="c" * 64,
+                               replaceExisting=True)
+        with patch.object(d.w, "run", return_value=(headset, "PICO", 5037, "usb")), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO"), \
+             patch.object(d.w, "pairing_receipt", return_value=(4, REVISION)):
+            self.assertEqual(session.pairing_confirmed_via_usb(headset), (False, ""))
+
+    def test_replace_flag_is_passed_only_to_explicit_headset_launch(self):
+        import subprocess
+        launched = subprocess.CompletedProcess([], 0, b"Status: ok\n")
+        with patch.object(d.w, "companion_command", return_value=launched) as command:
+            d.launch(5037, "usb", "192.168.1.2", "b" * 64, "c" * 64, True, REVISION, True)
+        self.assertIn("--ez replaceExisting true", command.call_args.args[2])
+
+    @patch.object(d.w, "device_identity", new=Mock(return_value=PROFILE))
+    def test_forced_pair_flow_confirms_only_after_replacement_and_commits_new_credential(self):
+        headset, pin = "a" * 64, "b" * 64
+        with TemporaryDirectory(dir=os.getenv("LINKDESK_TEST_WORK")) as folder, \
+             patch.object(d, "HOME", Path(folder)), patch.object(d, "CONFIG", Path(folder) / "peer.json"), \
+             patch.object(d, "verified_usb", return_value=(5037, "usb", "192.168.1.2")), \
+             patch.object(d, "identity", return_value=("cert", "key", pin)), \
+             patch.object(d, "Bridge", return_value=Mock()) as bridge, patch.object(d, "launch") as launch, \
+             patch.object(d.w, "run", return_value=(headset, "PICO", 5037, "usb")), \
+             patch.object(d.w, "verify_auto_peer", return_value="PICO"), \
+             patch.object(d.w, "supports_wireless_setup", return_value=False), \
+             patch.object(d.w, "ensure_companion"), \
+             patch.object(d.w, "pairing_receipt", side_effect=[(4, REVISION), (4, REVISION), (1, REVISION)]), \
+             patch.object(d.w, "confirm_pairing", return_value=True) as confirmed:
+            bridge.return_value.status.return_value = {"online": False}
+            session = d.Session()
+            first = session.request({"op": "pair", "token": headset})
+            self.assertFalse(first["ok"])
+            self.assertEqual(first["errorCode"], "PAIR_OTHER_COMPUTER_BOUND")
+            self.assertFalse(d.CONFIG.exists())
+            launched = session.handle("pair", token=headset, replaceExisting=True)
+            self.assertIn("请在头显", launched)
+            self.assertTrue(session.pending["replaceExisting"])
+            self.assertIs(launch.call_args.args[-1], True)
+            state = session.handle("status", usbToken=headset)
+            self.assertTrue(state["paired"])
+            self.assertFalse(state["awaitingConfirmation"])
+            committed = json.loads(d.CONFIG.read_text("utf-8"))
+            self.assertTrue(committed["replaceExisting"])
+            confirmed.assert_called_once_with(5037, "usb", pin, committed["token"], host="192.168.1.2")
+            session.close()
 
     def test_offline_release_keeps_config_and_listener(self):
         headset = "a" * 64
@@ -196,9 +479,10 @@ class PairingTests(unittest.TestCase):
             config.unlink.assert_not_called()
             disconnect.assert_not_called()
 
+    @patch.object(d.w, "device_identity", new=Mock(return_value=PROFILE))
     def test_missing_confirmation_receipt_recovers_same_computer_from_verified_usb(self):
         headset, secret, pin = "a" * 64, "b" * 64, "c" * 64
-        peer = dict(headsetToken=headset, host="192.168.1.2", token=secret)
+        peer = dict(headsetToken=headset, host="192.168.1.2", token=secret, deviceIdentity=PROFILE)
         with TemporaryDirectory(dir=os.getenv("LINKDESK_TEST_WORK")) as folder, \
              patch.object(d, "HOME", Path(folder)), patch.object(d, "CONFIG", Path(folder)/"peer.json"), \
              patch.object(d, "verified_usb", return_value=(5037, "usb", peer["host"])), \
@@ -265,6 +549,8 @@ class PairingTests(unittest.TestCase):
             config.unlink.assert_called_once()
             self.assertFalse(session.handle("status")["paired"])
 
+    @patch.object(d.w, "run", new=Mock(return_value=("a"*64, "B3110", 5037, "usb")))
+    @patch.object(d.w, "device_identity", new=Mock(return_value=PROFILE))
     def test_pair_waits_for_authenticated_contact(self):
         import tempfile
         from pathlib import Path
@@ -330,7 +616,7 @@ class PairingTests(unittest.TestCase):
             shell.assert_not_called()
         with patch.object(d.w, "companion_state", return_value="ready"), \
              patch.object(d.w, "shell", side_effect=["missing", "", "still missing"]):
-            self.assertIn("重新设置", session.restore_wireless_permission(token))
+            self.assertIn("配对准备", session.restore_wireless_permission(token))
 
     def test_only_authenticated_live_bridge_can_resume_saved_wireless_preference(self):
         session = d.Session()
@@ -439,6 +725,7 @@ class PairingTests(unittest.TestCase):
             self.assertFalse(session.verify_paired_usb(headset))
             self.assertTrue(session.verify_paired_usb(headset))
 
+    @patch.object(d.w, "device_identity", new=Mock(return_value=PROFILE))
     def test_usb_receipt_confirms_same_attempt_without_marking_lan_online(self):
         import tempfile
         from pathlib import Path
@@ -524,6 +811,7 @@ class PairingTests(unittest.TestCase):
             self.assertTrue(d.w.confirm_pairing(5037, "usb", pin, secret))
             server, target, args = command.call_args.args
             self.assertEqual((server, target), (5037, "usb"))
+            self.assertIn("--receiver-foreground --include-stopped-packages", args)
             self.assertIn(f".PAIRING_CONFIRMATION -n {d.w.COMPANION_PACKAGE}/.WirelessHeartbeat", args)
             self.assertIn(f"--es pin {pin} --es nonce {nonce} --es proof {proof}", args)
             self.assertNotIn(secret, args)
@@ -695,10 +983,22 @@ class WirelessHeartbeatTests(unittest.TestCase):
 
     def test_disconnect_reports_only_the_paired_route_before_teardown(self):
         target = "192.168.1.3:5555"
-        for mode, adb_args in (("disconnect", ("disconnect", target)), ("off", ("-s", target, "usb"))):
-            self.assert_disconnect_reports_first(mode, target, adb_args, True)
-            self.assert_disconnect_reports_first(mode, target, adb_args, OSError("disconnected"))
-            self.assert_disconnect_reports_first(mode, target, adb_args, True, legacy=True)
+        for result, legacy in ((True, False), (OSError("disconnected"), False), (True, True)):
+            self.assert_disconnect_reports_first("disconnect", target, ("disconnect", target), result, legacy)
+
+    def test_system_shutdown_signed_for_one_paired_headset(self):
+        stamp = "1700000000000"
+        with patch.object(d.w, "certificate_pin", return_value=self.PIN), patch.object(d.w, "companion_command") as send:
+            send.return_value.returncode = 0
+            send.return_value.stdout = b"Broadcast completed: result=1\n"
+            d.w.stop_companion_automatic(5037, "usb", self.SECRET, stamp)
+            payload = f"VRLinkDeskWirelessStop/v1\n{self.PIN}\n{stamp}".encode()
+            proof = d.w.hmac.digest(self.SECRET.encode(), payload, "sha256").hex()
+            self.assertIn("--receiver-foreground --include-stopped-packages", send.call_args.args[2])
+            self.assertIn(f"--es timestamp {stamp} --es proof {proof}", send.call_args.args[2])
+            send.return_value.stdout = b"Broadcast completed: result=0\n"
+            with self.assertRaises(d.w.PairedTLSError):
+                d.w.stop_companion_automatic(5037, "usb", self.SECRET, stamp)
 
     def assert_disconnect_reports_first(self, mode, target, adb_args, result, legacy=False):
         with self.subTest(mode=mode, result=result), patch.object(d.w, "DIRECT_FOLDER") as folder, \

@@ -19,8 +19,8 @@ from time import monotonic
 from typing import BinaryIO
 
 PORT = 43821
-POLL_SECONDS = 10
-ONLINE_SECONDS = 30
+POLL_SECONDS = 5
+ONLINE_SECONDS = 15
 JOB_IDLE_SECONDS = 45
 MAX_FILE = 16 * 1024**3
 MAX_LIST = 2000
@@ -175,7 +175,8 @@ class UpdateGate:
             return self.handoff
 
 
-HEADSET_WIRELESS_FIELDS = ("wirelessAutomatic", "wirelessEnabled", "wirelessSupported")
+HEADSET_WIRELESS_FIELDS = ("wirelessAutomatic", "wirelessEnabled", "wirelessReady", "wirelessSupported",
+                           "usbDebuggingEnabled", "companionVersion")
 
 
 class Bridge:
@@ -194,6 +195,7 @@ class Bridge:
         self.awake_lock = Lock()
         self.work_gate = UpdateGate()
         self.awake_action = None
+        self.headset_log_sink = None
         self.disconnect_action = None
         self.revoke_action = None
         self.revocation_check = None
@@ -419,7 +421,7 @@ class Bridge:
                                   (self.job is not None and self.job.phase == "queued"), timeout=POLL_SECONDS)
             if self.is_revoked() or self.server is not server:
                 raise ProtocolError(503, "直连服务已停止。")
-            self.last_seen = monotonic()
+            # Completing our own long poll is not a heartbeat from the headset.
             if self.job is None or self.job.phase != "queued":
                 return None
             if (self.job.directories or self.job.mkdir) and not self.folders:
@@ -524,9 +526,29 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(revision, str) and len(revision) <= 36:
             self.bridge.awake_revision = revision
         wireless_state = {key: document[key] for key in HEADSET_WIRELESS_FIELDS
-                          if type(document.get(key)) is bool}
-        self.respond(200, {"job": self.bridge.poll(self.server, manifest, self.client_address[0],
-                                                  headset_wireless=wireless_state),
+                          if key != "companionVersion"
+                          and type(document.get(key)) is bool}
+        version = document.get("companionVersion")
+        if isinstance(version, str) and re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){2}", version):
+            wireless_state["companionVersion"] = version
+        acknowledgements = {}
+        stamp = document.get("wirelessStopNonce")
+        if (isinstance(stamp, str) and wireless_state.get("wirelessAutomatic") is False
+                and wireless_state.get("wirelessEnabled") is False
+                and getattr(self.bridge, "stop_receipt", None)):
+            self.bridge.stop_receipt(stamp)
+        job = self.bridge.poll(self.server, manifest, self.client_address[0],
+                               headset_wireless=wireless_state)
+        logs = document.get("headsetLogs")
+        if (self.bridge.headset_log_sink and isinstance(logs, list) and 0 < len(logs) <= 32
+                and self.bridge.server is self.server and not self.bridge.is_revoked()):
+            try:
+                acknowledgements["headsetLogAck"] = self.bridge.headset_log_sink(logs)
+            except Exception:
+                # A busy inbox must not break the heartbeat or lose queued events.
+                acknowledgements["headsetLogAck"] = []
+        self.respond(200, {"job": job,
+                           **acknowledgements,
                            "usbConnected": (self.bridge.usb_seen is not None and monotonic() - self.bridge.usb_seen <= 15),
                            "computerName": self.bridge.computer_name,
                            "computerSystem": {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "")})

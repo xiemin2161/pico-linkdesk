@@ -29,6 +29,8 @@ public final class InboxApkProvider extends ContentProvider {
 
     @Override
     public boolean onCreate() {
+        // Providers are initialized before both the spatial and ordinary entry points.
+        HeadsetLogQueue.install(getContext());
         return true;
     }
 

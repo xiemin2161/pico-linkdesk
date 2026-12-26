@@ -8,6 +8,9 @@ import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import org.json.JSONObject
+import com.picoforge.linkdesk.companion.HeadsetOperation.Op.*
+import com.picoforge.linkdesk.companion.HeadsetOperation.Step.*
+import com.picoforge.linkdesk.companion.HeadsetOperation.record
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,16 +35,21 @@ class SpatialActivity : SpatialLaunchActivity() {
     override fun onBackPressed() {
         when {
             panel.confirming -> panel.cancelConfirmation()
+            panel.confirmClose -> panel.finishClose(false)
             panel.migrationOpen -> panel.closeMigration()
-            panel.editing != null -> panel.editing = null
-            panel.helpOpen -> panel.helpOpen = false
+            panel.editing != null -> panel.cancelName()
+            panel.helpOpen -> panel.closeHelp()
             panel.filesOpen -> panel.backFromFiles()
-            else -> super.onBackPressed()
+            else -> {
+                record(PAGE_BACK, COMPLETED)
+                super.onBackPressed()
+            }
         }
     }
     private val panel get() = application as SpatialApplication
     private val handler = Handler(Looper.getMainLooper())
     private var wirelessRequestedInNewIntent = false
+    private val wirelessServiceChanged = Runnable { handler.post { panel.refresh() } }
     private val refresh = object : Runnable {
         override fun run() {
             panel.refresh()
@@ -52,6 +60,7 @@ class SpatialActivity : SpatialLaunchActivity() {
 
     override fun onResume() {
         super.onResume()
+        Wireless.watch(wirelessServiceChanged)
         panel.install = { MainActivity.installFile(this, it, panel::showNotice) }
         panel.installUpdate = { MainActivity.installUpdate(this, panel::showNotice) }
         panel.attachUpdate()
@@ -59,6 +68,7 @@ class SpatialActivity : SpatialLaunchActivity() {
         if (wirelessRequestedInNewIntent) wirelessRequestedInNewIntent = false
         else panel.changeWireless { Wireless.resume(this) }
         DirectJob.resume(this)
+        WirelessKeepOnJob.start(this)
         panel.setAwakePolling(true)
         handler.removeCallbacks(refresh)
         handler.post(refresh)
@@ -73,6 +83,7 @@ class SpatialActivity : SpatialLaunchActivity() {
     }
 
     override fun onPause() {
+        Wireless.unwatch(wirelessServiceChanged)
         handler.removeCallbacks(refresh)
         panel.setAwakePolling(false)
         panel.install = null
@@ -151,8 +162,11 @@ class SpatialApplication : Application() {
     internal fun toggleAwake() {
         if (!awakePolling || awakeBusy) return
         val enabled = awakeEnabled ?: return
+        val operation = if (enabled) AWAKE_DISABLE else AWAKE_ENABLE
+        record(operation, REQUESTED)
         val contact = awakeContact?.takeIf(::contactAvailable)
         if (contact == null) {
+            record(operation, FAILED)
             refreshAwake()
             showNotice("已断开电脑连接，请等待重新连接。")
             return
@@ -175,7 +189,11 @@ class SpatialApplication : Application() {
                 failure = (it as? IllegalStateException)?.message.orEmpty()
             }.getOrNull()
             handler.post {
-                if (writing) awakeBusy = false else readingAwake = false
+                if (writing) {
+                    awakeBusy = false
+                    record(if (action == "off") AWAKE_DISABLE else AWAKE_ENABLE,
+                        if (result?.enabled == (action == "on")) COMPLETED else FAILED)
+                } else readingAwake = false
                 if (generation == awakeGeneration && awakePolling) {
                     val current = result?.takeIf { contactAvailable(it.contact) }
                     awakeContact = current?.contact
@@ -223,6 +241,20 @@ class SpatialApplication : Application() {
 
     internal var install: ((TransferFolder.Entry) -> Unit)? = null
     internal var installUpdate: (() -> Unit)? = null
+    internal var confirmClose by mutableStateOf(false)
+        private set
+
+    internal fun requestClose() {
+        if (confirmClose) return
+        confirmClose = true
+        record(WIRELESS_MANUAL_DISABLE, OPENED)
+    }
+
+    internal fun finishClose(approved: Boolean) {
+        if (!confirmClose) return
+        confirmClose = false
+        record(WIRELESS_MANUAL_DISABLE, if (approved) APPROVED else CANCELED)
+    }
     internal val currentVersion by lazy { CompanionUpdate.current(this) }
     private val update = UpdateAction.INSTANCE
     internal var updateState by mutableStateOf(UpdateState(false, false, false, 0L, -1f, "检查更新"))
@@ -251,27 +283,68 @@ class SpatialApplication : Application() {
     internal fun updateClicked() = update.click(this, updateObserver)
 
     internal var helpOpen by mutableStateOf(false)
+        private set
+    internal var helpTopic by mutableStateOf<Pair<String, String>?>(null)
+        private set
+    internal fun explain(title: String, detail: String) {
+        helpTopic = title to detail
+        openHelp()
+    }
+    internal fun openHelp() {
+        helpOpen = true
+        record(HELP, OPENED)
+    }
+    internal fun closeHelp() {
+        helpTopic = null
+        helpOpen = false
+        record(HELP, COMPLETED)
+    }
+
     internal var filesOpen by mutableStateOf(false)
+        private set
+    internal fun openFiles() {
+        filesOpen = true
+        record(FILE_LIST, OPENED)
+    }
     internal var selected by mutableStateOf<TransferFolder.Entry?>(null)
     internal var fileAction by mutableStateOf("")
     internal fun backFromFiles() {
-        if (selected != null) selected = null else filesOpen = false
+        if (selected != null) {
+            record(fileOperation(fileAction), if (fileAction == "详情") COMPLETED else CANCELED)
+            selected = null
+        } else {
+            record(PAGE_BACK, COMPLETED)
+            filesOpen = false
+        }
     }
     internal var state by mutableStateOf(PanelState())
         private set
     internal var notice by mutableStateOf<String?>(null)
         private set
+    private var wirelessWasWaiting = false
     internal var editing by mutableStateOf<Pairing?>(null)
     internal var draftName by mutableStateOf("")
 
     internal fun editName(row: ComputerRow) {
         draftName = row.name
         editing = row.peer
+        record(COMPUTER_RENAME, OPENED)
+    }
+
+    internal fun cancelName() {
+        editing = null
+        record(COMPUTER_RENAME, CANCELED)
     }
 
     internal fun saveName(peer: Pairing, value: String) {
         if (editing !== peer) return
-        if (!peer.rename(this, value)) return showNotice("名称保存失败，请检查名称或配对状态。")
+        val operation = if (value.isEmpty()) COMPUTER_RESET_NAME else COMPUTER_RENAME
+        record(operation, REQUESTED)
+        if (!peer.rename(this, value)) {
+            record(operation, FAILED)
+            return showNotice("名称保存失败，请检查名称或配对状态。")
+        }
+        record(operation, SAVED)
         editing = null
         refresh()
         showNotice(if (value.isEmpty()) "已恢复默认名称。" else "已保存电脑名称。")
@@ -288,28 +361,33 @@ class SpatialApplication : Application() {
 
     internal fun openMigration() {
         if (confirming || !Pairing.needsSelection(this)) {
+            record(PAIR_MIGRATION, FAILED)
             refresh()
             return
         }
         migrationPeers = Pairing.all(this)
         migrationOpen = true
+        record(PAIR_MIGRATION, OPENED)
     }
 
-    internal fun closeMigration() {
+    internal fun closeMigration(completed: Boolean = false) {
         if (confirming) return
         migrationOpen = false
         migrationPeers = emptyList()
+        record(PAIR_MIGRATION, if (completed) COMPLETED else CANCELED)
     }
 
     internal fun offerKeep(peer: Pairing) {
         if (migrationOpen && !confirming && migrationPeers.any { it === peer }) {
             confirmation = PairingConfirmation(peer, PairingAction.KEEP)
+            record(PAIR_KEEP, OPENED)
         }
     }
 
     private fun confirmKeep(peer: Pairing) {
         val kept = peer.keep(this)
         if (kept == null) {
+            record(PAIR_KEEP, FAILED)
             closeMigration()
             refresh()
             showNotice("配对已变更，请重新打开「已配对电脑」。")
@@ -319,38 +397,58 @@ class SpatialApplication : Application() {
             WirelessHeartbeat.clear(it.pin)
             DirectJob.stop(this, it)
         }
-        closeMigration()
+        record(PAIR_KEEP, SAVED)
+        closeMigration(completed = true)
         DirectJob.start(this)
         refresh()
         showNotice("已保留所选电脑的配对。")
     }
 
     internal fun offerRemoval(peer: Pairing) {
-        if (confirming || !peer.isBound(this)) return
+        if (confirming || !peer.isBound(this)) {
+            record(PAIR_REMOVE, FAILED)
+            return
+        }
         confirmation = PairingConfirmation(peer, PairingAction.REMOVE)
+        record(PAIR_REMOVE, OPENED)
     }
 
     internal fun offerPairing(intent: Intent) {
         if (!intent.hasExtra("host") && !intent.hasExtra("token") && !intent.hasExtra("pin")) return
-        val next = Pairing.from(this, intent) ?: return showNotice("配对信息无效，请从电脑重新发起。")
+        record(PAIR, REQUESTED)
+        val next = Pairing.from(this, intent)
+        intent.removeExtra("host")
+        intent.removeExtra("token")
+        intent.removeExtra("pin")
+        if (next == null) {
+            record(PAIR, FAILED)
+            return showNotice("配对信息无效，请从电脑重新发起。")
+        }
         val status = next.checkRequest(this)
-        if (status != Pairing.REQUEST_READY) {
+        if (status != Pairing.REQUEST_READY && status != Pairing.REQUEST_REPLACE) {
+            record(PAIR, if (status == Pairing.REQUEST_STALE) EXPIRED else FAILED)
             showNotice(MainActivity.pairingRequestMessage(status))
             return
         }
         val pending = confirmation
         if (pending != null && (pending.action != PairingAction.PAIR ||
-                pending.peer.checkRequest(this) == Pairing.REQUEST_READY)) return
+                pending.peer.checkRequest(this) == Pairing.REQUEST_READY ||
+                pending.peer.checkRequest(this) == Pairing.REQUEST_REPLACE)) return
+        if (pending != null) record(PAIR, EXPIRED)
         confirmation = PairingConfirmation(next, PairingAction.PAIR)
+        record(PAIR, OPENED)
     }
 
-    internal fun cancelConfirmation(expected: PairingConfirmation? = confirmation) {
-        if (confirmation === expected) confirmation = null
+    internal fun cancelConfirmation(expected: PairingConfirmation? = confirmation, rejected: Boolean = false) {
+        if (expected == null || confirmation !== expected) return
+        confirmation = null
+        record(expected.action.operation, if (rejected && expected.action == PairingAction.PAIR) REJECTED else CANCELED)
     }
 
     internal fun confirmPairing(expected: PairingConfirmation) {
         if (confirmation !== expected) return
-        cancelConfirmation(expected)
+        confirmation = null
+        record(expected.action.operation, APPROVED)
         val peer = expected.peer
         when (expected.action) {
             PairingAction.KEEP -> {
@@ -359,20 +457,34 @@ class SpatialApplication : Application() {
             }
             PairingAction.REMOVE -> {
                 val removed = peer.forget(this)
+                record(PAIR_REMOVE, if (removed) COMPLETED else FAILED)
                 if (removed) {
                     WirelessHeartbeat.clear(peer.pin)
                     DirectJob.stop(this, peer)
                     DirectJob.startRevocations(this)
                 }
-                showNotice(if (removed) "已解除电脑配对。" else "配对已变更，请重新打开「已配对电脑」。")
+                showNotice(when {
+                    !removed -> "配对已变更，请重新打开「已配对电脑」。"
+                    else -> "已解除电脑配对。"
+                })
             }
             PairingAction.PAIR -> {
+                val replaced = Pairing.current(this)
                 val saved = peer.save(this)
                 if (saved == null) {
-                    showNotice(MainActivity.pairingRequestMessage(peer.checkRequest(this)))
+                    val status = peer.checkRequest(this)
+                    record(PAIR, if (status == Pairing.REQUEST_STALE) EXPIRED else FAILED)
+                    showNotice(MainActivity.pairingRequestMessage(status))
                 } else {
+                    record(PAIR, SAVED)
+                    if (replaced != null && replaced.pin != saved.pin) {
+                        WirelessHeartbeat.clear(replaced.pin)
+                        DirectJob.startRevocations(this)
+                    }
                     DirectJob.stop(this, saved)
-                    showNotice(if (DirectJob.startApproved(this, saved)) "已配对，正在连接电脑。" else "已配对，请点连接助手重试。")
+                    val scheduled = DirectJob.startApproved(this, saved)
+                    record(ASSISTANT_CONNECT, if (scheduled) STARTED else FAILED)
+                    showNotice(if (scheduled) "已配对，正在连接电脑。" else "已配对，请点连接助手重试。")
                 }
             }
         }
@@ -381,19 +493,33 @@ class SpatialApplication : Application() {
 
     internal fun toggleDirect(peer: Pairing) {
         val connect = !peer.isActive(this)
-        val current = peer.changeActive(this, connect) ?: return refresh()
+        val operation = when {
+            connect -> ASSISTANT_CONNECT
+            peer.status(this) == "等待连接" -> ASSISTANT_STOP_RETRY
+            else -> ASSISTANT_DISCONNECT
+        }
+        record(operation, REQUESTED)
+        val current = peer.changeActive(this, connect)
+        if (current == null) {
+            record(operation, FAILED)
+            return refresh()
+        }
         DirectJob.stop(this, current)
+        val scheduled = connect && DirectJob.start(this, current)
+        record(operation, if (!connect) COMPLETED else if (scheduled) STARTED else FAILED)
         showNotice(when {
             !connect -> "已断开与这台电脑的助手连接。"
-            DirectJob.start(this, current) -> "正在连接电脑。"
+            scheduled -> "正在连接电脑。"
             else -> "暂时无法连接，请重试。"
         })
         refresh()
     }
 
     internal fun disconnectWifi(peer: Pairing) {
+        record(WIRELESS_DISCONNECT, REQUESTED)
         val current = Pairing.current(this)?.takeIf { peer.isBound(this) }
         if (current == null) {
+            record(WIRELESS_DISCONNECT, FAILED)
             showNotice("配对已变更，请重新选择。")
             refresh()
             return
@@ -401,6 +527,7 @@ class SpatialApplication : Application() {
         val network = connectivity.activeNetwork?.takeIf(::isWifi)
             ?: connectivity.allNetworks.firstOrNull(::isWifi)
         if (network == null) {
+            record(WIRELESS_DISCONNECT, WIFI_REQUIRED)
             showNotice("当前没有可用的 Wi-Fi 连接，请连接后重试。")
             return
         }
@@ -419,6 +546,7 @@ class SpatialApplication : Application() {
             }.getOrDefault(false)
             handler.post {
                 if (disconnectingWifi === current) disconnectingWifi = null
+                record(WIRELESS_DISCONNECT, if (disconnected && current.isBound(this)) COMPLETED else FAILED)
                 when {
                     !current.isBound(this) -> showNotice("配对已变更，请重新打开「已配对电脑」。")
                     disconnected -> {
@@ -442,23 +570,69 @@ class SpatialApplication : Application() {
         launch {
             DefaultWindowContainer {
                 PicoTheme {
-                    LinkDeskPanel(this@SpatialApplication, state, notice, ::setAutomatic, ::toggleWireless)
+                    LinkDeskPanel(this@SpatialApplication, state, notice, ::toggleWireless)
                 }
             }
         }
     }
 
+
     internal fun refresh() {
-        if (!Wireless.enabled(this)) WirelessHeartbeat.reset()
+        val pending = confirmation
+        if (pending?.action == PairingAction.PAIR && pending.peer.checkRequest(this) == Pairing.REQUEST_STALE) {
+            confirmation = null
+            record(PAIR, EXPIRED)
+            showNotice(MainActivity.pairingRequestMessage(Pairing.REQUEST_STALE))
+        }
+        val current = Wireless.readEnabled(this)
+        if (current != true) WirelessHeartbeat.reset()
+        val peer = Pairing.current(this)
+        val connected = peer?.let { WirelessHeartbeat.connected(it.pin) } == true
+        val serviceReady = Wireless.refreshService(current, connected)
+        val confirming = Wireless.awaitingConfirmation()
+        val wasWaiting = wirelessWasWaiting
+        val supported = Wireless.supported(this)
+        val unsupported = Wireless.state(this) == WirelessSupport.State.UNSUPPORTED
+        val rolledBack = !(supported && confirming) && supported && Wireless.settingsRequired()
+        val stored = getSharedPreferences("wireless-flow", MODE_PRIVATE)
+        val lastKnownReady = stored.getBoolean("ready", false)
+        val input = WirelessFlow.Input().apply {
+            this.supported = supported
+            this.unsupported = unsupported
+            this.rawEnabled = current
+            this.serviceReady = serviceReady
+            this.confirming = confirming
+            this.connected = connected
+            this.rolledBack = rolledBack
+            this.serviceProbePending = Wireless.serviceProbePending()
+            this.lastKnownReady = lastKnownReady
+        }
+        val flow = WirelessFlow.resolve(input)
+        if (flow.rememberReady && !lastKnownReady) {
+            stored.edit().putBoolean("ready", true).apply()
+        } else if (flow.clearMemory && lastKnownReady) {
+            stored.edit().remove("ready").apply()
+        }
         state = PanelState(
-            supported = Wireless.supported(this),
-            unsupported = Wireless.state(this) == WirelessSupport.State.UNSUPPORTED,
-            enabled = Wireless.enabled(this),
+            requested = rolledBack,
+            confirming = confirming,
+            supported = supported,
+            unsupported = unsupported,
+            enabled = flow.ready,
+            rawEnabled = current == true,
+            wirelessKnown = current != null,
+            serviceReady = serviceReady,
+            serviceProbePending = Wireless.serviceProbePending(),
             automatic = Wireless.automatic(this),
             needsSelection = Pairing.needsSelection(this),
-            computer = Pairing.current(this)?.let { ComputerRow(it, it.status(this), it.usbConnected(this),
-                WirelessHeartbeat.connected(it.pin), it.displayName(this), it.hasAlias(this), it.computerSystem(this)) },
+            computer = peer?.let { ComputerRow(it, it.status(this), it.usbConnected(this),
+                connected, it.displayName(this), it.hasAlias(this), it.computerSystem(this)) },
+            flow = flow,
         )
+        wirelessWasWaiting = flow.waiting
+        if (wasWaiting && !flow.waiting && flow.completionNotice.isNotEmpty()) {
+            showNotice(flow.completionNotice)
+        }
         refreshAwake()
     }
 
@@ -467,22 +641,24 @@ class SpatialApplication : Application() {
             action()
             message?.let(::showNotice)
         } catch (error: IllegalStateException) {
-            showNotice(error.message ?: "无线调试设置失败，请重试。")
+            showNotice(WirelessFlow.failureMessage(error))
         } finally {
             refresh()
         }
     }
 
-    private fun setAutomatic(enabled: Boolean) {
-        changeWireless(if (enabled) "自动开启已设置。" else "自动开启已关闭。") {
-            Wireless.setAutomatic(this, enabled)
-        }
-    }
-
     private fun toggleWireless() {
-        val enabled = Wireless.enabled(this)
-        changeWireless(if (enabled) "无线调试已关闭。" else "已请求开启无线调试，请按头显系统提示允许当前 Wi-Fi 网络。") {
-            Wireless.setEnabled(this, !enabled)
+        val view = state.flow
+        if (!view.actionEnabled) return
+        val enabled = view.ready
+        changeWireless {
+            if (enabled) {
+                Wireless.disable(this)
+                showNotice(WirelessFlow.CLOSED)
+            } else {
+                Wireless.startManual(this)
+                showNotice(if (Wireless.awaitingConfirmation()) WirelessFlow.STARTING else WirelessFlow.READY)
+            }
         }
     }
 
@@ -493,17 +669,28 @@ class SpatialApplication : Application() {
     }
 }
 
-internal enum class PairingAction { PAIR, REMOVE, KEEP }
+internal enum class PairingAction(val operation: HeadsetOperation.Op) {
+    PAIR(HeadsetOperation.Op.PAIR),
+    REMOVE(HeadsetOperation.Op.PAIR_REMOVE),
+    KEEP(HeadsetOperation.Op.PAIR_KEEP),
+}
 
 internal class PairingConfirmation(val peer: Pairing, val action: PairingAction)
 
 internal data class PanelState(
+    val requested: Boolean = false,
+    val confirming: Boolean = false,
     val supported: Boolean = false,
     val unsupported: Boolean = false,
     val enabled: Boolean = false,
+    val rawEnabled: Boolean = false,
+    val wirelessKnown: Boolean = false,
+    val serviceReady: Boolean = false,
+    val serviceProbePending: Boolean = false,
     val automatic: Boolean = false,
     val needsSelection: Boolean = false,
     val computer: ComputerRow? = null,
+    val flow: WirelessFlow.View = WirelessFlow.initial(),
 )
 
 internal data class ComputerRow(val peer: Pairing, val status: String, val usb: Boolean, val wireless: Boolean,

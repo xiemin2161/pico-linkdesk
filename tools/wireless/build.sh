@@ -54,11 +54,11 @@ python_root="$(python3.12 -I -S -c 'import sys;print(sys.prefix)')"
 mkdir -p "$resources/bin" "$resources/lib/python3.12/lib-dynload"
 cp "$python_root/lib/python3.12/LICENSE.txt" "$resources/lib/python3.12/lib-dynload/"
 cp "$sdk/adb" "$python_root/bin/python3.12" "$resources/bin/"
-cp "$sdk/NOTICE.txt" "$python_root/lib/python3.12/LICENSE.txt" tools/deploy/{wireless,direct_session,direct_link,desk,clipboard_image,cleanup,device_files,packages,openxr_port,task_events}.py "$resources/"
+cp "$sdk/NOTICE.txt" "$python_root/lib/python3.12/LICENSE.txt" tools/deploy/{wireless,device_flow_model,direct_session,direct_link,desk,clipboard_image,cleanup,device_files,packages,openxr_port,task_events}.py "$resources/"
 (cd "$python_root/lib/python3.12" && /usr/bin/zip -q -r "$resources/lib/python312.zip" . -i '*.py' -x 'site-packages/*' 'test/*' 'ensurepip/*' 'idlelib/*' 'tkinter/*')
 FORGE_ROOT="$stage" "$resources/bin/python3.12" -I -S "$resources/wireless.py" --help >/dev/null
 "$resources/bin/adb" version >/dev/null
-FORGE_ROOT="$stage" "$resources/bin/python3.12" -I -S -B -c 'import sys;sys.path.insert(0,sys.argv[1]);import desk,cleanup,device_files,packages,direct_session,direct_link,ssl' "$resources"
+FORGE_ROOT="$stage" "$resources/bin/python3.12" -I -S -B -c 'import sys;sys.path.insert(0,sys.argv[1]);import desk,cleanup,device_files,packages,direct_session,direct_link,device_flow_model,ssl' "$resources"
 build=$(date -u +%Y%m%d%H%M%S)
 compiler=(xcrun swiftc -target arm64-apple-macosx14.0 -parse-as-library -module-cache-path "$work/modules")
 [[ -z "$dev_app" ]] || compiler+=(-D DEBUG)
@@ -67,7 +67,7 @@ artwork=tools/wireless/companion/spatial/src/main/res/drawable
 "$stage/makeicon" "$stage/AppIcon.iconset" "$artwork"
 cp "$stage/AppIcon.iconset/icon_512x512@2x.png" "$resources/LinkDesk.png"
 iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-"${compiler[@]}" -O "$PWD/tools/wireless/"{Assistant,DirectLink,MicrophoneGuard,WandRecovery,InputSection,Clipboard,Capture,InstanceLifecycle}.swift -o "$app/Contents/MacOS/VRLinkDesk"
+"${compiler[@]}" -O "$PWD/tools/wireless/"{Assistant,DeviceFlow,DirectLink,MicrophoneGuard,WandRecovery,InputSection,Clipboard,Capture,InstanceLifecycle}.swift -o "$app/Contents/MacOS/VRLinkDesk"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

@@ -4,22 +4,29 @@ import SwiftUI
 
 private struct DirectRequest: Encodable {
     let op: String
+    var pairingGeneration: String? = nil
     var token: String? = nil
     var usbToken: String? = nil
     var wirelessToken: String? = nil
     var verifyPairing: Bool? = nil
     var wifiVerificationPending: Bool? = nil
+    var replaceExisting: Bool? = nil
 }
 
 private struct DirectReply<Value: Decodable>: Decodable {
     let ok: Bool
     let error: String?
+    let errorCode: String?
     let data: Value?
 }
 
 private struct DirectLinkError: LocalizedError {
     let errorDescription: String?
-    init(_ message: String) { errorDescription = message }
+    let code: String?
+    init(_ message: String, code: String? = nil) {
+        errorDescription = message
+        self.code = code
+    }
 }
 
 private final class DirectLinkProcess {
@@ -68,7 +75,7 @@ private final class DirectLinkProcess {
                 unread.removeSubrange(...end)
                 let reply = try JSONDecoder().decode(DirectReply<Value>.self,from:line)
                 if reply.ok, let value = reply.data { return value }
-                throw DirectLinkError(reply.error ?? "头显助手未返回操作结果。")
+                throw DirectLinkError(reply.error ?? "头显助手未返回操作结果。", code: reply.errorCode)
             }
             let chunk = output.availableData
             guard !chunk.isEmpty, unread.count + chunk.count <= 64 * 1024 * 1024 else {
@@ -82,13 +89,19 @@ private final class DirectLinkProcess {
 final class DirectSession: ObservableObject {
     struct Status: Decodable {
         let awakeRevision: String?
-        let paired: Bool, online: Bool, host: String
+        let paired: Bool
+        var online: Bool
+        let host: String
         let awaitingConfirmation: Bool?
         let usbPairingVerified: Bool?
         let pairingHint: String?
         let headsetToken: String?
+        var pairedDeviceLabel: String? = nil
+        var companionVersion: String? = nil
         let headsetAddress: String?
-        var wirelessAutomatic: Bool?, wirelessEnabled: Bool?, wirelessSupported: Bool?
+        var wirelessAutomatic: Bool?, wirelessEnabled: Bool?, wirelessReady: Bool? = nil, wirelessSupported: Bool?
+        var pairingGeneration: String?
+        var usbDebuggingEnabled: Bool?
         var hasPairing: Bool { paired || awaitingConfirmation == true }
         var verifiedHeadsetToken: String? {
             guard paired, (online || usbPairingVerified == true), let headsetToken, !headsetToken.isEmpty else { return nil }
@@ -97,13 +110,19 @@ final class DirectSession: ObservableObject {
     }
 
     @Published private(set) var status: Status?
+    private(set) var lastContact: Date?
+    private(set) var lastChecked: Date?
+    private(set) var revision = 0
     @Published private(set) var pending: String?
     @Published private(set) var pendingOperation: String?
     @Published private(set) var pairingAwaitingStatus = false
+    @Published private(set) var replacePairingToken: String?
     private let queue = DispatchQueue(label:"com.picoforge.wireless.direct",qos:.userInitiated)
     private var worker: DirectLinkProcess?
     private var checking = false
     private var afterPairing: ((Status?) -> Void)?
+    private var pairEnableAuto = false
+    private var replacePairingEnableAuto = false
 
     @MainActor func beginUpdateHandoff() async throws -> Bool {
         try await withCheckedThrowingContinuation { continuation in
@@ -174,10 +193,17 @@ final class DirectSession: ObservableObject {
     func refresh(_ link: Link? = nil, retry: Bool = true, verifyPairing: Bool = false) {
         guard !checking, pending == nil else { return }
         checking = true
+        let expected = revision
         request(DirectRequest(op:"status", usbToken:link.map { $0.usb ? ($0.autoToken ?? "") : "" }, wirelessToken:link.map { $0.wifiConnected ? ($0.target ?? "") : "" }, verifyPairing:verifyPairing || afterPairing != nil, wifiVerificationPending:link?.wifiVerificationPending),Status.self) { result in
             self.checking = false
+            guard self.revision == expected else { return }
             switch result {
             case .success(let status):
+                if self.status?.headsetToken != status.headsetToken || self.status?.pairingGeneration != status.pairingGeneration {
+                    self.lastContact = nil
+                }
+                self.lastChecked = Date()
+                if status.online { self.lastContact = self.lastChecked }
                 self.status = status
                 self.pairingAwaitingStatus = false
                 if status.awaitingConfirmation != true {
@@ -188,7 +214,11 @@ final class DirectSession: ObservableObject {
             case .failure:
                 if retry { self.refresh(link, retry:false, verifyPairing:verifyPairing) }
                 else {
-                    self.status = nil
+                    let pairingPending = self.pairingAwaitingStatus || self.afterPairing != nil
+                    if pairingPending { self.status = nil }
+                    else if Date().timeIntervalSince(self.lastContact ?? .distantPast) >= 15 {
+                        self.status?.online = false
+                    }
                     self.pairingAwaitingStatus = false
                     let complete = self.afterPairing
                     self.afterPairing = nil
@@ -201,6 +231,7 @@ final class DirectSession: ObservableObject {
     private func perform(_ request: DirectRequest, pending title: String, model: Model, done: (() -> Void)? = nil) {
         guard pending == nil, !model.installingUpdate, model.installedUpdateVersion == nil else { return }
         model.notice = ""
+        revision += 1
         pending = title
         pendingOperation = request.op
         self.request(request,String.self) { result in
@@ -211,19 +242,30 @@ final class DirectSession: ObservableObject {
                 if request.op == "pair" { self.pairingAwaitingStatus = true }
                 model.toast(message)
                 done?()
-            case .failure(let error): model.toast(error.localizedDescription,error:true)
+            case .failure(let error):
+                if request.op == "pair", request.replaceExisting != true,
+                   let failure = error as? DirectLinkError, failure.code == "PAIR_OTHER_COMPUTER_BOUND",
+                   let token = request.token {
+                    self.replacePairingToken = token
+                    self.replacePairingEnableAuto = self.pairEnableAuto
+                } else {
+                    model.toast(error.localizedDescription,error:true)
+                }
             }
+            if request.op == "pair" { self.pairEnableAuto = false }
             self.refresh(model.link, verifyPairing:model.currentPairingNeedsRepair)
         }
     }
 
-    func pair(_ token: String, using model: Model, enableAuto: Bool = false) {
+    func pair(_ token: String, using model: Model, enableAuto: Bool = false, replaceExisting: Bool = false) {
         guard model.link.autoAvailable == true, model.link.autoToken == token else {
             model.toast("USB 头显连接已变化，请重新连接后再配对。",error:true)
             return
         }
         guard !pairingAwaitingStatus, status?.awaitingConfirmation != true else { return }
-        perform(DirectRequest(op:"pair",token:token),pending:"正在启动头显配对，请在头显中确认…",model:model) {
+        pairEnableAuto = enableAuto
+        perform(DirectRequest(op:"pair",token:token,replaceExisting:replaceExisting ? true : nil),
+                pending:"正在启动头显配对，请在头显中确认…",model:model) {
             self.afterPairing = { status in
                 guard status?.verifiedHeadsetToken == token else {
                     model.toast(status?.pairingHint ?? "未能确认头显配对，请重新连接 USB 后再试。",error:true)
@@ -235,14 +277,42 @@ final class DirectSession: ObservableObject {
                         return
                     }
                     model.perform("auto-on",token:token)
+                } else {
+                    model.perform("prepare",token:token)
                 }
             }
         }
     }
 
-    func unpair(using model: Model) {
-        perform(DirectRequest(op:"unpair"),pending:"正在解除头显助手配对…",model:model) {
+    func confirmReplacePairing(using model: Model) {
+        guard let token = replacePairingToken else { return }
+        let enableAuto = replacePairingEnableAuto
+        replacePairingToken = nil
+        replacePairingEnableAuto = false
+        pair(token,using:model,enableAuto:enableAuto,replaceExisting:true)
+    }
+
+    func cancelReplacePairing() {
+        replacePairingToken = nil
+        replacePairingEnableAuto = false
+    }
+
+    func cancelPairing(using model: Model, resend: Bool) {
+        guard status?.awaitingConfirmation == true, pending == nil else { return }
+        let target = model.link.autoToken
+        afterPairing = nil
+        perform(DirectRequest(op:"pair-cancel",pairingGeneration:status?.pairingGeneration),pending:"正在取消配对请求…",model:model) {
+            self.pairingAwaitingStatus = false
             self.status = nil
+            if resend, let target { self.pair(target,using:model) }
+        }
+    }
+
+    func unpair(using model: Model, local: Bool = false) {
+        guard status?.paired == true, !isOtherHeadset(model), model.connectionOperation.isEmpty, !model.working else { return }
+        perform(DirectRequest(op:local ? "unpair-local" : "unpair",pairingGeneration:status?.pairingGeneration),pending:"正在解除头显助手配对…",model:model) {
+            self.status = nil
+            self.lastContact = nil
             model.perform()
         }
     }
@@ -267,7 +337,8 @@ struct DirectLinkRows: View {
                     .help(hint)
                 DeskAction(hasPairing ? "核验配对" : "USB 配对",icon:"link",loading:session.pendingOperation == "pair" || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true) { model.showDirectPairing() }
                     .frame(width:100)
-                    .disabled(model.link.autoAvailable != true || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true)
+                    .disabled(model.link.autoAvailable != true || model.busy == "repair-companion"
+                              || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true)
                     .help(hint)
                 if hasPairing {
                     DeskAction("解除配对",icon:"link.badge.minus",role:.destructive,loading:session.pendingOperation == "unpair") { confirmingUnpair = true }

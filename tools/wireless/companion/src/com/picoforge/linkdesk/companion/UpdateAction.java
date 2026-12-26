@@ -6,6 +6,9 @@ import android.os.Looper;
 import android.os.SystemClock;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import static com.picoforge.linkdesk.companion.HeadsetOperation.Op.*;
+import static com.picoforge.linkdesk.companion.HeadsetOperation.Step.*;
+import static com.picoforge.linkdesk.companion.HeadsetOperation.record;
 
 /** Process-wide state for the ordinary and spatial update buttons. Called on the main thread. */
 final class UpdateAction {
@@ -59,12 +62,16 @@ final class UpdateAction {
         checkedAt = now;
         Context app = context.getApplicationContext();
         begin(false);
-        if (manual) report(observer, "正在检查更新。");
+        if (manual) {
+            record(UPDATE_CHECK, REQUESTED);
+            report(observer, "正在检查更新。");
+        }
         new Thread(() -> {
             try {
                 CompanionUpdate update = CompanionUpdate.check(app);
                 handler.post(() -> {
                     available = update;
+                    if (manual || update != null) record(UPDATE_CHECK, update == null ? CURRENT : AVAILABLE);
                     finish();
                     if (update != null) report(observer, "发现新版本 " + update.version + "。");
                     else if (manual) report(observer, "当前已是最新版本。");
@@ -72,11 +79,13 @@ final class UpdateAction {
             } catch (CompanionUpdate.NoHeadsetPackage missing) {
                 handler.post(() -> {
                     available = null;
+                    if (manual) record(UPDATE_CHECK, FAILED);
                     finish();
                     if (manual) report(observer, "新版本暂无可用头显安装包。");
                 });
             } catch (Exception error) {
                 handler.post(() -> {
+                    if (manual) record(UPDATE_CHECK, FAILED);
                     finish();
                     if (manual) report(observer, "无法检查更新，请检查网络后重试。");
                 });
@@ -87,6 +96,7 @@ final class UpdateAction {
     private void download(Context context, Observer observer, CompanionUpdate update) {
         Context app = context.getApplicationContext();
         begin(true);
+        record(UPDATE_DOWNLOAD, REQUESTED);
         report(observer, "正在下载并验证更新。");
         new Thread(() -> {
             try {
@@ -104,12 +114,14 @@ final class UpdateAction {
                     }
                 });
                 handler.post(() -> {
+                    record(UPDATE_DOWNLOAD, COMPLETED);
                     finish();
                     if (observers.contains(observer)) observer.install();
                     else for (Observer active : observers) active.notice("更新已下载，请点击更新继续安装。");
                 });
             } catch (Exception error) {
                 handler.post(() -> {
+                    record(UPDATE_DOWNLOAD, FAILED);
                     finish();
                     report(observer, "下载或验证更新失败，请重试。");
                 });

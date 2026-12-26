@@ -20,6 +20,7 @@ final class Pairing {
     static final int REQUEST_BOUND = 1;
     static final int REQUEST_MIGRATION = 2;
     static final int REQUEST_STALE = 3;
+    static final int REQUEST_REPLACE = 4;
     private static final String BOUND_PIN = "binding_pin";
     private static final String BINDING_CONFLICT = "binding_conflict";
     private static final String BINDING_REVISION = "binding_revision";
@@ -31,13 +32,14 @@ final class Pairing {
     private final String lease;
     private final String requestRevision;
     private final long receivedAt;
+    private final boolean replaceExisting;
 
     private Pairing(String host, String pin, String token, String name, int jobId, String lease) {
-        this(host, pin, token, name, jobId, lease, null, -1);
+        this(host, pin, token, name, jobId, lease, null, -1, false);
     }
 
     private Pairing(String host, String pin, String token, String name, int jobId, String lease,
-                    String requestRevision, long receivedAt) {
+                    String requestRevision, long receivedAt, boolean replaceExisting) {
         this.host = host;
         this.pin = pin;
         this.token = token;
@@ -46,6 +48,7 @@ final class Pairing {
         this.lease = lease;
         this.requestRevision = requestRevision;
         this.receivedAt = receivedAt;
+        this.replaceExisting = replaceExisting;
     }
 
     static Pairing parse(String host, String pin, String token) {
@@ -164,6 +167,7 @@ final class Pairing {
             String name = cleanName(intent.getStringExtra("computerName"));
             String sentRevision = intent.getStringExtra("pairingRevision");
             String sentAt = intent.getStringExtra("pairingRequestedAt");
+            boolean replaceExisting = intent.getBooleanExtra("replaceExisting", false);
             long received = SystemClock.elapsedRealtime();
             if (intent.hasExtra("pairingRevision") || intent.hasExtra("pairingRequestedAt")) {
                 if (sentRevision == null || !REVISION.matcher(sentRevision).matches()
@@ -173,7 +177,7 @@ final class Pairing {
                 received -= Math.max(0, age);
             }
             return new Pairing(pair.host, pair.pin, pair.token, name, 0, null,
-                    sentRevision == null ? revision(context) : sentRevision, received);
+                    sentRevision == null ? revision(context) : sentRevision, received, replaceExisting);
         } catch (RuntimeException malformedIntent) {
             return null;
         } finally {
@@ -183,6 +187,7 @@ final class Pairing {
             intent.removeExtra("computerName");
             intent.removeExtra("pairingRevision");
             intent.removeExtra("pairingRequestedAt");
+            intent.removeExtra("replaceExisting");
         }
     }
 
@@ -315,28 +320,42 @@ final class Pairing {
             migrate(prefs);
             if (prefs.getBoolean(BINDING_CONFLICT, false)) return REQUEST_MIGRATION;
             Pairing prior = current(prefs);
-            if (prior != null && (!prior.pin.equals(pin) || !prior.token.equals(token))) return REQUEST_BOUND;
+            boolean replacing = prior != null && (!prior.pin.equals(pin) || !prior.token.equals(token));
+            if (replacing && !replaceExisting) return REQUEST_BOUND;
             long age = SystemClock.elapsedRealtime() - receivedAt;
             if (!prefs.getString(BINDING_REVISION, "").equals(requestRevision)
                     || age < 0 || age >= REQUEST_LIFETIME_MS || prefs.contains(retiredKey())) return REQUEST_STALE;
-            return REQUEST_READY;
+            return replacing ? REQUEST_REPLACE : REQUEST_READY;
+        }
+    }
+
+    boolean replacesCurrent(Context context) {
+        synchronized (Pairing.class) {
+            SharedPreferences prefs = settings(context);
+            migrate(prefs);
+            Pairing prior = current(prefs);
+            return prior != null && (!prior.pin.equals(pin) || !prior.token.equals(token));
         }
     }
 
     Pairing save(Context context) {
         synchronized (Pairing.class) {
-            if (checkRequest(context) != REQUEST_READY) return null;
+            int request = checkRequest(context);
+            if (request != REQUEST_READY && request != REQUEST_REPLACE) return null;
             SharedPreferences prefs = settings(context);
             Pairing prior = current(prefs);
-            if (prior != null && host.equals(prior.host)) return prior;
-            int id = prior == null ? prefs.getInt("next_job_id", FIRST_JOB) : prior.jobId;
+            boolean replacing = prior != null && (!prior.pin.equals(pin) || !prior.token.equals(token));
+            if (prior != null && !replacing && host.equals(prior.host)) return prior;
+            int id = prior == null || replacing ? prefs.getInt("next_job_id", FIRST_JOB) : prior.jobId;
             SharedPreferences.Editor edit = prefs.edit();
-            if (prior == null) edit.putInt("next_job_id", id + 2);
-            write(edit, id, prior == null || prior.isActive(context));
-            if (prior != null && name.isEmpty()) edit.putString(key("name"), prior.name);
+            if (replacing) prior.retire(edit);
+            if (prior == null || replacing) edit.putInt("next_job_id", id + 2);
+            write(edit, id, replacing || prior == null || prior.isActive(context));
+            if (prior != null && !replacing && name.isEmpty()) edit.putString(key("name"), prior.name);
             edit.putString(BOUND_PIN, pin).putString(BINDING_REVISION, UUID.randomUUID().toString())
                     .remove(key("last_contact")).remove(key("usb_connected"));
-            return edit.commit() ? stored(prefs, pin) : null;
+            if (!edit.commit()) return null;
+            return stored(prefs, pin);
         }
     }
 
@@ -390,7 +409,8 @@ final class Pairing {
             if (!isBound(context)) return false;
             SharedPreferences.Editor edit = settings(context).edit();
             retire(edit);
-            return edit.remove(BOUND_PIN).putString(BINDING_REVISION, UUID.randomUUID().toString()).commit();
+            if (!edit.remove(BOUND_PIN).putString(BINDING_REVISION, UUID.randomUUID().toString()).commit()) return false;
+            return true;
         }
     }
 

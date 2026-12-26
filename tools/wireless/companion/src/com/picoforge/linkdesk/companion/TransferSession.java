@@ -1,5 +1,9 @@
 package com.picoforge.linkdesk.companion;
 
+import static com.picoforge.linkdesk.companion.HeadsetOperation.Op.*;
+import static com.picoforge.linkdesk.companion.HeadsetOperation.Step.*;
+import static com.picoforge.linkdesk.companion.HeadsetOperation.record;
+
 import android.content.Context;
 import android.net.Network;
 import android.os.SystemClock;
@@ -53,11 +57,19 @@ final class TransferSession {
         TransferFolder folder = new TransferFolder(context);
         List<TransferFolder.Entry> entries = folder.transferEntries();
         requireCurrent();
+        Boolean wirelessEnabled = Wireless.readEnabled(context);
+        boolean wirelessReady = Wireless.refreshService(wirelessEnabled, false);
         JSONObject response;
+        List<String> logs = HeadsetLogQueue.batch(context, pairing);
         HttpsURLConnection poll = client.post("/v1/poll", TransferFolder.manifest(folder.folder(), entries)
+                .put("headsetLogs", new org.json.JSONArray(logs))
+                .put("companionVersion", CompanionUpdate.current(context))
                 .put("awakeRevision", WirelessHeartbeat.awakeRevision)
                 .put("wirelessAutomatic", Wireless.automaticPreference(context))
-                .put("wirelessEnabled", Wireless.enabled(context))
+                .put("wirelessEnabled", wirelessEnabled)
+                .put("wirelessReady", wirelessReady)
+                .put("usbDebuggingEnabled", Wireless.usbDebuggingEnabled(context))
+                .put("wirelessStopNonce", Wireless.confirmedStop(context, pairing.pin))
                 .put("wirelessSupported", Wireless.supported(context)));
         try {
             expectSuccess(poll);
@@ -66,8 +78,11 @@ final class TransferSession {
             client.finish(poll);
         }
         requireCurrent();
+        HeadsetLogQueue.ack(context, pairing, logs, response.optJSONArray("headsetLogAck"));
+        boolean wasConnected = "已连接".equals(pairing.status(context));
         pairing.contact(context, true, response.optString("computerName", ""),
                 response.optString("computerSystem", ""), usbConnected(response));
+        if (!wasConnected && "已连接".equals(pairing.status(context))) record(ASSISTANT_CONNECT, CONNECTED);
         JSONObject job = response.optJSONObject("job");
         if (job == null) {
             return;
@@ -87,6 +102,9 @@ final class TransferSession {
             result(path, false);
             return;
         }
+        HeadsetOperation.Op operation = "receive".equals(kind) ? FILE_SEND :
+                "delete".equals(kind) ? FILE_REMOTE_DELETE : FILE_RECEIVE;
+        record(operation, REQUESTED);
         try {
             Object rawMkdir = job.opt("mkdir");
             if (job.has("mkdir") && !(rawMkdir instanceof Boolean)) throw new IOException("无效的目录任务");
@@ -96,6 +114,7 @@ final class TransferSession {
             if ("receive".equals(kind)) {
                 if (mkdir || !directories.isEmpty()) throw new IOException("不支持从子目录读取文件");
                 upload(path, find(entries, job.optString("fileId"), name, size));
+                record(operation, COMPLETED);
                 return;
             }
             if (!pairing.received(context, id)) {
@@ -113,11 +132,13 @@ final class TransferSession {
                 pairing.markReceived(context, id);
             }
         } catch (IOException | RuntimeException error) {
+            record(operation, FAILED);
             requireCurrent();
             result(path, false);
             return;
         }
         result(path, true);
+        record(operation, COMPLETED);
     }
 
     static boolean usbConnected(JSONObject response) {

@@ -73,6 +73,43 @@ class DirectLinkTests(unittest.TestCase):
         self.assertEqual(status, 200)
         return json.loads(body)["job"]
 
+    def test_retired_wake_requests_cannot_activate_wireless(self):
+        status, body = self.request("POST", "/v1/wireless-wake", {})
+        self.assertEqual(status, 404)
+        self.assertNotIn(b"enableWireless", body)
+
+    def test_headset_logs_authenticated_poll_receipt_and_retry(self):
+        from unittest.mock import Mock
+        ingest = self.bridge.headset_log_sink = Mock(side_effect=[OSError(), ["accepted"]])
+        body = dict(SHARED, headsetLogs=["one"])
+        self.bridge.require_single_pairing = True
+        headers = {"X-LinkDesk-Pairing": "single"}
+        def send(payload):
+            status, data = self.request("POST", "/v1/poll", payload, headers=headers)
+            self.assertEqual(status, 200)
+            return json.loads(data)
+        self.assertEqual(self.request("POST", "/v1/poll", body, token="wrong")[0], 401)
+        self.assertEqual(self.request("POST", "/v1/poll", body)[0], 403)
+        for lines in ([], "bad", ["one"] * 33):
+            self.assertNotIn("headsetLogAck", send(dict(SHARED, headsetLogs=lines)))
+        ingest.assert_not_called()
+        self.assertEqual(send(body)["headsetLogAck"], [])
+        self.assertEqual(send(body)["headsetLogAck"], ["accepted"])
+        self.bridge.revoke()
+        self.assertEqual(self.request("POST", "/v1/poll", body, headers=headers)[0], 401)
+        self.assertEqual(ingest.call_count, 2)
+
+    def test_shutdown_receipt_requires_authenticated_disabled_state(self):
+        receipts = []
+        self.bridge.stop_receipt = receipts.append
+        doc = dict(SHARED, wirelessEnabled=False, wirelessAutomatic=False, wirelessStopNonce="1234567890123")
+        self.assertNotEqual(self.request("POST", "/v1/poll", doc, token="wrong")[0], 200)
+        self.poll(dict(doc, wirelessEnabled=True))
+        self.poll(dict(doc, wirelessAutomatic=True))
+        self.assertFalse(receipts)
+        self.poll(doc)
+        self.assertEqual(receipts, ["1234567890123"])
+
     def test_disconnect_wifi_requires_auth_and_empty_object(self):
         with patch.object(self.bridge, "disconnect_action", return_value={"ok": True}) as action:
             self.assertEqual(self.request("POST", "/v1/disconnect-wifi", {}, token="c" * 64)[0], 401)
@@ -121,7 +158,8 @@ class DirectLinkTests(unittest.TestCase):
             self.assertFalse(json.loads(self.request("POST", "/v1/poll", SHARED)[1])["usbConnected"])
 
     def test_wireless_settings_are_fresh_authenticated_booleans(self):
-        manifest = dict(SHARED, wirelessAutomatic=True, wirelessEnabled=False, wirelessSupported=True)
+        manifest = dict(SHARED, wirelessAutomatic=True, wirelessEnabled=False,
+                        wirelessReady=False, wirelessSupported=True, usbDebuggingEnabled=True)
         with patch.object(direct_link, "monotonic", return_value=100):
             self.assertEqual(self.request("POST", "/v1/poll", manifest, token="c"*64)[0], 401)
             self.assertNotIn("wirelessAutomatic", self.bridge.status())
@@ -129,14 +167,26 @@ class DirectLinkTests(unittest.TestCase):
             state = self.bridge.status()
             self.assertIs(state["wirelessAutomatic"], True)
             self.assertIs(state["wirelessEnabled"], False)
+            self.assertIs(state["wirelessReady"], False)
             self.assertIs(state["wirelessSupported"], True)
+            self.assertIs(state["usbDebuggingEnabled"], True)
         with patch.object(direct_link, "monotonic", return_value=101 + direct_link.ONLINE_SECONDS):
             self.bridge.last_seen = direct_link.monotonic()
             self.assertTrue(self.bridge.status()["online"])
             self.assertNotIn("wirelessEnabled", self.bridge.status())
-        self.poll(dict(SHARED, wirelessAutomatic="false", wirelessEnabled=1))
+        self.poll(dict(SHARED, wirelessAutomatic="false", wirelessEnabled=1, wirelessReady="true"))
         self.assertTrue(self.bridge.status()["online"])
         self.assertTrue(all(field not in self.bridge.status() for field in direct_link.HEADSET_WIRELESS_FIELDS))
+
+    def test_companion_version_requires_fresh_valid_report(self):
+        self.poll(dict(SHARED, companionVersion="0.98.1"))
+        self.assertEqual(self.bridge.status()["companionVersion"], "0.98.1")
+        for invalid in (True, 981, None, "0.98.1\n", "0.98", "1.0.1-beta"):
+            self.poll(dict(SHARED, companionVersion=invalid))
+            self.assertNotIn("companionVersion", self.bridge.status())
+        self.poll(dict(SHARED, companionVersion="0.98.0"))
+        self.poll()
+        self.assertNotIn("companionVersion", self.bridge.status())
 
     def test_awake_event_is_stable_until_next_change(self):
         self.poll()
@@ -334,6 +384,17 @@ class DirectLinkTests(unittest.TestCase):
 
 
 class CastAddressTests(unittest.TestCase):
+    def test_poll_timeout_cannot_keep_closed_assistant_online(self):
+        bridge = direct_link.Bridge("192.168.1.3", TOKEN, None, None)
+        bridge.server = object()
+        manifest = ("共享文件", {}, True, False)
+        with patch.object(direct_link, "monotonic", return_value=100) as now, patch.object(
+                bridge.changed, "wait_for", side_effect=lambda *a, **kw: setattr(now, "return_value", 105)):
+            bridge.poll(bridge.server, manifest)
+            self.assertTrue(bridge.status()["online"])
+            now.return_value = 116
+            self.assertFalse(bridge.status()["online"])
+
     def test_recent_authenticated_peer_and_conflict(self):
         bridge = direct_link.Bridge("192.168.1.3", TOKEN, None, None)
         bridge.server = object()

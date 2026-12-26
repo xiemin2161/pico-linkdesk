@@ -40,13 +40,15 @@ class UpdateTests(unittest.TestCase):
             path = Path(directory) / "CURRENT_RELEASE.txt"
             path.write_text("- 功能：当前版本的变化。", encoding="utf-8")
             update = updater.select_update(dict(release("v0.24.0"), body="- 新版内容\n- 第二行"), "0.23.0")
-            self.assertEqual(updater.release_notes("0.23.0", update, path),
-                             "v0.24.0\n• 新版内容\n• 第二行\n\nv0.23.0\n• 功能：当前版本的变化。")
-            self.assertEqual(updater.release_notes("0.24.0", update, path).count("v0.24.0"), 1)
+            self.assertEqual(updater.release_sections("0.23.0", update, path),
+                             [("v0.24.0（待更新）", "• 新版内容\n• 第二行"),
+                              ("v0.23.0（当前版本）", "• 功能：当前版本的变化。")])
+            self.assertEqual(updater.release_sections("0.24.0", update, path),
+                             [("v0.24.0（当前版本）", "• 功能：当前版本的变化。")])
             path.unlink()
             empty = updater.select_update(dict(release("v0.24.0"), body=None), "0.23.0")
-            self.assertEqual(updater.release_notes("0.23.0", empty, path),
-                             "v0.24.0\n暂无更新日志\n\nv0.23.0\n暂无更新日志")
+            self.assertEqual(updater.release_sections("0.23.0", empty, path),
+                             [("v0.24.0（待更新）", "暂无更新日志"), ("v0.23.0（当前版本）", "暂无更新日志")])
 
     def test_release_items_exclude_download_sections_and_footer(self):
         body = """## VR LinkDesk 0.83.12

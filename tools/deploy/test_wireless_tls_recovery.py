@@ -1,8 +1,10 @@
 """Offline regression tests for the paired TLS recovery path."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from pathlib import Path
 from threading import Barrier, Lock
 import subprocess
+import tempfile
 from unittest import TestCase, main
 from unittest.mock import MagicMock, Mock, patch
 
@@ -15,6 +17,54 @@ ENDPOINT = "192.168.1.9:46593"
 
 
 class WirelessSetupCapabilityTests(TestCase):
+    def test_transport_ready_before_shell_is_not_an_identity_mismatch(self):
+        with patch.object(wireless, "peers", return_value=[[ENDPOINT, "device"]]), \
+             patch.object(wireless, "identity", side_effect=[subprocess.TimeoutExpired("adb", 1), (TOKEN, "B3110")]), \
+             patch.object(wireless, "paired_peer", return_value=None), patch.object(wireless, "via") as via, \
+             patch.object(wireless, "shell", return_value="1"), patch.object(wireless.time, "sleep"):
+            self.assertEqual(wireless.paired_tls_transport(TOKEN, 5037, ENDPOINT), "B3110")
+            via.assert_not_called()
+
+    def test_late_advertisement_in_same_click_no_settings_write(self):
+        with patch.object(wireless, "usb_tls_endpoint", side_effect=["", "", ENDPOINT]), \
+             patch.object(wireless, "headset_wifi_enabled", return_value=True), \
+             patch.object(wireless, "request_wireless_once") as request, \
+             patch.object(wireless, "paired_tls_transport", return_value="B3110") as connect, \
+             patch.object(wireless.time, "sleep"):
+            route = wireless.discover_system_route(TOKEN, "usb", 5037, "192.168.1.9", {5037: []}, "")
+            self.assertEqual(route[1], ENDPOINT)
+            request.assert_not_called()
+            connect.assert_called_once_with(TOKEN, 5037, ENDPOINT, disconnect_mismatch=True)
+
+    def test_missing_service_never_falls_back_to_legacy_port(self):
+        with patch.object(wireless, "usb_tls_endpoint", return_value=""), \
+             patch.object(wireless, "headset_wifi_enabled", return_value=True), \
+             patch.object(wireless, "auto_route", return_value=None) as lookup, \
+             patch.object(wireless.time, "sleep"), self.assertRaises(wireless.PairedTLSError) as caught:
+            wireless.discover_system_route(TOKEN, "usb", 5037, "192.168.1.9", {5037: []}, "192.168.1.9:5555")
+        self.assertEqual(caught.exception.code, "WIFI_SERVICE_NOT_FOUND")
+        lookup.assert_called_once_with(TOKEN, {5037: []}, True, "", tls_only=True)
+
+    def test_port_from_old_address_cannot_be_spliced_onto_current_host(self):
+        with patch.object(wireless, "shell", return_value=""), \
+             patch.object(wireless, "auto_services", return_value=[(wireless.TLS_SERVICE, 5037, ENDPOINT, "")]), \
+             patch.object(wireless, "tls_service_reachable") as probe:
+            self.assertEqual(wireless.usb_tls_endpoint("usb", 5037, "192.168.1.12", TOKEN), "")
+            probe.assert_not_called()
+
+    def test_auto_after_unplug_uses_verified_dynamic_port_only(self):
+        rows = [["usb", "device"], ["192.168.1.9:5555", "offline"],
+                ["192.168.1.8:42421", "device"], [ENDPOINT, "device"]]
+        with patch.object(wireless, "verify_auto_peer", side_effect=lambda t, s, ep: ep == ENDPOINT) as verify:
+            self.assertEqual(wireless.verified_online_route(TOKEN, {3333: rows}), (3333, ENDPOINT))
+            self.assertEqual(verify.call_count, 2)
+            self.assertIsNone(wireless.verified_online_route(TOKEN, {3333: rows[:-1]}))
+        service = "adb-testserial-abcd." + wireless.TLS_SERVICE + ".local."
+        token = wireless.hashlib.sha256(b"testserial").hexdigest()
+        with patch.object(wireless, "verify_auto_peer", return_value="B3110") as verify:
+            self.assertEqual(wireless.verified_online_route(token, {3333: [[service, "device"]]}), (3333, service))
+            verify.assert_called_once_with(token, 3333, service)
+
     def test_space_pro_uses_sdk_capability_without_rom_version_whitelist(self):
         for version in ("6.3.1", "6.3.3", "6.4.0"):
             with self.subTest(version=version), patch.object(wireless, "shell", return_value="36") as shell:
@@ -32,22 +82,404 @@ class WirelessSetupCapabilityTests(TestCase):
              patch.object(wireless, "shell", side_effect=["0", "Status: ok"]), \
              patch.object(wireless, "configure_wireless") as configure:
             wireless.install_companion("usb", 5037, "token", setup=False, control=True)
-            configure.assert_called_once_with("usb", 5037, "token")
+            configure.assert_called_once_with("usb", 5037, "token", approve_network=False)
 
-    def test_setup_checks_identity_and_permission_without_implicit_wifi_authorization(self):
+    def test_sdk_probe_transport_errors_are_not_legacy_capability(self):
+        for model in ("B3110", "Quest 3"):
+            with patch.object(wireless, "shell", side_effect=subprocess.TimeoutExpired("sdk", 12)):
+                with self.assertRaises(wireless.PairedTLSError) as failure:
+                    wireless.supports_system_wireless("usb", 5037, model)
+                self.assertEqual(failure.exception.code, "WIFI_CAPABILITY_UNKNOWN")
+
+    def test_capability_query_uses_selected_adb_server_and_never_trusts_transient_errors(self):
+        for response, expected in (("true", True), ("false", False), ("Unknown command: is-wifi-supported", False)):
+            with patch.object(wireless, "shell", return_value=response) as shell:
+                result = wireless.supports_system_wireless("usb", 17230, "Quest 3", control=True)
+                self.assertEqual(result, expected)
+                shell.assert_called_once_with("usb", "cmd", "adb", "is-wifi-supported", server=17230)
+        with patch.object(wireless, "shell", side_effect=subprocess.CalledProcessError(
+                1, "probe", stderr=b"Unknown command: is-wifi-supported")):
+            self.assertFalse(wireless.supports_system_wireless("usb", 17230, "Quest 3", control=True))
+        for error in (subprocess.TimeoutExpired("probe", 12), subprocess.CalledProcessError(1, "probe"),
+                      subprocess.CalledProcessError(1, "probe", stderr=b"Can't find service: adb")):
+            with patch.object(wireless, "shell", side_effect=error):
+                with self.assertRaises(wireless.PairedTLSError) as raised:
+                    wireless.supports_system_wireless("usb", 17230, "Quest 3", control=True)
+                self.assertEqual(raised.exception.code, "WIFI_CAPABILITY_UNKNOWN")
+
+    def test_older_sdk_setup_checks_permission_without_hidden_wifi_authorization(self):
         commands = []
+
         def shell(device, *args, **kwargs):
             commands.append(args)
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "35"
             if args[:2] == ("dumpsys", "package"):
                 return "android.permission.WRITE_SECURE_SETTINGS: granted=true"
             return ""
+
         with patch.object(wireless, "shell", side_effect=shell), \
              patch.object(wireless, "peers", return_value=[]), \
              patch.object(wireless, "usb_candidates", return_value=({"usb"}, set())), \
              patch.object(wireless, "verify_auto_peer", return_value="B3110"):
             wireless.configure_wireless("usb", 5037, "token")
         self.assertIn(("pm", "grant", wireless.COMPANION_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS"), commands)
-        self.assertFalse(any(args[:2] == ("service", "call") for args in commands))
+        self.assertFalse(any(args[:2] in (("service", "call"), ("am", "broadcast"), ("cmd", "deviceidle"))
+                             for args in commands))
+
+    def test_android16_setup_grants_approves_every_access_point_and_arms_background_job(self):
+        commands = []
+        scan = (
+            "BSSID / Frequency / RSSI / Age(sec) / SSID / Flags\n"
+            'aa:bb:cc:dd:ee:01 5180 -48 0.1 "Office WiFi" [WPA2-PSK-CCMP][ESS]\n'
+            'aa:bb:cc:dd:ee:01 5180 -47 0.1 "Office WiFi" [ESS]\n'
+            'aa:bb:cc:dd:ee:02 2412 -55 0.2 Office WiFi [WPA2-PSK-CCMP][ESS]\n'
+            'aa:bb:cc:dd:ee:03 2412 -60 0.3 "Office WiFi Guest" [ESS]\n'
+        )
+
+        def shell(device, *args, **kwargs):
+            commands.append(args)
+            if args == ("dumpsys", "package", wireless.COMPANION_PACKAGE):
+                return "android.permission.WRITE_SECURE_SETTINGS: granted=true"
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "36"
+            if args[:3] == ("cmd", "deviceidle", "whitelist"):
+                return "Added: " + wireless.COMPANION_PACKAGE
+            if args == ("cmd", "wifi", "status"):
+                return 'Wifi is connected to "Office WiFi"\nBSSID: 02:00:00:00:00:00'
+            if args == ("cmd", "wifi", "start-scan"):
+                return ""
+            if args == ("cmd", "wifi", "list-scan-results"):
+                return scan
+            if args[:3] == ("service", "call", "adb"):
+                return "Result: Parcel(00000000 00000000 '........')"
+            if args[:2] == ("am", "broadcast"):
+                return "Broadcast completed: result=1"
+            return ""
+
+        with patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless.time, "sleep"):
+            wireless.configure_wireless("usb", 5037, "token")
+        self.assertIn(("pm", "grant", wireless.COMPANION_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS"), commands)
+        self.assertIn(("cmd", "deviceidle", "whitelist", "+" + wireless.COMPANION_PACKAGE), commands)
+        self.assertEqual(
+            [args[-1] for args in commands if args[:3] == ("service", "call", "adb")],
+            ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"])
+        broadcast = next(args for args in commands if args[:2] == ("am", "broadcast"))
+        self.assertIn("--receiver-foreground", broadcast)
+        self.assertIn("--include-stopped-packages", broadcast)
+        self.assertIn(wireless.COMPANION_PACKAGE + ".WIRELESS_ARM", broadcast)
+        self.assertLess(commands.index(("service", "call", "adb", "4", "i32", "1", "s16",
+                                        "aa:bb:cc:dd:ee:02")), commands.index(broadcast))
+
+    def test_android16_setup_rejects_old_assistant_that_cannot_arm_background_job(self):
+        def shell(device, *args, **kwargs):
+            if args == ("dumpsys", "package", wireless.COMPANION_PACKAGE):
+                return "android.permission.WRITE_SECURE_SETTINGS: granted=true"
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "36"
+            if args == ("cmd", "wifi", "status"):
+                return 'Wifi is connected to "Office WiFi"\nBSSID: aa:bb:cc:dd:ee:01'
+            if args == ("cmd", "wifi", "list-scan-results"):
+                return "aa:bb:cc:dd:ee:01 5180 -48 0.0 Office\\ WiFi [ESS]"
+            if args[:3] == ("service", "call", "adb"):
+                return "Result: Parcel(00000000 '........')"
+            if args[:2] == ("am", "broadcast"):
+                return "Broadcast completed: result=0"
+            return ""
+
+        with patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless.time, "sleep"), \
+             patch.object(wireless, "parse_wifi_scan_bssids", return_value=["aa:bb:cc:dd:ee:01"]):
+            with self.assertRaises(wireless.PairedTLSError) as raised:
+                wireless.configure_wireless("usb", 5037, "token")
+        self.assertEqual(raised.exception.code, "WIFI_BACKGROUND_ARM_FAILED")
+
+    def test_request_reenables_without_reapproving_when_android16_setup_was_already_prepared(self):
+        commands = []
+
+        def shell(device, *args, **kwargs):
+            commands.append(args)
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "36"
+            if args == ("getprop", "service.adb.tls.port"):
+                return "46593"
+            return ""
+
+        with patch.object(wireless, "headset_wifi_enabled", side_effect=[False, True]), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless, "require_wireless_pairing"), \
+             patch.object(wireless, "configure_wireless") as configure, \
+             patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless.time, "sleep"):
+            self.assertTrue(wireless.request_wireless_once("token", "usb", 5037, configured=True))
+        configure.assert_not_called()
+        self.assertEqual(commands.count(("settings", "put", "global", "adb_wifi_enabled", "1")), 1)
+
+    def test_request_does_not_accept_system_switch_without_tls_service(self):
+        commands = []
+
+        def shell(device, *args, **kwargs):
+            commands.append(args)
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "36"
+            if args == ("getprop", "service.adb.tls.port"):
+                return ""
+            return ""
+
+        with patch.object(wireless, "headset_wifi_enabled", return_value=True), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless, "require_wireless_pairing"), \
+             patch.object(wireless, "configure_wireless") as configure, \
+             patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless.time, "sleep"):
+            with self.assertRaises(wireless.PairedTLSError) as raised:
+                wireless.request_wireless_once("token", "usb", 5037, configured=True)
+        self.assertEqual(raised.exception.code, "WIFI_SERVICE_NOT_FOUND")
+        configure.assert_not_called()
+        self.assertFalse(any(args[:3] == ("settings", "put", "global") for args in commands))
+
+    def test_mdns_advertised_tls_service_counts_only_when_reachable(self):
+        with patch.object(wireless, "shell", return_value=""), \
+             patch.object(wireless, "auto_services", return_value=[
+                 (wireless.TLS_SERVICE, 5037, "192.168.1.9:46237", "adb-headset")]), \
+             patch.object(wireless, "tls_service_reachable", return_value=True):
+            self.assertEqual(wireless.usb_tls_port("usb", 5037, TOKEN), "46237")
+        with patch.object(wireless, "shell", return_value=""), \
+             patch.object(wireless, "auto_services", return_value=[
+                 (wireless.TLS_SERVICE, 5037, "192.168.1.9:46237", "adb-headset")]), \
+             patch.object(wireless, "tls_service_reachable", return_value=False):
+            self.assertEqual(wireless.usb_tls_port("usb", 5037, TOKEN), "")
+
+    def test_request_accepts_enabled_switch_with_reachable_mdns_service_without_write(self):
+        commands = []
+
+        def shell(device, *args, **kwargs):
+            commands.append(args)
+            if args == ("getprop", "service.adb.tls.port"):
+                return ""
+            return ""
+
+        with patch.object(wireless, "headset_wifi_enabled", return_value=True), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless, "require_wireless_pairing"), \
+             patch.object(wireless, "configure_wireless") as configure, \
+             patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless, "auto_services", return_value=[
+                 (wireless.TLS_SERVICE, 5037, "192.168.1.9:46237", "adb-headset")]), \
+             patch.object(wireless, "tls_service_reachable", return_value=True), \
+             patch.object(wireless.time, "sleep"):
+            self.assertFalse(wireless.request_wireless_once(TOKEN, "usb", 5037, configured=True))
+        configure.assert_not_called()
+        self.assertFalse(any(args[:3] == ("settings", "put", "global") for args in commands))
+
+    def test_request_rewrites_only_after_rollback_and_accepts_late_service(self):
+        commands = []
+
+        def shell(device, *args, **kwargs):
+            commands.append(args)
+            return ""
+
+        with patch.object(wireless, "headset_wifi_enabled", side_effect=[True, False, True]), \
+             patch.object(wireless, "usb_tls_port", side_effect=["", "33763"]), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless, "require_wireless_pairing"), \
+             patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless.time, "sleep") as sleep:
+            self.assertFalse(wireless.request_wireless_once("token", "usb", 5037, configured=True))
+        self.assertEqual(commands.count(("settings", "put", "global", "adb_wifi_enabled", "1")), 1)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.5, 2.5])
+
+    def test_android16_network_approval_runs_before_reading_current_switch(self):
+        order = []
+        responses = iter([False, True])
+
+        def configure(device, server, token, *, approve_network=None):
+            order.append(("configure", approve_network))
+
+        def switch(device, server):
+            order.append(("read", None))
+            return next(responses)
+
+        def shell(device, *args, **kwargs):
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "36"
+            if args == ("getprop", "service.adb.tls.port"):
+                return "33763"
+            if args[:3] == ("settings", "put", "global"):
+                return ""
+            raise AssertionError(args)
+
+        with patch.object(wireless, "configure_wireless", side_effect=configure), \
+             patch.object(wireless, "headset_wifi_enabled", side_effect=switch), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless, "require_wireless_pairing"), \
+             patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless.time, "sleep"):
+            self.assertTrue(wireless.request_wireless_once("token", "usb", 5037))
+        self.assertEqual(order[:2], [("configure", True), ("read", None)])
+
+    def test_enable_system_wireless_does_not_create_a_computer_connection(self):
+        with patch.object(wireless, "request_wireless_once", return_value=False), \
+             patch.object(wireless, "headset_wifi_enabled", return_value=True), \
+             patch.object(wireless, "usb_tls_endpoint", return_value=ENDPOINT), \
+             patch.object(wireless, "via") as via:
+            endpoint = wireless.enable_system_wireless("token", "usb", 5037, "192.168.1.9")
+        self.assertEqual(endpoint, ENDPOINT)
+        via.assert_not_called()
+
+    def test_request_on_older_sdk_writes_switch_without_hidden_network_interface(self):
+        commands = []
+
+        def shell(device, *args, **kwargs):
+            commands.append(args)
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "34"
+            if args == ("getprop", "service.adb.tls.port"):
+                return "46593"
+            return ""
+
+        with patch.object(wireless, "headset_wifi_enabled", side_effect=[False, True]), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless, "require_wireless_pairing"), \
+             patch.object(wireless, "configure_wireless") as configure, \
+             patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless.time, "sleep"):
+            self.assertTrue(wireless.request_wireless_once("token", "usb", 5037))
+        configure.assert_not_called()
+        self.assertFalse(any(args[:2] == ("service", "call") or args[:2] == ("am", "broadcast")
+                             for args in commands))
+
+    def test_request_fails_after_all_four_android_rollbacks(self):
+        commands = []
+
+        def shell(device, *args, **kwargs):
+            commands.append(args)
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "36"
+            return ""
+
+        with patch.object(wireless, "headset_wifi_enabled", side_effect=[False] * 5), \
+             patch.object(wireless, "verify_wireless_usb"), \
+             patch.object(wireless, "require_wireless_pairing"), \
+             patch.object(wireless, "configure_wireless"), \
+             patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless.time, "sleep") as sleep:
+            with self.assertRaises(wireless.PairedTLSError) as raised:
+                wireless.request_wireless_once("token", "usb", 5037)
+        self.assertEqual(raised.exception.code, "WIFI_SYSTEM_NOT_ENABLED")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.5, 2.5, 3.5, 5.0])
+
+    def test_wifi_status_and_scan_parsers_support_android16_columns_and_quotes(self):
+        status = 'Wifi is connected to "Office WiFi"\nBSSID: aa:bb:cc:dd:ee:01\n'
+        self.assertEqual(wireless.parse_wifi_connected_ssid(status), "Office WiFi")
+        self.assertEqual(wireless.parse_wifi_status_bssid(status), "aa:bb:cc:dd:ee:01")
+        scan = (
+            "BSSID / Frequency / RSSI / Age(sec) / SSID / Flags\n"
+            'aa:bb:cc:dd:ee:01 5180 -48 0.1 "Office WiFi" [WPA2][ESS]\n'
+            'aa:bb:cc:dd:ee:02 2412 -55 0.2 Office WiFi [ESS]\n'
+            'aa:bb:cc:dd:ee:03 2412 -55 0.2 "Office WiFi 2" [ESS]\n'
+            'aa:bb:cc:dd:ee:01 5180 -47 0.1 "Office WiFi" [ESS]\n'
+        )
+        self.assertEqual(wireless.parse_wifi_scan_bssids(scan, "Office WiFi"),
+                         ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"])
+        self.assertEqual(wireless.parse_wifi_connected_ssid('Wifi is connected to "<unknown ssid>"'), "")
+
+    def test_wifi_approval_requires_successful_parcel_receipt(self):
+        scan = "aa:bb:cc:dd:ee:01 5180 -48 0.1 OfficeWiFi [ESS]"
+
+        def shell(device, *args, **kwargs):
+            if args == ("cmd", "wifi", "status"):
+                return 'Wifi is connected to "OfficeWiFi"\nBSSID: aa:bb:cc:dd:ee:01'
+            if args == ("cmd", "wifi", "start-scan"):
+                return ""
+            if args == ("cmd", "wifi", "list-scan-results"):
+                return scan
+            if args[:3] == ("service", "call", "adb"):
+                return current_reply
+            return ""
+
+        current_reply = "Result: Parcel(00000000 00000000 '........')"
+        with patch.object(wireless, "shell", side_effect=shell), patch.object(wireless.time, "sleep"):
+            self.assertEqual(wireless.approve_current_wifi("usb", 5037), ["aa:bb:cc:dd:ee:01"])
+        for current_reply in ("", "Result: Parcel(00000001 '........')", "Error: permission denied"):
+            with patch.object(wireless, "shell", side_effect=shell), patch.object(wireless.time, "sleep"):
+                with self.assertRaises(wireless.PairedTLSError) as raised:
+                    wireless.approve_current_wifi("usb", 5037)
+            self.assertEqual(raised.exception.code, "WIFI_NETWORK_APPROVAL_FAILED")
+
+    def test_wifi_approval_accepts_android_tabbed_parcel_reply(self):
+        def shell(device, *args, **kwargs):
+            if args == ("cmd", "wifi", "status"):
+                return 'Wifi is connected to "OfficeWiFi"\nBSSID: aa:bb:cc:dd:ee:01'
+            if args == ("cmd", "wifi", "list-scan-results"):
+                return "aa:bb:cc:dd:ee:01 5180 -48 0.1 OfficeWiFi [ESS]"
+            if args[:3] == ("service", "call", "adb"):
+                return "Result: Parcel(\t00000000    '....')"
+            return ""
+
+        with patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless.time, "sleep"):
+            self.assertEqual(wireless.approve_current_wifi("usb", 5037), ["aa:bb:cc:dd:ee:01"])
+
+    def test_wifi_approval_ignores_optional_band_failure_after_current_network_succeeds(self):
+        replies = iter((
+            "Result: Parcel(\t00000000    '....')",
+            "Result: Parcel(00000001 '........')",
+        ))
+        scan = (
+            "aa:bb:cc:dd:ee:01 5180 -48 0.1 OfficeWiFi [ESS]\n"
+            "aa:bb:cc:dd:ee:02 2412 -55 0.2 OfficeWiFi [ESS]"
+        )
+
+        def shell(device, *args, **kwargs):
+            if args == ("cmd", "wifi", "status"):
+                return 'Wifi is connected to "OfficeWiFi"\nBSSID: aa:bb:cc:dd:ee:01'
+            if args == ("cmd", "wifi", "list-scan-results"):
+                return scan
+            if args[:3] == ("service", "call", "adb"):
+                return next(replies)
+            return ""
+
+        with patch.object(wireless, "shell", side_effect=shell), \
+             patch.object(wireless.time, "sleep"):
+            self.assertEqual(wireless.approve_current_wifi("usb", 5037), ["aa:bb:cc:dd:ee:01"])
+
+    def test_connect_candidates_prefer_fresh_tls_ports_and_keep_legacy_fallback(self):
+        routes = {5037: [("192.168.1.9:5555", "device")]}
+        advertised = [
+            (wireless.TLS_SERVICE, 5037, "192.168.1.9:46593", "_adb-tls-connect._tcp"),
+            (wireless.LEGACY_SERVICE, 5037, "192.168.1.9:5555", "_adb._tcp"),
+        ]
+        with patch.object(wireless, "auto_services", return_value=advertised), \
+             patch.object(wireless, "advertised", return_value="192.168.1.9"):
+            self.assertEqual(
+                wireless.connect_endpoint_candidates("a" * 64, routes, "192.168.1.9:46594"),
+                ["192.168.1.9:46594", "192.168.1.9:46593", "192.168.1.9:5555"])
+
+    def test_auto_state_preserves_prepared_when_auto_is_disabled(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(wireless, "folder", Path(scratch)):
+            token = "b" * 64
+            wireless.save_auto(token, enabled=False, prepared=True)
+            self.assertTrue(wireless.auto_state(token)["prepared"])
+            wireless.save_auto(token, enabled=True)
+            wireless.save_auto(token, enabled=False)
+            self.assertTrue(wireless.auto_state(token)["prepared"])
+
+    def test_server_devices_ignores_protocol_headers_and_daemon_notices(self):
+        raw = (
+            b"* daemon not running; starting now at tcp:5037 *\n"
+            b"List of devices attached\n"
+            b"usb-serial\tdevice usb:1-1 transport_id:4\n"
+            b"other-serial\tunauthorized transport_id:5\n"
+        )
+        with patch.object(wireless, "_adb_snapshot", return_value=raw):
+            self.assertEqual(wireless.server_devices(5037), [
+                ["usb-serial", "device", "usb:1-1", "transport_id:4"],
+                ["other-serial", "unauthorized", "transport_id:5"],
+            ])
 
 class PairedTLSRecoveryTests(TestCase):
     def setUp(self):
@@ -79,7 +511,7 @@ class PairedTLSRecoveryTests(TestCase):
         spawn.assert_called_once()
         self.assertEqual(spawn.call_args.kwargs["env"]["ADB_MDNS_AUTO_CONNECT"], "0")
         save.assert_called_once_with(3333)
-        verify.assert_called_with(TOKEN, 3333, ENDPOINT)
+        verify.assert_called_with(TOKEN, 3333, ENDPOINT, connecting=True)
         probe.assert_called_once_with(("192.168.1.9", 46593), timeout=2)
 
     def test_inaccessible_tls_endpoint_does_not_start_server(self):
@@ -344,6 +776,21 @@ class PairedTLSRecoveryTests(TestCase):
         command = popen.call_args.args[0]
         self.assertEqual(command[1:5], ["-P", "3333", "-s", ENDPOINT])
 
+    def test_debugging_cache_is_short_lived_and_device_specific(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(wireless, "folder", Path(tmp)), patch.object(
+                wireless, "usb_debugging_setting", return_value=True) as read:
+            status = wireless.usb_debugging_status
+            self.assertIs(status(TOKEN, "usb", 3333, False), True)
+            read.return_value = None
+            self.assertIs(status(TOKEN, ENDPOINT, 3333, True), True)
+            self.assertIsNone(status("b" * 64, ENDPOINT, 3333, True))
+            self.assertIsNone(status(TOKEN, "", 3333, False))
+            self.assertIsNone(status(TOKEN, ENDPOINT, 3333, False))
+            with patch.object(wireless.time, "time", return_value=wireless.time.time() + 100):
+                self.assertIsNone(status(TOKEN, ENDPOINT, 3333, True))
+            read.return_value = False
+            self.assertIs(status(TOKEN, ENDPOINT, 3333, True), False)
+
     def test_next_status_and_target_discover_verified_private_server(self):
         self.state.read_text.side_effect = None
         self.state.read_text.return_value = "3333"
@@ -360,7 +807,11 @@ class PairedTLSRecoveryTests(TestCase):
              patch.object(wireless, "auto_state", return_value=settings), \
              patch.object(wireless, "auto_lock", return_value=nullcontext()), \
              patch.object(wireless, "verify_auto_peer", return_value="B3110"):
-            status = wireless.run("status")
+            with patch.object(wireless, "usb_debugging_setting", return_value=True) as read:
+                status = wireless.run("status")
+                read.assert_called_once_with(ENDPOINT, 3333)
+                self.assertIs(status["usbDebuggingEnabled"], True)
+                self.assertFalse(status["usb"])
             target = wireless.run("target")
         self.assertTrue(status["online"])
         self.assertEqual(status["token"], TOKEN)
@@ -410,6 +861,7 @@ class PairedTLSRecoveryTests(TestCase):
              patch.object(wireless, "auto_lock", return_value=nullcontext()), \
              patch.object(wireless, "auto_route", side_effect=RuntimeError("独立连接未成功")), \
              patch.object(wireless, "save_auto") as save, \
+             patch.object(wireless, "supports_wireless_control", return_value=False), \
              patch.object(wireless, "supports_wireless_setup", return_value=False), \
              patch.object(wireless, "companion_state", return_value="unknown"), \
              patch.object(wireless.time, "time", return_value=100):

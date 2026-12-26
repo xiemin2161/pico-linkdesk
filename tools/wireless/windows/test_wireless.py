@@ -1,4 +1,5 @@
 """Offline tests of PICO wireless enrollment and connection workflows."""
+import ast
 import hashlib
 import io
 import importlib.util
@@ -39,7 +40,8 @@ class WirelessTests(unittest.TestCase):
                            (wireless.MULTIPLE_USB_HEADSETS, "MULTIPLE_USB_HEADSETS"),
                            ("无法确认是否只有一台", "USB_SELECTION_UNCERTAIN"), ("查询失败", "USB_QUERY_FAILED")]:
             first, wifi, last = wireless.connection_log(False, hint, True)
-            self.assertEqual((first["code"], wifi["code"], last["state"]), (code, "WIFI_CONNECTED", "failed"))
+            expected = "succeeded" if code in ("MULTIPLE_USB_HEADSETS", "USB_UNAUTHORIZED") else "failed"
+            self.assertEqual((first["code"], wifi["code"], last["state"]), (code, "WIFI_CONNECTED", expected))
             self.assertTrue(first["action"])
 
     def setUp(self):
@@ -57,6 +59,7 @@ class WirelessTests(unittest.TestCase):
         self.model = "PICO 4"
         self.manufacturer = "Pico"
         self.tcp_port = "-1"
+        self.adb_enabled = "1"
         self.commands = []
         self.alternate_devices = []
         self.usb_port = 17483
@@ -96,6 +99,11 @@ class WirelessTests(unittest.TestCase):
             return "disconnected"
         if args[2:] == ("shell", "settings", "get", "global", "adb_wifi_enabled"):
             return getattr(self, "wifi_setting", "0")
+        if args[2:] == ("shell", "settings", "get", "global", "adb_enabled"):
+            return self.adb_enabled
+        if args[2:] == ("shell", "settings", "put", "global", "adb_wifi_enabled", "1"):
+            self.wifi_setting = getattr(self, "wifi_after_request", "0")
+            return getattr(self, "wifi_write_reply", "")
         if args[2:] == ("shell", "settings", "put", "global", "adb_wifi_enabled", "0"):
             self.wifi_setting = "0"
             return ""
@@ -112,12 +120,32 @@ class WirelessTests(unittest.TestCase):
         props = {"ro.serialno": self.remote_serial if args[1] == self.network_target else self.serial,
                  "ro.product.model": self.model, "ro.product.manufacturer": self.manufacturer,
                  "ro.product.brand": self.manufacturer, "ro.adb.secure": "1",
-                 "service.adb.tcp.port": self.tcp_port, "ro.build.version.sdk": "29",
+                 "service.adb.tcp.port": self.tcp_port, "ro.build.version.sdk": getattr(self, "sdk", "29"),
                  "service.adb.tls.port": getattr(self, "tls_port", "")}
+        if args[1] == "usb-device1":
+            props["ro.serialno"] = getattr(self, "second_serial", self.serial)
         if command == (wireless.IDENTITY_COMMAND,):
             return "\n".join([props[part.split()[1]] for part in command[0].split("; ")[:-1]] + ["END"])
         if command == (wireless.SPACE_PRO_IDENTITY_COMMAND,):
             return "\n".join(("BEGIN", self.model, self.manufacturer, self.manufacturer, "1", "END"))
+        if command == ("cmd", "adb", "is-wifi-supported"):
+            return self.wifi_supported
+        if command[:3] == ("cmd", "deviceidle", "whitelist"):
+            return "Added: " + wireless.COMPANION_PACKAGE
+        if command == ("cmd", "wifi", "status"):
+            return 'Wifi is connected to "OfficeWiFi"\nBSSID: aa:bb:cc:dd:ee:01'
+        if command == ("cmd", "wifi", "start-scan"):
+            return ""
+        if command == ("cmd", "wifi", "list-scan-results"):
+            return "aa:bb:cc:dd:ee:01 5180 -48 0.1 OfficeWiFi [WPA2-PSK-CCMP][ESS]"
+        if command[:3] == ("service", "call", "adb"):
+            return "Result: Parcel(00000000 00000000 '........')"
+        if command[:2] == ("am", "broadcast"):
+            return "Broadcast completed: result=1"
+        if command[:2] == ("pm", "grant"):
+            return ""
+        if command[:2] == ("dumpsys", "package"):
+            return "android.permission.WRITE_SECURE_SETTINGS: granted=true"
         if command[:1] == ("getprop",):
             return props[command[1]]
         if command[:2] == ("am", "start"):
@@ -141,7 +169,16 @@ class WirelessTests(unittest.TestCase):
             routes[16227] = [[ENDPOINT, "device"]] if self.online else []
             routes[self.usb_port] = [[serial, "device"] + (["usb:1"] if self.usb_marker else [])
                                      for serial in self.alternate_devices]
-        with patch.object(wireless, "windows", windows), \
+        def package_probe(server, device, command, timeout):
+            if "command -v pidof" in command:
+                return subprocess.CompletedProcess([], 0, b"RUNNING\n")
+            self.assertIn("getprop ro.serialno", command)
+            self.assertIn("dumpsys package", command)
+            serial = self.remote_serial if ":" in device else self.serial
+            return subprocess.CompletedProcess([], 0, f"{serial}\nversionName=0.98.1\n".encode())
+
+        with patch.object(wireless, "companion_command", side_effect=package_probe), \
+             patch.object(wireless, "windows", windows), \
              patch.object(wireless, "connection_mode", return_value=self.preferred), \
              patch.object(wireless, "read_records", side_effect=lambda: self.records.copy()), \
              patch.object(wireless, "save", side_effect=self.save), \
@@ -151,18 +188,25 @@ class WirelessTests(unittest.TestCase):
              patch.object(wireless.cache.__class__, "exists", return_value=False):
             return wireless.run(mode, ip, authenticated_peer=wireless.paired_peer() if live_assistant else None)
 
+    def test_version_probe_on_verified_usb_and_wifi(self):
+        for usb in (False, True):
+            self.usb, self.online = usb, not usb
+            self.enrolled()
+            result = self.run_mode("status", windows=True)
+            self.assertEqual(result["companionVersion"], "0.98.1")
+
     def enrolled(self):
         self.records[TOKEN] = [IP, "PICO 4"]
 
-    def test_saved_pair_without_live_confirmation_does_not_reconnect(self):
+    def test_saved_pair_reconnects_without_live_confirmation_after_usb_session_ends(self):
         self.auto_workspace()
         self.enrolled()
         wireless.save_auto(TOKEN, enabled=True, tls_endpoint=ENDPOINT)
         self.services = "adb-test-serial _adb._tcp " + ENDPOINT
         status = self.run_mode("status")
-        self.assertFalse(any(cmd[0] == "connect" for cmd in self.commands))
-        self.assertFalse(status["autoActive"] or status["online"])
-        self.assertTrue(status["autoEnabled"] and status["autoPending"])
+        self.assertTrue(any(cmd[0] == "connect" for cmd in self.commands))
+        self.assertTrue(status["online"] and status["autoActive"])
+        self.assertTrue(status["autoEnabled"] and not status["autoPending"])
         self.assertTrue(wireless.auto_state(TOKEN)["enabled"])
 
     def test_auto_route_requires_headset_confirmation_before_success(self):
@@ -343,9 +387,12 @@ class WirelessTests(unittest.TestCase):
     def test_wireless_setup_verifies_permission_without_silent_network_authorization(self):
         with patch.object(wireless, "verify_auto_peer", return_value="B3110"), \
              patch.object(wireless, "peers", return_value=[["usb-device0", "device", "usb:1"]]), \
-             patch.object(wireless, "shell", side_effect=["", "android.permission.WRITE_SECURE_SETTINGS: granted=true"]) as shell:
+             patch.object(wireless, "shell", side_effect=[
+                 "", "android.permission.WRITE_SECURE_SETTINGS: granted=true", "35",
+             ]) as shell:
             wireless.configure_wireless("usb-device0", None, TOKEN)
-            self.assertEqual([call.args[1:3] for call in shell.call_args_list], [("pm", "grant"), ("dumpsys", "package")])
+            self.assertEqual([call.args[1:3] for call in shell.call_args_list],
+                             [("pm", "grant"), ("dumpsys", "package"), ("getprop", "ro.build.version.sdk")])
 
     def test_wireless_setup_rejects_changed_usb_before_grant(self):
         with patch.object(wireless, "verify_auto_peer", return_value=""), \
@@ -395,25 +442,84 @@ class WirelessTests(unittest.TestCase):
                     wireless.ensure_companion("usb-device0", None, TOKEN, True)
                 self.assertEqual(via.call_count, int(state in ("update", "missing")))
 
-    def test_usb_repair_only_reinstalls_missing_companion_without_launching(self):
+    def test_headset_event_vocabulary_matches_android(self):
+        source = (ROOT / "tools/wireless/companion/src/com/picoforge/linkdesk/companion/HeadsetOperation.java").read_text()
+        for name, values in (("Op", wireless.HEADSET_OPS), ("Step", wireless.HEADSET_STEPS)):
+            body = source.split("enum " + name + " {")[1].split("}")[0]
+            self.assertEqual({item.strip().lower() for item in body.split(",") if item.strip()}, set(values))
+
+    def test_usb_headset_logs_without_wifi_or_pairing_are_private_and_not_reimported(self):
         self.auto_workspace()
         self.usb = True
         self.wlan_available = False
-        with patch.object(Path, "is_file", return_value=True), \
-             patch.object(wireless, "companion_state", return_value="update") as state:
-            self.assertIn("已安装", self.run_mode("repair-companion", TOKEN, windows=True))
-            self.assertFalse(any("install" in command for command in self.commands))
-            state.assert_called_with("usb-device0", None, TOKEN, False, refresh=True)
+        rows = []
+        def line(op, step):
+            return f"v=1 id={wireless.uuid.uuid4()} ts=1700000000000 op={op} step={step}"
+        first = line("computer_rename", "saved")
+        raw = "\n".join((first, first, line("pair_remove", "completed"), line("wireless_manual_enable", "rolled_back"),
+                          line("pair", "approved"), line("private", "saved"), line("pair", "sensitive"), first + " secret"))
+        original = self.adb
+        def adb(*args):
+            if args[3:6] == ("pm", "list", "packages"):
+                return "package:" + wireless.COMPANION_PACKAGE + " uid:12345"
+            if args[3:5] == ("pm", "path"):
+                return "package:/data/app/private/base.apk"
+            if args[3:4] == ("logcat",):
+                self.assertIn("--uid=12345", args)
+                self.assertEqual(args[-1], "LinkDeskHeadsetOps:I")
+                return raw
+            return original(*args)
+        with patch.object(self, "adb", side_effect=adb), patch.object(wireless, "paired_peer", return_value=None), \
+             patch.object(wireless.events, "_listener", rows.append), patch.object(wireless, "companion_state", return_value="ready") as verify:
+            self.assertEqual(self.run_mode("headset-logs", "0"*64), 0)
+            verify.assert_not_called()
+            self.assertEqual(self.run_mode("headset-logs", TOKEN), 4)
+            self.assertTrue(all(wireless.events.valid_record(row) and row["category"] == "头显日志" for row in rows))
+            self.assertEqual([row["state"] for row in rows], ["succeeded", "succeeded", "failed", "recorded"])
+            self.assertNotIn("secret", str(rows))
+            rows.clear()
+            self.assertEqual(self.run_mode("headset-logs", TOKEN), 0)
+            self.assertFalse(rows)
+            verify.return_value = "unknown"
+            raw = line("pair", "saved")
+            self.assertEqual(self.run_mode("headset-logs", TOKEN), 0)
+            self.assertFalse(rows)
+
+    def test_usb_sync_checks_exact_bundled_version_and_preserves_pairing(self):
+        self.auto_workspace()
+        self.usb = True
+        self.wlan_available = False
+        with patch.object(wireless, "pairing_revoked", return_value=True), patch.object(
+                wireless, "ensure_companion") as sync, self.assertRaises(RuntimeError):
+            self.run_mode("repair-companion", TOKEN, windows=True)
+        sync.assert_not_called()
+        with patch.object(wireless, "pairing_revoked", return_value=False), patch.object(Path, "is_file", return_value=True), patch.object(
+                wireless, "companion_metadata", return_value=("trusted", 87000)), patch.object(
+                wireless, "inspect_companion") as inspect:
+            for state, label in (("ready", "已确认"), ("update", "已同步"), ("newer", "升级电脑客户端"), ("missing", "已补装")):
+                self.commands.clear()
+                inspect.side_effect = [state, "ready"]
+                self.assertIn(label, self.run_mode("repair-companion", TOKEN, windows=True))
+                self.assertEqual(inspect.call_args.kwargs["target_version"], 87000)
+                installs = [cmd for cmd in self.commands if "install" in cmd]
+                self.assertEqual(len(installs), int(state in ("update", "missing")))
+                self.assertTrue(all(cmd[2:4] == ("install", "-r") for cmd in installs))
+                self.assertFalse(any("uninstall" in cmd or "clear" in cmd or "grant" in cmd
+                                     or "start" in cmd for cmd in self.commands))
             self.commands.clear()
-            state.return_value = "missing"
-            self.assertIn("已补装", self.run_mode("repair-companion", TOKEN, windows=True))
-            self.assertEqual(sum("install" in command for command in self.commands), 1)
-            self.assertFalse(any(command[2:5] in (("shell", "am", "start"), ("shell", "pm", "grant"))
-                                 for command in self.commands))
-            self.commands.clear()
+            with patch.object(wireless, "paired_peer", return_value=None):
+                inspect.side_effect = ["missing"]
+                self.assertIn("未安装", self.run_mode("repair-companion", TOKEN))
             with self.assertRaisesRegex(RuntimeError, "USB 头显已变化"):
                 self.run_mode("repair-companion", "0" * 64, windows=True)
-            self.assertFalse(any("install" in command for command in self.commands))
+            self.assertFalse(any("install" in cmd for cmd in self.commands))
+            inspect.side_effect = ["update", "update"]
+            with self.assertRaisesRegex(RuntimeError, "安装后未能核验"):
+                self.run_mode("repair-companion", TOKEN)
+            self.commands.clear()
+            inspect.side_effect = ["newer"]
+            self.assertIn("升级电脑客户端", self.run_mode("repair-companion", TOKEN))
+            self.assertFalse(any("install" in cmd or "uninstall" in cmd for cmd in self.commands))
 
     def test_registered_spatial_headset_waits_for_tls_instead_of_enabling_legacy(self):
         self.auto_workspace()
@@ -483,26 +589,181 @@ class WirelessTests(unittest.TestCase):
             self.assertEqual(self.run_mode("target", windows=True)[-1], "usb-device0")
             resolve.assert_not_called()
 
-    def test_auto_setup_verifies_wireless_even_when_usb_is_selected(self):
+    def test_auto_reconnect_does_not_verify_wireless_when_usb_is_selected(self):
         self.auto_workspace()
         self.preferred = "usb"
         self.usb = True
+        self.tls_port = "33763"
         self.network_target = IP + ":33763"
         self.services = "adb-test-serial-random _adb-tls-connect._tcp " + self.network_target
-        usb_shell = self.adb
-
-        def adb(*args):
-            if args[-4:] == ("settings", "get", "global", "adb_wifi_enabled"):
-                return "1"
-            return usb_shell(*args)
-
-        self.adb = adb
+        wireless.save_auto(TOKEN, enabled=False, enrolled=True, prepared=True,
+                           tls_endpoint=self.network_target)
         with patch.object(wireless, "supports_wireless_setup", return_value=True), \
-             patch.object(wireless, "install_companion"):
-            self.assertIn("可以拔下 USB 线", self.run_mode("auto-on", TOKEN, windows=True))
+             patch.object(wireless, "usb_tls_endpoint", return_value=self.network_target), \
+             patch.object(wireless, "install_companion") as install, \
+             patch.object(wireless, "configure_wireless") as configure:
+            self.assertEqual(self.run_mode("auto-on", TOKEN, windows=True),
+                             "自动重连已开启。断线后会自动尝试连接。")
         self.assertEqual(wireless.connection_mode(), "auto")
-        self.assertIn(("connect", self.network_target), self.commands)
+        self.assertFalse(any(command[0] == "connect" for command in self.commands))
         self.assertEqual(wireless.auto_state(TOKEN)["tlsEndpoint"], self.network_target)
+        self.assertTrue(wireless.auto_state(TOKEN)["enabled"])
+        install.assert_not_called()
+        configure.assert_not_called()
+
+    def test_ordinary_headsets_use_verified_system_wireless_when_advertised(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        self.wifi_after_request = "1"
+        self.wifi_supported = "true"
+        for windows in (True, False):
+            for model in ("PICO 4", "PICO 4 Ultra", "PICO Neo3", "PICO 4 Pro",
+                          "Quest 2", "Quest 3", "Quest 3S", "Quest Pro"):
+                with self.subTest(windows=windows, model=model):
+                    self.manufacturer = "Oculus" if model.startswith("Quest") else "Pico"
+                    self.model = model
+                    self.sdk = "32"
+                    self.online = False
+                    self.wifi_setting = "0"
+                    self.commands.clear()
+                    self.assertIn("可以拔下 USB 线", self.run_mode("on", windows=windows))
+                    self.assertIn(("connect", self.network_target), self.commands)
+                    self.assertEqual(sum("put" in cmd for cmd in self.commands), 1)
+                    self.assertFalse(any("grant" in cmd or "tcpip" in cmd for cmd in self.commands))
+
+    def test_auto_reconnect_only_persists_preference_without_granting_or_connecting(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.sdk = "30"
+        self.model = "PICO 4"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        self.wifi_supported = "true"
+        self.wifi_after_request = "1"
+        wireless.save_auto(TOKEN, enabled=False, enrolled=True, prepared=True,
+                           tls_endpoint=self.network_target)
+        with patch.object(wireless, "ensure_companion") as ensure, \
+             patch.object(wireless, "configure_wireless") as grant, \
+             patch.object(wireless, "start_companion") as launch, \
+             patch.object(wireless, "usb_tls_endpoint", return_value=self.network_target):
+            self.assertEqual(self.run_mode("auto-on", TOKEN, windows=True),
+                             "自动重连已开启。断线后会自动尝试连接。")
+            ensure.assert_not_called()
+            grant.assert_not_called()
+            launch.assert_not_called()
+        self.assertFalse(any(command[0] in ("connect", "tcpip") for command in self.commands))
+        self.assertFalse(any("put" in command or "grant" in command for command in self.commands))
+        self.assertTrue(wireless.auto_state(TOKEN)["enabled"])
+
+    def test_ordinary_unknown_capability_or_denial_never_switches_to_tcpip(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.sdk = "34"
+        self.model = "PICO 4"
+        for self.wifi_supported, code in (("invalid", "WIFI_CAPABILITY_UNKNOWN"),
+                                           ("true", "WIFI_SYSTEM_NOT_ENABLED")):
+            with self.assertRaises(wireless.PairedTLSError) as failure:
+                self.run_mode("on", windows=True)
+            self.assertEqual(failure.exception.code, code)
+            self.assertFalse(any("tcpip" in cmd or "connect" in cmd for cmd in self.commands))
+
+    def test_unreadable_sdk_blocks_wireless_requests_without_legacy_fallback(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        for self.sdk in ("", "unknown", "0"):
+            for self.model in ("PICO 4", "B3110"):
+                for mode in ("on", "auto-on"):
+                    with self.subTest(model=self.model, mode=mode, sdk=self.sdk):
+                        with self.assertRaises(wireless.PairedTLSError) as failure:
+                            self.run_mode(mode, TOKEN if mode == "auto-on" else None, windows=True)
+                        self.assertEqual(failure.exception.code, "WIFI_CAPABILITY_UNKNOWN")
+                        self.assertFalse(any("tcpip" in cmd or "put" in cmd or "grant" in cmd
+                                             or "connect" in cmd for cmd in self.commands))
+
+    def test_ordinary_explicitly_unsupported_keeps_existing_usb_path(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.sdk = "34"
+        self.wifi_supported = "false"
+        self.model = "PICO 4"
+        self.run_mode("on", windows=True)
+        self.assertTrue(any("tcpip" in cmd for cmd in self.commands))
+        self.assertFalse(any("put" in cmd for cmd in self.commands))
+
+    def test_space_pro_once_grants_approves_and_keeps_automatic_off(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.model = "B3110"
+        self.sdk = "36"
+        self.wifi_setting = "0"
+        self.wifi_after_request = "1"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        with patch.object(wireless, "supports_wireless_setup", return_value=True), \
+             patch.object(wireless, "usb_tls_endpoint", side_effect=["", "", self.network_target]), \
+             patch.object(wireless, "start_companion") as launch:
+            self.assertIn("可以拔下 USB 线", self.run_mode("on", windows=True))
+            launch.assert_not_called()
+        self.assertEqual(sum(cmd[-5:] == ("settings", "put", "global", "adb_wifi_enabled", "1")
+                             for cmd in self.commands), 1)
+        self.assertTrue(any("grant" in cmd for cmd in self.commands))
+        self.assertTrue(any(cmd[3:6] == ("service", "call", "adb") for cmd in self.commands))
+        self.assertTrue(any(any("WIRELESS_ARM" in str(part) for part in cmd) for cmd in self.commands))
+        self.assertFalse(any("tcpip" in cmd for cmd in self.commands))
+        self.assertFalse(wireless.auto_state(TOKEN).get("enabled"))
+
+    def test_space_pro_denied_request_does_not_connect(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.model = "B3110"
+        self.sdk = "36"
+        self.wifi_setting = "0"
+        self.wifi_write_reply = "Permission denial"
+        with patch.object(wireless, "supports_wireless_setup", return_value=True):
+            with self.assertRaises(wireless.PairedTLSError) as failure:
+                self.run_mode("on", windows=True)
+        self.assertEqual(failure.exception.code, "WIFI_SYSTEM_REQUEST_DENIED")
+        self.assertFalse(any("connect" in cmd or "tcpip" in cmd for cmd in self.commands))
+        self.assertTrue(any("grant" in cmd for cmd in self.commands))
+        self.assertTrue(any(any("WIRELESS_ARM" in str(part) for part in cmd) for cmd in self.commands))
+
+    def test_space_pro_auto_reconnect_does_not_rewrite_system_wireless_settings(self):
+        self.auto_workspace()
+        self.usb = True
+        self.model = "B3110"
+        self.sdk = "36"
+        self.wifi_setting = "0"
+        self.wifi_after_request = "1"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        wireless.save_auto(TOKEN, enabled=False, enrolled=True, prepared=True,
+                           tls_endpoint=self.network_target)
+        with patch.object(wireless, "ensure_companion", return_value="ready"), \
+             patch.object(wireless, "usb_tls_endpoint", return_value=self.network_target), \
+             patch.object(wireless, "start_companion") as launch, \
+             patch.object(wireless, "configure_wireless") as grant:
+            self.assertEqual(self.run_mode("auto-on", TOKEN, windows=True),
+                             "自动重连已开启。断线后会自动尝试连接。")
+            launch.assert_not_called()
+            grant.assert_not_called()
+        self.assertFalse(any("grant" in cmd for cmd in self.commands))
+        self.assertFalse(any("deviceidle" in cmd for cmd in self.commands))
+        self.assertFalse(any(cmd[3:6] == ("service", "call", "adb") for cmd in self.commands))
+        self.assertFalse(any(any("WIRELESS_ARM" in str(part) for part in cmd)
+                             for cmd in self.commands))
+        self.assertFalse(any(cmd[-5:] == ("settings", "put", "global", "adb_wifi_enabled", "1")
+                             for cmd in self.commands))
+        self.assertFalse(any(cmd[0] in ("connect", "tcpip") for cmd in self.commands))
+        self.assertTrue(wireless.auto_state(TOKEN)["enabled"])
 
     def test_manual_space_pro_connection_uses_verified_usb_endpoint_without_mdns(self):
         self.auto_workspace()
@@ -519,29 +780,53 @@ class WirelessTests(unittest.TestCase):
                          [("connect", self.network_target)])
         self.assertEqual(wireless.auto_state(TOKEN)["tlsEndpoint"], self.network_target)
 
-    def test_auto_setup_does_not_guess_headset_preference_from_system_setting(self):
+    def test_enable_mode_confirms_service_without_connecting_the_computer(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.model = "B3110"
+        self.sdk = "36"
+        self.wifi_setting = "1"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        with patch.object(wireless, "supports_wireless_setup", return_value=True):
+            result = self.run_mode("enable", windows=True)
+        self.assertEqual(result, "无线调试已开启，可以点击连接。")
+        self.assertFalse(self.online)
+        self.assertFalse(any(command[0] == "connect" for command in self.commands))
+        self.assertEqual(wireless.auto_state(TOKEN)["tlsEndpoint"], self.network_target)
+
+    def test_auto_reconnect_does_not_inspect_or_enable_system_wireless(self):
         self.auto_workspace()
         self.usb = True
         self.wifi_setting = "0"
+        wireless.save_auto(TOKEN, enabled=False, enrolled=True, prepared=True,
+                           tls_endpoint=ENDPOINT)
         with patch.object(wireless, "supports_wireless_setup", return_value=True), \
-             patch.object(wireless, "install_companion"):
-            with self.assertRaises(wireless.PairedTLSError) as failure:
-                self.run_mode("auto-on", TOKEN, windows=True)
-        self.assertEqual(failure.exception.code, "WIFI_SYSTEM_NOT_ENABLED")
-        self.assertIn("系统", str(failure.exception))
-        self.assertFalse(wireless.auto_state(TOKEN).get("enabled"))
+             patch.object(wireless, "usb_tls_endpoint", return_value=ENDPOINT), \
+             patch.object(wireless, "install_companion") as install:
+            self.assertEqual(self.run_mode("auto-on", TOKEN, windows=True),
+                             "自动重连已开启。断线后会自动尝试连接。")
+        self.assertTrue(wireless.auto_state(TOKEN).get("enabled"))
+        self.assertEqual(self.wifi_setting, "0")
         self.assertFalse(any(command[0] == "connect" for command in self.commands))
+        self.assertFalse(any("put" in command for command in self.commands))
+        install.assert_not_called()
 
-    def test_auto_setup_keeps_enabled_preference_when_system_is_on_but_service_is_pending(self):
+    def test_auto_reconnect_stays_enabled_without_waiting_for_wireless_service(self):
         self.auto_workspace()
         self.usb = True
         self.wifi_setting = "1"
+        wireless.save_auto(TOKEN, enabled=False, enrolled=True, prepared=True,
+                           tls_endpoint=ENDPOINT)
         with patch.object(wireless, "supports_wireless_setup", return_value=True), \
-             patch.object(wireless, "install_companion"):
-            with self.assertRaises(wireless.PairedTLSError) as failure:
-                self.run_mode("auto-on", TOKEN, windows=True)
-        self.assertEqual(failure.exception.code, "WIFI_SERVICE_NOT_FOUND")
+             patch.object(wireless, "usb_tls_endpoint", side_effect=RuntimeError("pending")), \
+             patch.object(wireless, "install_companion") as install:
+            self.assertEqual(self.run_mode("auto-on", TOKEN, windows=True),
+                             "自动重连已开启。断线后会自动尝试连接。")
         self.assertTrue(wireless.auto_state(TOKEN)["enabled"])
+        self.assertFalse(any(command[0] == "connect" for command in self.commands))
+        install.assert_not_called()
 
     def test_running_space_pro_tls_transport_requires_same_headset(self):
         self.auto_workspace()
@@ -608,6 +893,70 @@ class WirelessTests(unittest.TestCase):
         self.assertTrue(status["online"])
         self.assertFalse(status["autoEnabled"])
 
+    def test_manual_connect_persists_tls_route_and_survives_usb_removal_without_prior_enrollment(self):
+        self.auto_workspace()
+        self.enrolled()
+        wireless.save_auto(TOKEN, enabled=False, enrolled=False, paused=True, prepared=True)
+        self.usb = True
+        self.model = "B3110"
+        self.wifi_setting = "1"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        with patch.object(wireless, "supports_wireless_setup", return_value=True):
+            self.assertIn("可以拔下 USB 线", self.run_mode("connect", windows=True))
+        state = wireless.auto_state(TOKEN)
+        self.assertTrue(state["enrolled"] and state["prepared"])
+        self.assertFalse(state["paused"])
+        self.assertFalse(state["enabled"])
+        self.assertEqual(state["tlsEndpoint"], self.network_target)
+        status = self.run_mode("status", windows=True)
+        self.assertTrue(status["online"])
+        self.assertEqual(status["flow"]["steps"][3]["label"], "已连接")
+        self.usb = False
+        status = self.run_mode("status", windows=True)
+        self.assertTrue(status["online"])
+        self.assertFalse(status["usb"])
+        self.assertTrue(status["headsetWirelessReady"])
+        self.assertEqual(status["flow"]["steps"][2]["label"], "已开启")
+
+    def test_named_mdns_manual_connect_persists_numeric_tls_endpoint(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        self.model = "B3110"
+        self.wifi_setting = "1"
+        self.tls_port = "33763"
+        named = "adb-test-serial-random._adb-tls-connect._tcp"
+        numeric = IP + ":33763"
+        self.network_target = named
+        self.online = True
+        self.services = ""
+        wireless.save_auto(TOKEN, enabled=True, enrolled=True, paused=False, prepared=True)
+        with patch.object(wireless, "supports_wireless_setup", return_value=True):
+            self.assertIn("可以拔下 USB 线", self.run_mode("connect", windows=True))
+        self.assertEqual(wireless.auto_state(TOKEN)["tlsEndpoint"], numeric)
+        self.assertNotIn(("connect", numeric), self.commands)
+
+        self.usb = False
+        self.online = False
+        self.services = "adb-test-serial-random _adb-tls-connect._tcp " + numeric
+        status = self.run_mode("status", windows=True, live_assistant=True)
+        self.assertTrue(status["online"])
+        self.assertEqual(status["flow"]["steps"][3]["label"], "已连接")
+        self.assertEqual(wireless.auto_state(TOKEN)["tlsEndpoint"], numeric)
+
+    def test_status_reads_usb_debugging_setting_from_authorized_headset(self):
+        self.auto_workspace()
+        self.usb = True
+        for value, expected in (("1", True), ("0", False), ("", None)):
+            with self.subTest(value=value):
+                self.adb_enabled = value
+                self.assertEqual(self.run_mode("status")["usbDebuggingEnabled"], expected)
+                if expected is None:
+                    status = self.run_mode("status")
+                    self.assertEqual(status["flow"]["steps"][0]["usbDebuggingStatus"],
+                                     "USB 调试状态未知")
+
     def test_auto_connect_uses_dynamic_tls_and_stops_after_disconnect(self):
         self.auto_workspace()
         self.enrolled()
@@ -646,7 +995,7 @@ class WirelessTests(unittest.TestCase):
     def test_reboot_refusal_preserves_pairing_and_recovers_with_usb(self):
         self.enrolled()
         self.refused = True
-        with self.assertRaisesRegex(RuntimeError, "拒绝连接.*USB"):
+        with self.assertRaisesRegex(RuntimeError, "头显无线调试服务未就绪.*已开启"):
             self.run_mode("connect")
         self.assertIn(TOKEN, self.records)
         self.refused = False
@@ -794,9 +1143,11 @@ class WirelessTests(unittest.TestCase):
         self.assertEqual(set(self.records), {"previous", TOKEN})
 
     def test_batched_identity_requires_complete_output_and_real_serial(self):
-        with patch.object(wireless, "shell", return_value="PICO 4\nPico\n\ntest-serial\nEND") as shell:
+        with patch.object(wireless, "shell", return_value="PICO 4\nPico\nPICO\ntest-serial\nEND") as shell:
             self.assertEqual(wireless.identity(ENDPOINT), (TOKEN, "PICO 4"))
             shell.assert_called_once_with(ENDPOINT, wireless.IDENTITY_COMMAND, server=None)
+            shell.return_value = "PICO 4\nPico\n\ntest-serial\nEND"
+            self.assertEqual(wireless.identity(ENDPOINT)[0], TOKEN)
             for bad in ("PICO 4\nPico\nPico\ntest-serial", "PICO 4\nPico\nPico\n\nEND",
                         "PICO 4\nPico\nPico\nunknown\nEND", "PICO 4\nOther\nOther\ntest-serial\nEND"):
                 shell.return_value = bad
@@ -825,11 +1176,73 @@ class WirelessTests(unittest.TestCase):
         self.assertFalse(self.online)
         self.assertEqual(self.tcp_port, "5555")
 
+    def test_wireless_only_legacy_shutdown_requires_usb_before_any_change(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.online = True
+        self.tcp_port = "5555"
+        with patch.object(wireless, "stop_companion_automatic") as stop:
+            with self.assertRaises(wireless.PairedTLSError) as failure:
+                self.run_mode("off")
+            self.assertEqual(failure.exception.code, "WIFI_STOP_USB_REQUIRED")
+            stop.assert_not_called()
+            self.assertEqual(self.tcp_port, "5555")
+
+    def test_cached_5555_is_not_tls_shutdown_evidence(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.online = True
+        self.tcp_port = ""
+        self.wifi_setting = "1"
+        wireless.save_auto(TOKEN, enabled=True, tls_endpoint=ENDPOINT)
+        with patch.object(wireless, "stop_companion_automatic") as stop:
+            with self.assertRaises(wireless.PairedTLSError) as failure:
+                self.run_mode("off")
+            self.assertEqual(failure.exception.code, "WIFI_STOP_USB_REQUIRED")
+            stop.assert_not_called()
+            self.assertTrue(wireless.auto_state(TOKEN)["enabled"])
+            self.assertFalse(any("put" in cmd for cmd in self.commands))
+
+    def test_system_shutdown_needs_stable_receipt_and_keeps_pairing(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.usb = True
+        wireless.save_auto(TOKEN, enabled=True)
+        self.wifi_setting = "1"
+        self.tls_port = "34343"
+        with patch.object(wireless, "stop_companion_automatic"):
+            with self.assertRaises(wireless.PairedTLSError) as error:
+                self.run_mode("off")
+            self.assertEqual(error.exception.code, "WIFI_STOP_UNCONFIRMED")
+            self.assertFalse(wireless.auto_state(TOKEN)["enabled"])
+            self.assertTrue(wireless.auto_state(TOKEN)["enrolled"])
+            self.tls_port = "-1"
+            self.assertIn("已确认", self.run_mode("off"))
+
+    def test_wireless_loss_requires_matching_assistant_receipt(self):
+        self.auto_workspace()
+        self.enrolled()
+        self.online = True
+        self.network_target = IP + ":33571"
+        wireless.save_auto(TOKEN, enabled=True, tls_endpoint=self.network_target)
+        self.wifi_setting = "1"
+        with patch.object(wireless, "stop_companion_automatic") as stop:
+            with self.assertRaises(wireless.PairedTLSError) as error:
+                self.run_mode("off")
+            self.assertEqual(error.exception.code, "WIFI_STOP_UNCONFIRMED")
+            def reply(_):
+                wireless.acknowledge_wireless_stop(wireless.paired_peer(), stop.call_args.args[-1])
+            self.wifi_setting = "1"
+            with patch.object(wireless.time, "sleep", side_effect=reply), patch.object(wireless, "adb", side_effect=self.adb):
+                self.assertIn("已确认", wireless.close_headset_debugging(TOKEN, None, self.network_target, False, tls=True))
+
     def test_off_changes_headset_setting_without_local_disconnect(self):
         self.enrolled()
         self.usb = True
         self.wifi_setting = "1"
-        self.run_mode("off")
+        self.auto_workspace()
+        with patch.object(wireless, "stop_companion_automatic"):
+            self.run_mode("off")
         self.assertEqual(self.wifi_setting, "0")
         self.assertFalse(any(cmd[0] == "disconnect" for cmd in self.commands))
 
@@ -837,7 +1250,9 @@ class WirelessTests(unittest.TestCase):
         self.enrolled()
         self.usb = True
         self.tcp_port = "5555"
-        self.run_mode("off")
+        self.auto_workspace()
+        with patch.object(wireless, "stop_companion_automatic"):
+            self.run_mode("off")
         self.assertEqual(self.tcp_port, "-1")
         self.assertIn(("-s", "usb-device0", "shell", "getprop", "service.adb.tcp.port"), self.commands)
 
@@ -931,14 +1346,36 @@ class WirelessTests(unittest.TestCase):
                 self.assertIn(message, status["usbHint"])
         self.usb_state = "device"
         self.usb_count = 2
+        self.auto_workspace()
+        ambiguous = self.run_mode("status", windows=True)
+        self.assertFalse(ambiguous["usb"])
+        self.assertEqual(ambiguous["usbHint"], wireless.USB_SELECTION_UNCERTAIN)
+        self.second_serial = "second-serial"
         emitted = []
-        with patch.object(wireless.events, "_listener", emitted.append), \
+        with patch.object(wireless, "paired_peer", return_value=None), \
+             patch.object(wireless.events, "_listener", emitted.append), \
              wireless.events.tracked("连接与配对", "刷新状态"):
             status = self.run_mode("status", windows=True)
         self.assertFalse(status["usb"])
         self.assertIn("多台 USB", status["usbHint"])
         self.assertIn("MULTIPLE_USB_HEADSETS", [event["code"] for event in emitted])
-        self.assertFalse(any("shell" in command for command in self.commands))
+        self.assertEqual({item["serial"] for item in status["usbChoices"]}, {self.serial, self.second_serial})
+        self.assertNotIn(self.second_serial, repr(emitted))
+        self.assertTrue(all(command[-1] == wireless.IDENTITY_COMMAND for command in self.commands if "shell" in command))
+
+    def test_windows_choice_overrides_paired_preference_using_only_token(self):
+        self.auto_workspace()
+        self.usb, self.usb_count, self.second_serial = True, 2, "second-serial"
+        initial = self.run_mode("status", windows=True)
+        self.assertEqual(initial["deviceIdentity"]["serial"], self.serial)
+        choice = next(c for c in initial["usbChoices"] if c["serial"] == self.second_serial)
+        self.run_mode("select-usb", choice["token"], windows=True)
+        selected = self.run_mode("status", windows=True)
+        self.assertEqual(selected["deviceIdentity"]["serial"], self.second_serial)
+        self.assertNotIn(self.second_serial, repr(selected["connectionLog"]))
+        self.usb_count = 1
+        with self.assertRaises(RuntimeError):
+            self.run_mode("select-usb", choice["token"], windows=True)
 
     def test_non_pico_device_is_rejected(self):
         self.usb = True
@@ -1057,6 +1494,166 @@ class WirelessTests(unittest.TestCase):
                 self.assertEqual(wireless.display(model), expected)
                 self.assertTrue((ROOT / "tools/wireless/images" / expected[1]).is_file())
         self.assertEqual(wireless.display("PICO unknown"), ("PICO unknown", ""))
+
+
+class WindowsFlowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source_path = Path(__file__).with_name("assistant.py")
+        cls.source = source_path.read_text(encoding="utf-8")
+        flow_path = Path(__file__).with_name("device_flow.py")
+        spec = importlib.util.spec_from_file_location("windows_device_flow", flow_path)
+        cls.device_flow = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.device_flow)
+
+    @classmethod
+    def step(cls, status, direct, key):
+        return cls.device_flow.step(
+            cls.device_flow.describe(status, direct), key)
+
+    def test_headset_wireless_status_covers_every_step_three_state(self):
+        label = lambda state: self.step(state, {}, "wireless")["label"]
+        self.assertEqual(label({"wifiPairingRevoked": True}), "配对已失效")
+        self.assertEqual(label({"pairingVerified": True, "wirelessPrepared": True,
+                                "headsetWirelessReady": True}), "已开启")
+        self.assertEqual(label({"pairingVerified": True, "wirelessPrepared": True,
+                                "headsetWifiEnabled": True}), "正在开启")
+        self.assertEqual(label({"pairingVerified": True, "wirelessPrepared": True,
+                                "headsetWifiEnabled": False}), "未开启")
+        self.assertEqual(label({}), "等待第 2 步")
+
+    def test_wifi_connection_requires_pairing_and_enabled_wireless_debugging(self):
+        ready = {"token": "headset", "autoToken": "headset", "usb": True, "live": True,
+                 "pairingVerified": True, "wirelessPrepared": True,
+                 "headsetWirelessReady": True}
+        unpaired = self.step(
+            dict(ready, pairingVerified=False, wirelessPrepared=False), {}, "connect")
+        self.assertFalse(unpaired["enabled"])
+        self.assertEqual(unpaired["label"], "未连接")
+        self.assertIn("第 2 步", unpaired["desktop"])
+        paired = self.step(ready, {"paired": True}, "connect")
+        self.assertEqual((paired["action"], paired["label"], paired["enabled"]),
+                         ("connect", "可连接", True))
+        starting = dict(ready, headsetWirelessReady=False, headsetWifiEnabled=True)
+        starting_connect = self.step(starting, {"paired": True}, "connect")
+        self.assertFalse(starting_connect["enabled"])
+        self.assertIn("等待", starting_connect["desktop"])
+        connected = {"token": "headset", "autoToken": "headset", "online": True,
+                     "pairingVerified": True, "wirelessPrepared": True,
+                     "headsetWirelessReady": True}
+        connected_step = self.step(connected, {"paired": True}, "connect")
+        self.assertEqual((connected_step["action"], connected_step["label"]),
+                         ("disconnect", "已连接"))
+        revoked = self.step(dict(ready, wifiPairingRevoked=True), {"paired": True}, "connect")
+        self.assertFalse(revoked["enabled"])
+        self.assertEqual(revoked["label"], "未连接")
+
+    def test_visible_step_hints_name_the_next_action(self):
+        model = self.device_flow
+        usb = model.hint(model.describe({"usb": True, "token": "headset"}), "usb")
+        self.assertIn("电脑端：", usb)
+        self.assertIn("头显端：", usb)
+        self.assertIn("USB", usb)
+        pairing = model.hint(model.describe({"usb": True, "token": "headset"}), "pair")
+        self.assertIn("配对", pairing)
+        self.assertIn("同意配对", pairing)
+        wireless = model.hint(model.describe({"headsetWifiEnabled": False}), "wireless")
+        self.assertIn("开启无线调试", wireless)
+        self.assertIn("没有开启无线调试按钮", wireless)
+        auto = model.hint(
+            model.describe({"online": True, "token": "headset", "autoEnabled": True}), "auto")
+        self.assertIn("关闭自动重连", auto)
+        self.assertIn("头显重启后，请手动打开头显助手。若无线调试未开启，点击「开启无线调试」。", auto)
+        waiting_wifi = model.describe(
+            {"online": False, "usb": True, "token": "headset", "autoToken": "headset",
+             "pairingVerified": True, "wirelessPrepared": True,
+             "headsetWirelessReady": True},
+            {"paired": True})
+        self.assertIn("第 4 步", model.hint(waiting_wifi, "auto"))
+
+    def test_device_page_has_five_ordered_steps_and_separate_actions(self):
+        page = self.source.split('device_connection_row(panel, body, "usb"', 1)[1].split("self.device_scroller.FitInside()", 1)[0]
+        anchors = ("self.usb_status =", "self.direct_row_setup(", 'device_connection_row(panel, body, "wireless"',
+                   'device_connection_row(panel, body, "connect"', 'device_connection_row(panel, body, "auto"')
+        positions = [page.index(anchor) for anchor in anchors]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('device_connection_row(panel, body, "pair"', self.source)
+        for control in ("self.usb_status =", "self.usb_hint =", "self.direct_pair =",
+                        "self.headset_wifi_status =", "self.headset_wifi_guidance =",
+                        "self.wifi_status =", "self.wifi_connect_hint =", "self.primary =",
+                        "self.auto_label =", "self.auto_button =", "self.auto_stop =",
+                        "self.auto_hint ="):
+            self.assertIn(control, self.source)
+        self.assertNotIn('DeskButton(panel, "开启无线调试"', self.source)
+        self.assertNotIn('start("enable")', self.source)
+        self.assertIn("initial_flow = device_flow.describe({})", self.source)
+        for key in ("usb", "wireless", "connect", "auto"):
+            self.assertIn(f'device_flow.hint(initial_flow, "{key}")', self.source)
+        self.assertNotIn("self.direct_pair_hint.Hide()", self.source)
+
+    def test_every_step_renders_desktop_and_headset_hints(self):
+        render = self.source.split("def render_device_flow(self):", 1)[1].split(
+            "def update_headset_wireless_hint", 1)[0]
+        for control in ("self.usb_hint", "self.direct_pair_hint",
+                        "self.headset_wifi_guidance", "self.wifi_connect_hint",
+                        "self.auto_hint"):
+            self.assertIn(control, render)
+        self.assertIn("show_hint(self.direct_pair_hint, pair)", render)
+        self.assertIn("control.Show(bool(text))", render)
+        self.assertIn("class DeviceInstruction(wx.Panel):", self.source)
+        self.assertIn("self.render_device_flow()", self.source)
+
+    def test_usb_debugging_status_has_consistent_colour_semantics(self):
+        colour = self.source.split("class DeviceStatusLabel", 1)[1].split(
+            "def __init__", 1)[0]
+        self.assertIn("USB 调试未开启", colour.split("return cls.negative", 1)[0])
+        self.assertIn("USB 调试已开启", colour.split("return cls.negative", 1)[1].split(
+            "return \"#28CD41\"", 1)[0])
+        self.assertIn('return "#FFCC00"', colour)
+
+    def test_pairing_prepares_automatically_without_first_setup_dialog(self):
+        finish_pair = self.source.split("def finish_setup_pair(self):", 1)[1].split("def companion_setup_copy", 1)[0]
+        self.assertIn('self.start("prepare", auto_token=token)', finish_pair)
+        self.assertIn('device_flow.can_run(view, "prepare", token)', finish_pair)
+        self.assertNotIn('self.start("auto-on"', finish_pair)
+        offer = self.source.split("def maybe_offer_first_setup(self):", 1)[1].split("def finish_setup_pair", 1)[0]
+        self.assertNotIn("configure_reconnect", offer)
+        self.assertIn("return", offer)
+        pair = self.source.split("def pair_direct(self, event):", 1)[1].split("def forget_direct", 1)[0]
+        self.assertIn('action_name == "prepare"', pair)
+        self.assertIn("device_flow.can_run", pair)
+        self.assertIn("self.finish_setup_pair()", pair)
+
+    def test_auto_reconnect_and_transient_states_are_explicit(self):
+        enable = self.source.split("def start_auto_reconnect(", 1)[1].split("def configure_reconnect", 1)[0]
+        self.assertIn('self.start("auto-on", auto_token=token)', enable)
+        self.assertIn('device_flow.can_run(view, "auto-on", token)', enable)
+        self.assertNotIn("MessageDialog", enable)
+        model = self.device_flow
+        base = {"token": "headset", "autoToken": "headset", "usb": True, "live": True,
+                "pairingVerified": True, "wirelessPrepared": True,
+                "headsetWirelessReady": True}
+        cases = (
+            ("prepare", "pair", "正在准备", dict(base, wirelessPrepared=False)),
+            ("connect", "connect", "正在连接", base),
+            ("disconnect", "connect", "正在断开", dict(base, online=True)),
+            ("auto-on", "auto", "正在开启", dict(base, online=True)),
+            ("auto-off", "auto", "正在关闭", dict(base, online=True, autoEnabled=True)),
+        )
+        for operation, key, label, current in cases:
+            view = model.describe(current, {"paired": True}, operation=operation)
+            item = model.step(view, key)
+            self.assertEqual(item["label"], label)
+            self.assertTrue(item["loading"])
+            self.assertFalse(item["enabled"])
+        self.assertIn("if result[\"ok\"]:\n                self.direct_state = result[\"data\"]",
+                      self.source)
+
+    def test_quiet_status_failure_keeps_previous_state_before_retry_limit(self):
+        finish = self.source.split("def finish(self, result, quiet", 1)[1].split("def log_connection_change", 1)[0]
+        self.assertIn("self.quiet_status_failures += 1", finish)
+        self.assertIn("self.quiet_status_failures < 3", finish)
+        self.assertLess(finish.index("self.quiet_status_failures < 3"), finish.index("self.auto_status = s or {}"))
 
 
 if __name__ == "__main__":

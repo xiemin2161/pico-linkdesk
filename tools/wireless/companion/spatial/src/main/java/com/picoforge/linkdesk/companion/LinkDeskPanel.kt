@@ -1,5 +1,9 @@
 package com.picoforge.linkdesk.companion
 
+import com.picoforge.linkdesk.companion.HeadsetOperation.Op.*
+import com.picoforge.linkdesk.companion.HeadsetOperation.Step.*
+import com.picoforge.linkdesk.companion.HeadsetOperation.record
+
 import androidx.compose.runtime.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -75,6 +79,7 @@ private val Blue = Color(0xFF0089FF)
 private val Divider = Color(0xFFD4D6D9)
 private val Disabled = Color(0xFF858B91)
 private val ControlShape = RoundedCornerShape(8.dp)
+private val LocalBlocked = compositionLocalOf { false }
 private val LocalActionState = compositionLocalOf { ActionColors.NORMAL }
 
 @Composable
@@ -89,93 +94,131 @@ internal fun LinkDeskPanel(
     app: SpatialApplication,
     state: PanelState,
     notice: String?,
-    setAutomatic: (Boolean) -> Unit,
     toggleWireless: () -> Unit,
 ) {
     Box(Modifier.fillMaxSize().background(Color.White)) {
         val confirmation = app.confirmation
-        if (confirmation != null) PairPage(app, confirmation)
-        else if (app.migrationOpen) PairingSelection(app)
-        else if (app.editing != null) EditComputerName(app)
-        else if (app.helpOpen) AssistantGuide { app.helpOpen = false }
-        else if (app.filesOpen) TransferPage(app)
-        else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                SpatialLogo()
-                // 版本行含 44 dp 的更新按钮，收紧留白但保留完整点击范围。
-                Column(verticalArrangement = Arrangement.spacedBy((-4).dp)) {
-                    Label("VR LinkDesk 头显助手", 23, weight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Label("版本 " + app.currentVersion, 13, Secondary)
-                        UpdateButton(app.updateState, app::updateClicked)
+        val flow = state.flow
+        val confirmClose = app.confirmClose && flow.ready && confirmation == null
+        LaunchedEffect(flow.ready, confirmation) {
+            if (!flow.ready || confirmation != null) app.finishClose(false)
+        }
+        val blocked = confirmClose || confirmation != null || app.helpOpen
+        CompositionLocalProvider(LocalBlocked provides blocked) {
+            Box(Modifier.fillMaxSize().then(if (blocked) Modifier.clearAndSetSemantics {} else Modifier)) {
+                if (app.migrationOpen) PairingSelection(app)
+                else if (app.editing != null) EditComputerName(app)
+                else if (app.filesOpen) TransferPage(app)
+                else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState(), enabled = !blocked).padding(horizontal = 18.dp, vertical = 10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        SpatialLogo()
+                        // 版本行含 44 dp 的更新按钮，收紧留白但保留完整点击范围。
+                        Column(verticalArrangement = Arrangement.spacedBy((-4).dp)) {
+                            Label("VR LinkDesk 头显助手", 23, weight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Label("版本 " + app.currentVersion, 13, Secondary)
+                                UpdateButton(app.updateState, app::updateClicked)
+                            }
+                        }
+                    }
+                    HomeRule()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Section("无线调试", R.drawable.line_wireless, compact = true)
+                        HelpButton("无线调试") { app.explain("无线调试", if (flow.showGuide) flow.detail else WirelessSettings.INSTRUCTIONS) }
+                        Spacer(Modifier.weight(1f))
+                        ConnectionBadge(flow.badge)
+                    }
+                    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DeviceGlyph(R.drawable.line_power)
+                        Label(WirelessSettings.brief(flow), 15, Ink,
+                            modifier = Modifier.weight(1f))
+                        Box(Modifier.size(142.dp, 46.dp)) {
+                            ActionButton(flow.actionLabel, R.drawable.line_power,
+                                flow.actionEnabled, destructive = flow.ready,
+                                action = {
+                                    if (flow.ready) app.requestClose() else toggleWireless()
+                                })
+                        }
+                    }
+                    val canSetAutomatic = flow.supported
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DeviceGlyph(R.drawable.connection_wifi)
+                        Label("连上 Wi-Fi 时自动开启无线调试", 15, Ink)
+                        HelpButton("自动开启无线调试") { app.explain("自动开启无线调试", WirelessSettings.AUTOMATIC_HINT) }
+                        Spacer(Modifier.weight(1f))
+                        LiftedControl(Modifier.size(48.dp).semantics { contentDescription = "连上 Wi-Fi 时自动开启无线调试" },
+                            canSetAutomatic, state.automatic, onClick = {
+                                val enabled = !state.automatic
+                                app.changeWireless(WirelessSettings.automaticNotice(enabled)) {
+                                    Wireless.setAutomatic(app, enabled)
+                                }
+                            }) { back, front ->
+                            SwitchTrack(state.automatic, back, front)
+                        }
+                    }
+                    val awake = app.awakeEnabled
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DeviceGlyph(R.drawable.connection_awake)
+                        Label("保持头显唤醒", 15, if (awake == null) Disabled else Ink)
+                        HelpButton("保持头显唤醒") {
+                            app.explain("保持头显唤醒", "摘下头显后保持唤醒，耗电会增加。")
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (awake == null) Label("状态未知", 13, Secondary)
+                        LiftedControl(Modifier.size(48.dp).semantics {
+                            contentDescription = "保持头显唤醒"
+                            if (awake == null) stateDescription = "状态未知"
+                        }, awake != null && !app.awakeBusy, awake == true, onClick = app::toggleAwake) { back, front ->
+                            SwitchTrack(awake == true, back, front)
+                        }
+                    }
+                    HomeRule()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Section("已配对电脑", R.drawable.line_computer, compact = true)
+                        LiftedControl(Modifier.size(44.dp).semantics { contentDescription = "头显助手连接说明" },
+                            true, onClick = app::openHelp) { back, front ->
+                            RoundGlyph(R.drawable.line_question, back = back, front = front)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    ComputerCard(state)
+                    if (state.needsSelection) {
+                        ActionButton("选择要保留的电脑", R.drawable.line_computer, action = app::openMigration)
+                    }
+                    HomeRule()
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DeviceGlyph(R.drawable.line_folder)
+                        Label("VR LinkDesk 文件夹", 15)
+                        HelpButton("VR LinkDesk 文件夹") { app.explain("VR LinkDesk 文件夹", WirelessSettings.FILE_HINT) }
+                        Spacer(Modifier.weight(1f))
+                        Box(Modifier.size(142.dp, 46.dp)) { ActionButton("打开文件夹", action = app::openFiles) }
                     }
                 }
             }
-            HomeRule()
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { Section("无线调试", R.drawable.line_wireless, compact = true) }
-                ConnectionBadge(when {
-                    state.unsupported -> "暂不支持"
-                    !state.supported -> "需要授权"
-                    state.enabled -> "已开启"
-                    else -> "未开启"
-                })
-            }
-            if (state.unsupported || !state.supported) {
-                Label(if (state.unsupported) "此设备或系统暂不支持助手控制无线调试"
-                    else "请用 USB 连接电脑，在电脑端设置无线调试自动重连", 13, Secondary,
-                    modifier = Modifier.padding(top = 4.dp))
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Label("自动开启无线调试", 15, if (state.supported) Ink else Disabled, modifier = Modifier.weight(1f))
-                LiftedControl(Modifier.size(48.dp).semantics { contentDescription = "自动开启无线调试" },
-                    state.supported, state.automatic, onClick = { setAutomatic(!state.automatic) }) { back, front ->
-                    SwitchTrack(state.automatic, back, front)
-                }
-                Box(Modifier.size(142.dp, 46.dp)) {
-                    ActionButton(if (state.enabled) "关闭无线调试" else "立即开启", R.drawable.line_power,
-                        state.supported, destructive = state.enabled, action = toggleWireless)
-                }
-            }
-            val awake = app.awakeEnabled
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                DeviceGlyph(R.drawable.connection_awake)
-                Label("保持头显唤醒", 15, if (awake == null) Disabled else Ink, modifier = Modifier.weight(1f))
-                LiftedControl(Modifier.size(48.dp).semantics {
-                    contentDescription = "保持头显唤醒"
-                    if (awake == null) stateDescription = "状态未知"
-                }, awake != null && !app.awakeBusy, awake == true, onClick = app::toggleAwake) { back, front ->
-                    SwitchTrack(awake == true, back, front)
-                }
-            }
-            Label(if (awake == null) "暂无法读取唤醒状态，请检查电脑与头显连接；系统将自动重试。"
-                else "摘下头显后仍保持唤醒，方便调试，会增加耗电。", 13, Secondary)
-            HomeRule()
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Section("已配对电脑", R.drawable.line_computer, compact = true)
-                LiftedControl(Modifier.size(44.dp).semantics { contentDescription = "头显助手连接说明" },
-                    true, onClick = { app.helpOpen = true }) { back, front ->
-                    RoundGlyph(R.drawable.line_question, back = back, front = front)
-                }
-            }
-            val computer = state.computer
-            when {
-                state.needsSelection -> {
-                    Label("请选择要保留的电脑，以继续使用助手连接。", 15, Secondary)
-                    Spacer(Modifier.height(8.dp))
-                    ActionButton("选择要保留的电脑", R.drawable.line_computer, action = app::openMigration)
-                }
-                computer != null -> {
-                    Spacer(Modifier.height(6.dp))
-                    ComputerCard(app, computer, state.enabled)
-                }
-                else -> Label("请在电脑上用 USB 配对这台头显。", 15, Secondary)
-            }
-            HomeRule()
-            ActionButton("打开 VR LinkDesk 文件夹", R.drawable.line_folder, true) { app.filesOpen = true }
         }
+        if (confirmation != null) PanelDialog(426) { PairPage(app, confirmation) }
+        else if (confirmClose) PanelDialog(210) {
+            Column(Modifier.fillMaxSize().padding(22.dp)) {
+                Section("关闭无线调试？", R.drawable.line_power, compact = true)
+                Spacer(Modifier.height(12.dp))
+                Rule()
+                Label("将断开 Wi-Fi 调试并暂停自动开启，保留配对。", 15,
+                    modifier = Modifier.weight(1f).padding(top = 16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(Modifier.weight(1f)) { ActionButton("取消") { app.finishClose(false) } }
+                    Box(Modifier.weight(1f)) {
+                        ActionButton("确认关闭", destructive = true, enabled = flow.actionEnabled) {
+                            app.finishClose(app.state.flow.ready)
+                            if (app.state.flow.ready) toggleWireless()
+                        }
+                    }
+                }
+            }
+        } else if (app.helpOpen) PanelDialog(306) { AssistantGuide(app, app::closeHelp) }
 
         if (notice != null) {
             Box(
@@ -192,21 +235,45 @@ internal fun LinkDeskPanel(
 }
 
 @Composable
-private fun AssistantGuide(close: () -> Unit) {
+private fun PanelDialog(height: Int, content: @Composable () -> Unit) {
+    val shape = RoundedCornerShape(16.dp)
+    Box(Modifier.fillMaxSize().zOffset { 6.dp.toPx() }.background(Color(0x55000000))
+        .clickable(remember { MutableInteractionSource() }, null) {},
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.padding(16.dp).widthIn(max = 480.dp).fillMaxWidth().height(height.dp)
+            .background(Color.White, shape).border(1.dp, Divider, shape)) { content() }
+    }
+}
+
+@Composable
+private fun HelpButton(title: String, action: () -> Unit) {
+    LiftedControl(Modifier.size(44.dp).semantics { contentDescription = title + "说明" },
+        true, onClick = action) { back, front ->
+        RoundGlyph(R.drawable.line_question, back = back, front = front)
+    }
+}
+
+@Composable
+private fun AssistantGuide(app: SpatialApplication, close: () -> Unit) {
+    val topic = app.helpTopic
     Column(Modifier.fillMaxSize().padding(24.dp)) {
-        Section("什么时候需要打开头显助手？", R.drawable.connection_assistant)
+        Section(topic?.first ?: "头显助手使用指引", R.drawable.connection_assistant)
         Rule()
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Label("需要保持助手运行", 17, weight = FontWeight.SemiBold)
-            Label("以下操作需要助手与电脑通信。打开助手并连接电脑后，可以让助手在后台运行。", 15)
-            Label("• 在头显上确认电脑配对。换电脑前请先解除当前配对。", 15)
-            Label("• 在头显上切换“保持头显唤醒”，并同步给已配对的电脑。", 15)
-            Label("• 在头显上断开已配对电脑的 Wi-Fi 调试。", 15)
-            Label("• 在头显上更新电脑名称、系统类型和 USB 调试状态。", 15)
-            Label("可以退出助手", 17, weight = FontWeight.SemiBold)
-            Label("用不到以上功能时，可以在头显上退出助手，无需让它一直在后台运行。", 15)
-            Label("只要 USB 或 Wi-Fi 调试已连接，仍可在电脑上安装和卸载应用、管理文件、清理空间、截图和录屏。", 15, Secondary)
+            if (topic != null) {
+                Label(topic.second, 15)
+                return@Column
+            }
+            Label(WirelessSettings.COMPUTER_HINT, 15)
+        }
+        if (topic == null) app.state.computer?.let { computer ->
+            if (computer.status == "已断开") {
+                ActionButton("恢复助手连接") { app.toggleDirect(computer.peer) }
+            }
+            if (computer.status != "已连接") {
+                ActionButton("移除离线电脑") { app.offerRemoval(computer.peer) }
+            }
         }
         ActionButton("知道了", action = close)
     }
@@ -231,13 +298,9 @@ private fun HomeRule() {
 
 @Composable
 private fun ConnectionBadge(value: String) {
-    val (ink, fill) = when (value) {
-        "已配对", "已连接", "已开启" -> Color(0xFF106839) to Color(0xFFD8F6E4)
-        "需要授权" -> Color(0xFF795000) to Color(0xFFFFE9A0)
-        else -> Color(0xFFAE202D) to Color(0xFFFFE1E4)
-    }
-    Label(value, 13, ink, FontWeight.Medium,
-        Modifier.background(fill, RoundedCornerShape(6.dp)).padding(horizontal = 9.dp, vertical = 4.dp))
+    val badge = WirelessSettings.badge(value)
+    Label(value, 13, Color(badge.ink), FontWeight.Medium,
+        Modifier.background(Color(badge.fill), RoundedCornerShape(6.dp)).padding(horizontal = 9.dp, vertical = 4.dp))
 }
 
 @Composable
@@ -360,22 +423,34 @@ private fun LiftedControl(
     flatContent: (@Composable (Modifier) -> Unit)? = null,
     content: @Composable (Modifier, Modifier) -> Unit,
 ) {
+    // A disabled hit target alone leaves the native gaze responders alive.
+    // Remove both spatial poses, including the update icon, behind a modal.
+    if (LocalBlocked.current) {
+        val resting = if (!enabled && !keepRaised) ActionColors.DISABLED else ActionColors.NORMAL
+        CompositionLocalProvider(LocalActionState provides resting) {
+            Box(modifier, contentAlignment = Alignment.Center) {
+                if (flatContent != null) flatContent(Modifier) else content(Modifier, Modifier)
+            }
+        }
+        return
+    }
+    val interactive = enabled
     val input = remember { MutableInteractionSource() }
     val spatial = remember { SpatialBuild.isSpatialPlatform() }
     val group = remember { SpatialHoverEffectGroup.obtain() }
     val focused by input.collectIsFocusedAsState()
     val hovered by input.collectIsHoveredAsState()
     val pressed by input.collectIsPressedAsState()
-    val forceRaised = enabled && (focused || hovered || pressed)
+    val forceRaised = interactive && (focused || hovered || pressed)
     val trigger = remember(group, flatContent != null) {
         if (flatContent == null) group else group.behavior(SpatialHoverEffectGroup.Behavior.Trigger)
     }
-    val target = if (enabled && spatial) modifier.spatialHoverEffectGroup(trigger)
+    val target = if (interactive && spatial) modifier.spatialHoverEffectGroup(trigger)
         .spatialHoverEffect { clipShape(ControlShape, it.size) } else modifier
     val action = if (checked == null) {
-        target.clickable(input, null, enabled, role = Role.Button, onClick = onClick)
+        target.clickable(input, null, interactive, role = Role.Button, onClick = onClick)
     } else {
-        target.toggleable(checked, input, null, enabled, Role.Switch) { onClick() }
+        target.toggleable(checked, input, null, interactive, Role.Switch) { onClick() }
     }
     Box(action, contentAlignment = Alignment.Center) {
         val frontDepth = if (checked != null) 44 else 37
@@ -441,6 +516,12 @@ private fun FileIcon(icon: Int, title: String, name: String, click: () -> Unit) 
     }
 }
 
+internal fun fileOperation(action: String) = when (action) {
+    "安装" -> FILE_INSTALL
+    "删除" -> FILE_DELETE
+    else -> FILE_DETAILS
+}
+
 @Composable
 private fun TransferPage(app: SpatialApplication) {
     val scroll = rememberLazyListState()
@@ -448,45 +529,23 @@ private fun TransferPage(app: SpatialApplication) {
     var failed by remember { mutableStateOf(false) }
     var revision by remember { mutableStateOf(0) }
     val selected = app.selected
+    var firstRead by remember { mutableStateOf(true) }
     LaunchedEffect(revision, selected) {
         while (selected == null) {
             val read = withContext(Dispatchers.IO) { runCatching { TransferFolder(app).entries() } }
+            if (firstRead || failed != read.isFailure) {
+                record(FILE_LIST, if (read.isFailure) FAILED else COMPLETED)
+                firstRead = false
+            }
             failed = read.isFailure
             files = read.getOrNull()
             delay(3000)
         }
     }
-    Column(Modifier.fillMaxSize().padding(24.dp)) {
-        if (selected != null) {
-            val action = app.fileAction
-            Section(when(action) { "删除" -> "删除文件？"; "安装" -> "安装应用？"; else -> "文件详情" }, R.drawable.doc)
-            Rule()
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 20.dp),
-                   verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Label(selected.name, 17, weight = FontWeight.Medium)
-                Label(android.text.format.Formatter.formatFileSize(app, selected.size), 15, Secondary)
-                Label("内部存储 / Android / media / " + app.packageName + " / VR LinkDesk", 14, Secondary)
-                if (action == "删除") Label("将从头显永久删除此文件，无法撤销。电脑上的副本会保留。", 15, Color(0xFFB72323))
-                if (action == "安装") Label("请确认来源可信。下一步需在系统安装界面确认。", 15, Secondary)
-            }
-            if (action != "详情") {
-                ActionButton(if (action == "删除") "确认删除" else "继续安装",
-                    if (action == "删除") R.drawable.trash else R.drawable.install, true) {
-                    if (app.selected === selected) {
-                        if (action == "删除") {
-                            try {
-                                selected.remove(app)
-                                files = files?.filterNot { it.id == selected.id }
-                                app.showNotice("文件已删除")
-                            } catch (e: Exception) { app.showNotice("删除失败，请检查文件是否已变化。") }
-                            revision++
-                        } else app.install?.invoke(selected)
-                        app.selected = null
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-            }
-        } else {
+    val covered = LocalBlocked.current
+    CompositionLocalProvider(LocalBlocked provides (covered || selected != null)) {
+        Column(Modifier.fillMaxSize().padding(24.dp)
+            .then(if (selected != null) Modifier.clearAndSetSemantics {} else Modifier)) {
             Section("VR LinkDesk", R.drawable.line_folder)
             Label("内部存储 / Android / media / " + app.packageName + " / VR LinkDesk", 13, Secondary)
             Spacer(Modifier.height(14.dp))
@@ -501,11 +560,15 @@ private fun TransferPage(app: SpatialApplication) {
                     }, 15, Secondary)
                 }
             } else {
-                LazyColumn(Modifier.fillMaxWidth().weight(1f), state = scroll) {
+                LazyColumn(Modifier.fillMaxWidth().weight(1f), state = scroll, userScrollEnabled = !LocalBlocked.current) {
                     items(entries.size, key = { entries[it].id }) { index ->
                         val file = entries[index]
                         val apk = file.name.endsWith(".apk", ignoreCase = true)
-                        fun select(action: String) { app.fileAction = action; app.selected = file }
+                        fun select(action: String) {
+                            app.fileAction = action
+                            app.selected = file
+                            record(fileOperation(action), if (action == "安装") REQUESTED else OPENED)
+                        }
                         Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                 BasicText(file.name, style = TextStyle(color = Ink, fontSize = 16.sp),
@@ -520,9 +583,50 @@ private fun TransferPage(app: SpatialApplication) {
                     }
                 }
             }
+            Spacer(Modifier.height(16.dp))
+            ActionButton("返回", action = app::backFromFiles)
         }
-        Spacer(Modifier.height(16.dp))
-        ActionButton(if (selected == null) "返回" else "返回列表", action = app::backFromFiles)
+    }
+    if (selected != null && !covered) PanelDialog(426) {
+        Column(Modifier.fillMaxSize().padding(24.dp)) {
+            val action = app.fileAction
+            Section(when(action) { "删除" -> "删除文件？"; "安装" -> "安装应用？"; else -> "文件详情" }, R.drawable.doc)
+            Rule()
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 20.dp),
+                   verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Label(selected.name, 17, weight = FontWeight.Medium)
+                Label(android.text.format.Formatter.formatFileSize(app, selected.size), 15, Secondary)
+                Label("内部存储 / Android / media / " + app.packageName + " / VR LinkDesk", 14, Secondary)
+                if (action == "删除") Label("将从头显永久删除此文件，无法撤销。电脑上的副本会保留。", 15, Color(0xFFB72323))
+                if (action == "安装") Label("请确认来源可信。下一步需在系统安装界面确认。", 15, Secondary)
+            }
+            if (action != "详情") {
+                ActionButton(if (action == "删除") "确认删除" else "继续安装",
+                    destructive = action == "删除") {
+                    if (app.selected === selected) {
+                        record(fileOperation(action), APPROVED)
+                        if (action == "删除") {
+                            try {
+                                selected.remove(app)
+                                files = files?.filterNot { it.id == selected.id }
+                                record(FILE_DELETE, COMPLETED)
+                                app.showNotice("文件已删除")
+                            } catch (e: Exception) {
+                                record(FILE_DELETE, FAILED)
+                                app.showNotice("删除失败，请检查文件是否已变化。")
+                            }
+                            revision++
+                        } else {
+                            val install = app.install
+                            if (install == null) record(FILE_INSTALL, FAILED) else install(selected)
+                        }
+                        app.selected = null
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+            ActionButton("返回列表", action = app::backFromFiles)
+        }
     }
 }
 
@@ -532,56 +636,46 @@ private fun DeviceGlyph(icon: Int) {
 }
 
 @Composable
-private fun ConnectionRow(icon: Int, title: String, status: String, action: (@Composable () -> Unit)? = null) {
+private fun ConnectionRow(icon: Int, title: String, status: String) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         DeviceGlyph(icon)
         Label(title, 15, Ink, modifier = Modifier.weight(1f))
         Box(Modifier.width(76.dp), contentAlignment = Alignment.Center) { ConnectionBadge(status) }
-        Box(Modifier.size(134.dp, if (action == null) 26.dp else 36.dp)) { action?.invoke() }
     }
 }
 
 @Composable
-private fun ComputerCard(app: SpatialApplication, computer: ComputerRow, enabled: Boolean) {
-    val peer = computer.peer
+private fun ComputerCard(state: PanelState) {
+    val computer = state.computer
     Column(Modifier.fillMaxWidth().background(Color(0xFFF3F6FA), RoundedCornerShape(14.dp)).padding(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val (icon, badge) = when (computer.system) {
+            val system = computer?.system.orEmpty()
+            val (icon, badge) = when (system) {
                 "Windows" -> R.drawable.system_windows to Color(0xFF0068DA)
                 "macOS" -> R.drawable.system_apple to Color(0xFF272A30)
                 else -> R.drawable.line_computer to Color(0xFF56677E)
             }
-            LayeredLogo(Modifier.size(32.dp), computer.system.ifBlank { "电脑" }) { back, front ->
+            LayeredLogo(Modifier.size(32.dp), system.ifBlank { "电脑" }) { back, front ->
                 Box(back.background(badge, CircleShape))
                 Box(front, contentAlignment = Alignment.Center) {
                     Image(painterResource(icon), null, Modifier.size(20.dp), colorFilter = ColorFilter.tint(Color.White))
                 }
             }
-            BasicText(computer.name.ifBlank { "等待电脑上报名称" },
+            BasicText(computer?.name?.ifBlank { "等待电脑上报名称" } ?: "请在电脑上用 USB 配对",
                 Modifier.weight(1f, fill = false), TextStyle(color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            LiftedControl(Modifier.size(44.dp).semantics { contentDescription = "编辑电脑名称" },
-                true, onClick = { app.editName(computer) }) { back, front -> RoundGlyph(R.drawable.edit_name, back = back, front = front) }
-            AddressTag(peer)
+            if (computer != null) AddressTag(computer.peer)
         }
-        ConnectionRow(R.drawable.connection_usb, "USB 调试", if (computer.usb) "已连接" else "未连接")
-        ConnectionRow(R.drawable.connection_pair, "电脑与头显配对", "已配对") {
-            ActionButton("解除配对", R.drawable.link_broken, true) { app.offerRemoval(peer) }
-        }
-        val wireless = enabled && computer.wireless
-        ConnectionRow(R.drawable.connection_wifi, "Wi-Fi 无线调试", if (wireless) "已连接" else "未连接") {
-            ActionButton("断开 Wi-Fi", R.drawable.link_broken, wireless && computer.status == "已连接") {
-                app.disconnectWifi(peer)
-            }
-        }
-        val connect = computer.status == "已断开"
-        val waiting = computer.status == "等待连接"
-        ConnectionRow(R.drawable.connection_assistant, "头显助手连接", if (connect) "未连接" else if (waiting) "等待重连" else computer.status) {
-            ActionButton(if (connect) "连接助手" else if (waiting) "停止重试" else "断开助手",
-                if (connect) R.drawable.line_link else R.drawable.link_broken, true) { app.toggleDirect(peer) }
-        }
+        ConnectionRow(R.drawable.connection_usb, "USB 连接", if (computer == null) "待核验" else if (computer.usb) "已连接" else "未连接")
+        ConnectionRow(R.drawable.connection_pair, "电脑与头显配对", if (computer == null) "未配对" else "已配对")
+        ConnectionRow(R.drawable.connection_wifi, "Wi-Fi 连接", if (state.enabled && computer?.wireless == true) "已连接" else "未连接")
+        ConnectionRow(R.drawable.connection_assistant, "头显助手连接", when (val status = computer?.status) {
+            null, "已断开" -> "未连接"
+            "等待连接" -> "等待重连"
+            else -> status
+        })
     }
 }
 
@@ -594,12 +688,13 @@ private fun AddressTag(peer: Pairing) {
 @Composable
 private fun EditComputerName(app: SpatialApplication) {
     val peer = app.editing ?: return
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState(), enabled = !LocalBlocked.current).padding(28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Section("编辑电脑名称", R.drawable.edit_name)
         AddressTag(peer)
         Label("此名称只在这台头显上显示，最多 64 个字符。", 15, Secondary)
         BasicTextField(
+            enabled = !LocalBlocked.current,
             value = app.draftName,
             onValueChange = { if (it.codePointCount(0, it.length) <= 64) app.draftName = it },
             singleLine = true,
@@ -617,7 +712,7 @@ private fun EditComputerName(app: SpatialApplication) {
             app.saveName(peer, app.draftName.trim())
         }
         ActionButton("恢复默认名称", R.drawable.refresh, peer.hasAlias(app)) { app.saveName(peer, "") }
-        ActionButton("取消") { app.editing = null }
+        ActionButton("取消", action = app::cancelName)
     }
 }
 
@@ -626,7 +721,7 @@ private fun PairingSelection(app: SpatialApplication) {
     Column(Modifier.fillMaxSize().padding(28.dp)) {
         Section("选择要保留的电脑", R.drawable.line_computer)
         Rule()
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 20.dp),
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState(), enabled = !LocalBlocked.current).padding(vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Label("这台头显有旧版配对记录。请选择一台电脑继续配对。", 16, Secondary)
             app.migrationPeers.forEach { peer ->
@@ -635,7 +730,7 @@ private fun PairingSelection(app: SpatialApplication) {
                 AddressTag(peer)
             }
         }
-        ActionButton("返回", action = app::closeMigration)
+        ActionButton("返回", action = { app.closeMigration() })
     }
 }
 
@@ -644,10 +739,12 @@ private fun PairPage(app: SpatialApplication, confirmation: PairingConfirmation)
     val keeping = confirmation.action == PairingAction.KEEP
     val removing = confirmation.action == PairingAction.REMOVE
     val pending = confirmation.peer
+    val replacing = confirmation.action == PairingAction.PAIR && pending.replacesCurrent(app)
     Column(Modifier.fillMaxSize().padding(28.dp)) {
         Section(when {
             keeping -> "保留这台电脑？"
             removing -> "解除电脑配对？"
+            replacing -> "解除上一台电脑并配对？"
             else -> "允许电脑连接？"
         }, if (removing) R.drawable.link_broken else R.drawable.line_computer)
         Rule()
@@ -657,14 +754,16 @@ private fun PairPage(app: SpatialApplication, confirmation: PairingConfirmation)
             AddressTag(pending)
             Label(when {
                 keeping -> "确认后会解除其余电脑的配对，头显上的文件会保留。"
-                removing -> "解除后，这台电脑将失去对 VR LinkDesk 文件夹的访问权限。头显上的文件会保留。"
-                else -> "配对后，这台电脑将获得 VR LinkDesk 文件夹的读写权限。换电脑前需要先解除配对。"
+                removing -> "停止本机自动重连。这台电脑将失去文件访问权限，头显文件会保留。"
+                replacing -> "确认后会解除头显与上一台电脑的配对，再与这台电脑配对。上一台电脑将失去访问权限，头显文件会保留。"
+                else -> "配对后，这台电脑将获得 VR LinkDesk 文件夹的读写权限。"
             }, 16)
             if (removing) Label("再次使用互传需要通过 USB 重新配对。", 15, Secondary)
         }
         ActionButton(when {
             keeping -> "确认保留"
             removing -> "解除配对"
+            replacing -> "解除并配对"
             else -> "同意配对"
         }, destructive = keeping || removing) {
             app.confirmPairing(confirmation)
@@ -674,7 +773,7 @@ private fun PairPage(app: SpatialApplication, confirmation: PairingConfirmation)
             keeping -> "返回选择"
             removing -> "取消"
             else -> "拒绝"
-        }) { app.cancelConfirmation(confirmation) }
+        }) { app.cancelConfirmation(confirmation, rejected = true) }
     }
 }
 
@@ -694,6 +793,10 @@ private fun SpatialLogo() {
 private fun LayeredLogo(modifier: Modifier, description: String, layers: @Composable (Modifier, Modifier) -> Unit) {
     val spatial = remember { SpatialBuild.isSpatialPlatform() }
     val group = remember { SpatialHoverEffectGroup.obtain() }
+    if (LocalBlocked.current) {
+        Box(modifier) { layers(Modifier.matchParentSize(), Modifier.matchParentSize()) }
+        return
+    }
     val target = modifier.semantics { contentDescription = description }
     Box(if (spatial) target.spatialHoverEffectGroup(group).spatialHoverEffect { clipShape(CircleShape, it.size) } else target, contentAlignment = Alignment.Center) {
         RaisedPlanes(spatial, group, false, 44) { back, front ->

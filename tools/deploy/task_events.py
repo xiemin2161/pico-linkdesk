@@ -10,9 +10,10 @@ import time
 from uuid import uuid4
 
 
-CATEGORIES = ("连接与配对", "应用管理", "文件管理", "空间管理", "截图、录屏与投屏", "更新与设置", "其他")
-STATES = {"running", "succeeded", "failed", "cancelled"}
+CATEGORIES = ("连接与配对", "头显日志", "应用管理", "文件管理", "空间管理", "截图、录屏与投屏", "更新与设置", "其他")
+STATES = {"recorded", "running", "succeeded", "failed", "cancelled"}
 _active = ContextVar("linkdesk_task", default=None)
+action_source = ContextVar("linkdesk_action_source", default="")
 _listener = None
 
 
@@ -25,7 +26,7 @@ def deliver(event):
     try:
         if _listener is not None:
             _listener(event)
-            return
+            return True
         mailbox = os.environ.get("LINKDESK_TASK_EVENTS_DIR")
         if not mailbox:
             return
@@ -34,6 +35,7 @@ def deliver(event):
         with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as output:
             json.dump(event, output, ensure_ascii=False)
         temporary.replace(target)
+        return True
     except Exception:
         # Diagnostics must never change the outcome of the operation.
         pass
@@ -61,7 +63,8 @@ class Task:
     def __init__(self, category, title):
         self.id = uuid4().hex
         self.category = category
-        self.title = title
+        source = action_source.get() or os.environ.get("LINKDESK_ACTION_SOURCE")
+        self.title = "菜单 · " + title if source == "menu" and category == "连接与配对" else title
         self.started_at = time.time()
         self.started = time.monotonic()
         self.stages = {}
