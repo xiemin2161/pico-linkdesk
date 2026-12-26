@@ -202,6 +202,56 @@ class UsbDiscoveryTests(unittest.TestCase):
                 self.assertEqual(result, (TOKEN, "B3110", 44021, DEVICE))
                 snapshot.assert_called_once_with(44021, b"host:track-devices-proto-text")
 
+    def test_unrelated_socket_duplicates_and_old_offline_generation_do_not_hide_usb(self):
+        rows = [[DEVICE, "offline", "transport_id:4"], [DEVICE, "device", "transport_id:5"]]
+        live = self.proto(DEVICE, 5)
+        stale = self.proto(DEVICE, 4).replace(b"state: DEVICE", b"state: OFFLINE")
+        sockets = b"".join(self.proto("192.0.2.1:5555", n, "SOCKET") for n in (7, 8))
+        for extra in (sockets, stale, stale + sockets):
+            for payload in (extra + live, live + extra):
+                with self.subTest(payload=payload), patch.object(wireless, "_adb_snapshot", return_value=payload):
+                    self.assertEqual(self.route({5037: rows}, via=self.ambiguous), (TOKEN, "B3110", 5037, DEVICE))
+
+    def test_single_headset_with_non_headset_missing_serial(self):
+        # Exercise the real property parser and the two common adb devices -l formats.
+        for windows in (True, False):
+            for serial in ("", "unknown", "null", "0123456789abcdef"):
+                def snapshot(server, service):
+                    self.assertEqual(server, 5037)
+                    if service == b"host:devices-l":
+                        marker = ("", "") if windows else ("usb:1-1", "usb:1-2")
+                        return (f"phone device {marker[0]} model:Pixel_8 transport_id:7\n"
+                                f"{DEVICE} device {marker[1]} model:B3110 transport_id:9\n").encode()
+                    self.assertEqual(service, b"host:track-devices-proto-text")
+                    return self.proto("phone", 7) + self.proto(DEVICE, 9)
+
+                def read(target, command, server):
+                    self.assertEqual(command, wireless.IDENTITY_COMMAND)
+                    if target == "phone":
+                        return f"Pixel 8\nGoogle\nGoogle\n{serial}\nEND"
+                    self.assertEqual(target, DEVICE)
+                    return "B3110\nPICO\nPICO\nverified-headset\nEND"
+
+                with self.subTest(windows=windows, serial=serial), patch.object(wireless, "windows", windows), \
+                     patch.object(wireless, "_adb_snapshot", side_effect=snapshot), \
+                     patch.object(wireless, "via", side_effect=self.ambiguous), \
+                     patch.object(wireless, "paired_peer", return_value=None), patch.object(wireless, "shell", side_effect=read):
+                    view = {}
+                    usb, hint = wireless.select_usb({5037: wireless.server_devices(5037)}, False, view=view)
+                    self.assertEqual((usb[1], usb[3], hint), (DEVICE, "B3110", ""))
+                    self.assertEqual(view["deviceIdentity"]["serial"], "verified-headset")
+                    self.assertNotIn("usbChoices", view)
+
+    def test_second_possible_headset_without_serial_cannot_be_discarded_as_a_phone(self):
+        rows = [[DEVICE, "device", "usb:1"], ["other", "device", "usb:2"]]
+        for profile in ("B3110\nPICO\nPICO", "Quest 3\nMeta\nMeta", "B3110\nByteDance\nOther"):
+            def read(target, command, server):
+                return (f"{profile}\nunknown\nEND" if target == "other"
+                        else "B3110\nPICO\nPICO\nverified-headset\nEND")
+            with self.subTest(profile=profile), patch.object(wireless, "shell", side_effect=read), \
+                 patch.object(wireless, "paired_peer", return_value=None), self.assertRaises(RuntimeError):
+                wireless.select_usb({5037: rows}, False)
+
     def test_default_server_never_borrows_unrelated_transport_metadata(self):
         rows = [[DEVICE, "device", "transport_id:5"]]
         with patch.dict(os.environ, {"ADB_SERVER_SOCKET": "tcp:localhost:7700"}), \
@@ -246,6 +296,81 @@ class UsbDiscoveryTests(unittest.TestCase):
         with patch.object(wireless, "_adb_snapshot", return_value=self.proto(DEVICE, 3, "SOCKET")), \
              patch.object(wireless, "via", side_effect=self.ambiguous):
             self.assertEqual(wireless.select_usb({5037: rows[:1]}, False), (None, wireless.NO_USB_HEADSET))
+
+    def test_known_headset_model_aliases_do_not_need_feature_lookup(self):
+        for brand, models in (
+            ("PICO", ("B3110", "PICO Space Pro", "Pico_4_Ultra", "A8110", "A8G10", "PICO Neo3-Pro Eye",
+                      "A9210", "A7H10", "A7H10-eye")),
+            ("Meta", ("Quest 2", "Meta Quest 3S", "Quest-Pro")),
+            ("Oculus", ("Oculus_Quest_3", "QUEST")),
+        ):
+            for model in models:
+                data = f"{model}\n{brand}\n{brand}\nverified-headset\nEND"
+                with self.subTest(model=model), patch.object(wireless, "shell", return_value=data) as read:
+                    self.assertEqual(wireless.identity(DEVICE, 5037)[1], model)
+                    read.assert_called_once_with(DEVICE, wireless.IDENTITY_COMMAND, server=5037)
+
+    def test_quest_alias_accepts_only_one_brand_prefix(self):
+        for model in ("Meta Oculus Quest 3", "Oculus Meta Quest 3", "Meta Meta Quest 3"):
+            data = f"{model}\nMeta\nMeta\naccessory\nEND"
+            with self.subTest(model=model), patch.object(wireless, "paired_peer", return_value=None), \
+                 patch.object(wireless, "shell", side_effect=[data, "feature:android.hardware.bluetooth"]) as read:
+                with self.assertRaises(wireless.UnsupportedDevice):
+                    wireless.identity(DEVICE, 5037)
+                read.assert_called_with(DEVICE, wireless.VR_FEATURE_COMMAND, server=5037)
+
+    def test_unavailable_features_do_not_classify_new_headset_as_accessory(self):
+        data = "Future Model\nPICO\nPICO\nnew-serial\nEND"
+        for failure in ("", "  \n", subprocess.TimeoutExpired("adb", 12),
+                        subprocess.CalledProcessError(1, "adb"), OSError("disconnected")):
+            with self.subTest(failure=failure), patch.object(wireless, "paired_peer", return_value=None), \
+                 patch.object(wireless, "shell", side_effect=[data, failure]), self.assertRaises(wireless.IdentityUnavailable):
+                wireless.identity(DEVICE, 5037)
+
+    def test_new_headset_requires_headtracking_and_recognized_vendor(self):
+        for vendor in ("PICO", "Meta", "Other"):
+            for feature in ("android.hardware.vr.headtracking", "android.hardware.xr.headtracking=1",
+                            "android.hardware.vr.headtracking.extra", "android.hardware.sensor.gyroscope"):
+                data = f"Future Model\n{vendor}\n{vendor}\nnew-serial\nEND"
+                with self.subTest(vendor=vendor, feature=feature), patch.object(wireless, "paired_peer", return_value=None), \
+                     patch.object(wireless, "shell", side_effect=[data, "feature:" + feature]) as read:
+                    if vendor != "Other" and feature.endswith(("headtracking", "headtracking=1")):
+                        self.assertEqual(wireless.identity(DEVICE, 5037).details["serial"], "new-serial")
+                    else:
+                        with self.assertRaises(wireless.UnsupportedDevice):
+                            wireless.identity(DEVICE, 5037)
+                    if vendor != "Other":
+                        read.assert_called_with(DEVICE, wireless.VR_FEATURE_COMMAND, server=5037)
+
+    def test_repeated_mixed_usb_accessories_and_wifi_routes_only_select_headset(self):
+        profiles = {
+            "dock": ("PICO Dock", "PICO"), "pad": ("PICO Controller", "PICO"),
+            "link": ("Quest Link", "Meta"), "remote": ("MyQuest 3", "Oculus"),
+            "phone": ("Pixel 8", "Google"), DEVICE: ("B3110", "PICO"),
+        }
+        def read(target, command, server):
+            self.assertEqual(server, 5037)
+            model, brand = profiles[target]
+            if command == wireless.VR_FEATURE_COMMAND:
+                self.assertNotIn(target, (DEVICE, "phone"))
+                return "feature:android.hardware.bluetooth"
+            self.assertEqual(command, wireless.IDENTITY_COMMAND)
+            return f"{model}\n{brand}\n{brand}\nserial-{target}\nEND"
+        for windows in (False, True):
+            rows = [[s, "device", f"transport_id:{i}"] + ([] if windows else [f"usb:1-{i}"])
+                    for i, s in enumerate(profiles, 1)]
+            rows += [["192.0.2.1:5555", "device"], ["emulator-5554", "device"], [DEVICE, "offline"]]
+            payload = b"".join(self.proto(s, i) for i, s in enumerate(profiles, 1))
+            with patch.object(wireless, "windows", windows), patch.object(wireless, "shell", side_effect=read), \
+                 patch.object(wireless, "paired_peer", return_value=None), patch.object(wireless, "via", side_effect=self.ambiguous), \
+                 patch.object(wireless, "_adb_snapshot", return_value=payload):
+                for shift in range(len(rows)):
+                    with self.subTest(windows=windows, shift=shift):
+                        view = {}
+                        usb, hint = wireless.select_usb({5037: rows[shift:] + rows[:shift]}, False, view=view)
+                        self.assertEqual((usb[1], usb[3], hint), (DEVICE, "B3110", ""))
+                        self.assertEqual(view["deviceIdentity"]["serial"], "serial-" + DEVICE)
+                        self.assertNotIn("usbChoices", view)
 
     def test_network_transports_do_not_count_as_usb(self):
         self.assertEqual(self.route({5037: [[DEVICE, "device", "usb:1"],

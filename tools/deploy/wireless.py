@@ -339,7 +339,8 @@ PICO_BRANDS = {"pico", "pico interactive", "pico technology", "picoxr", "pico vr
 NO_USB_HEADSET = "未检测到 USB 头显。请检查数据线和 USB 调试。"
 USB_QUERY_FAILED = "无法查询 USB 头显，请检查调试工具和连接后重试。"
 MULTIPLE_USB_HEADSETS = "检测到多台 USB 头显，请在「我的设备」选择一台头显。"
-USB_SELECTION_UNCERTAIN = "无法确认是否只有一台 USB 头显，请仅保留目标设备后重试。"
+USB_SELECTION_HELP = "请检查头显的 USB 调试授权，并确认其他安卓调试设备或模拟器未占用连接。无需拔掉键鼠、U 盘等普通外设。"
+USB_SELECTION_UNCERTAIN = "无法确认是否只有一台 USB 头显。" + USB_SELECTION_HELP
 
 
 class UnsupportedDevice(RuntimeError):
@@ -372,6 +373,40 @@ class IdentityUnavailable(RuntimeError):
     """No usable response yet. Never represents an observed identity mismatch."""
 
 
+QUEST_BRANDS = {"oculus", "meta", "meta platforms", "meta platforms, inc."}
+PICO_MODELS = {
+    "B3110", "PICOSPACEPRO", "A8110", "A8G10", "PICO4", "PICO4PRO",
+    "PICO4ULTRA", "PICO4ENTERPRISE", "PICO4ULTRAENTERPRISE", "PICO4E",
+    "A9210", "A7H10", "A7H10EYE", "NEO3", "PICONEO3", "PICONEO3LINK",
+    "PICONEO3PRO", "PICONEO3PROEYE",
+}
+QUEST_MODELS = {"QUEST", "QUEST2", "QUEST3", "QUEST3S", "QUESTPRO"}
+VR_FEATURE_COMMAND = "pm list features"
+
+
+def model_family(model):
+    key = re.sub(r"[\s_-]+", "", model.upper())
+    if key in PICO_MODELS:
+        return "pico"
+    if re.sub(r"^(META|OCULUS)", "", key) in QUEST_MODELS:
+        return "quest"
+    return None
+
+
+def supports_new_model(target, server):
+    # Unknown models need an independent headset signal. Do not treat a
+    # manufacturer name alone as evidence that an accessory is a headset.
+    try:
+        features = shell(target, VR_FEATURE_COMMAND, server=server).splitlines()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise IdentityUnavailable("无法查询新型号的头显能力。") from None
+    if not any(line.startswith("feature:") for line in features):
+        raise IdentityUnavailable("无法查询新型号的头显能力。")
+    return any(line.partition("=")[0].strip() in {
+        "feature:android.hardware.vr.headtracking", "feature:android.hardware.xr.headtracking"
+    } for line in features)
+
+
 def identity(target, server=None):
     try:
         fields = shell(target, IDENTITY_COMMAND, server=server).splitlines()
@@ -380,20 +415,14 @@ def identity(target, server=None):
     if len(fields) != 5 or fields[-1] != "END":
         raise IdentityUnavailable("无法核验头显身份，请检查连接。")
     model, manufacturer, brand, serial, _ = (field.strip() for field in fields)
-    brands = {manufacturer.casefold(), brand.casefold()}
+    family = model_family(model)
+    brands = {manufacturer.casefold(), brand.casefold()} - {"", "unknown", "null"}
     pico = bool(brands & PICO_BRANDS)
-    quest = brands.intersection(("oculus", "meta", "meta platforms", "meta platforms, inc.")) and "quest" in model.lower()
-    if serial.casefold() in ("", "unknown", "null", "0123456789abcdef"):
-        raise RuntimeError("无法核验头显序列号。")
-    current = HeadsetIdentity(manufacturer, brand, model, serial)
-    # Brand/model classify an unknown device. A previously paired headset is
-    # identified by its hardware serial even after an OS product-name change.
-    if not (pico or quest) or not model:
-        peer = paired_peer() or {}
-        if peer.get("headsetToken") == current[0] and peer.get("deviceIdentity") and not pairing_revoked(current[0]):
-            check_binding(peer, current[0], current.details)
-            return current
-    if model == "B3110" and not pico:
+    quest = bool(brands & QUEST_BRANDS)
+    message = "未识别到 PICO 或 Quest 头显，请检查型号和授权。"
+    if not model or model.casefold() in ("unknown", "null"):
+        raise IdentityUnavailable("无法读取设备型号，请检查调试连接。")
+    if family == "pico" and model.upper() == "B3110" and not pico:
         try:
             vendor = [field.strip().casefold() for field in
                       shell(target, SPACE_PRO_IDENTITY_COMMAND, server=server).splitlines()]
@@ -402,19 +431,32 @@ def identity(target, server=None):
         pico = (len(vendor) == 6 and vendor[0] == "begin" and vendor[-1] == "end"
                 and vendor[1] in ("b3110", "pico space pro") and bool(set(vendor[2:4]) & PICO_BRANDS)
                 and vendor[4] == "1")
-    if not model or not (pico or quest):
-        message = "未识别到 PICO 或 Quest 头显，请检查型号和授权。"
-        if (model and model.upper() != "B3110" and manufacturer and brand
-                and not brands.intersection({"unknown", "null"})):
-            raise UnsupportedDevice(message)
+    if family and not (pico if family == "pico" else quest):
         raise RuntimeError(message)
-    return current
+    if not family:
+        if not brands:
+            raise IdentityUnavailable("无法核验设备厂商，请检查调试连接。")
+        # A firmware update can rename all three product fields. Only a
+        # verified supported model with an exact live binding survives this.
+        peer = paired_peer() or {}
+        saved = peer.get("deviceIdentity") or {}
+        renamed = (isinstance(saved, dict) and saved.get("serial") == serial
+                   and isinstance(saved.get("model"), str) and model_family(saved["model"])
+                   and peer.get("headsetToken") == hashlib.sha256(serial.encode()).hexdigest()
+                   and not pairing_revoked(peer["headsetToken"]))
+        if not renamed and (not (pico or quest) or not supports_new_model(target, server)):
+            raise UnsupportedDevice(message)
+    if serial.casefold() in ("", "unknown", "null", "0123456789abcdef"):
+        raise RuntimeError("无法核验头显序列号。")
+    return HeadsetIdentity(manufacturer, brand, model, serial)
 
 
 def display(model):
     key = model.upper().replace(" ", "").replace("_", "")
     if key in ("A8110", "A8G10"):
         key = "PICO4"
+    if key == "A9210":
+        key = "PICO4ULTRA"
     return {"B3110": ("PICO Space Pro", "space-pro.png"),
             "PICOSPACEPRO": ("PICO Space Pro", "space-pro.png"),
             "PICO4ULTRA": ("PICO 4 Ultra", "ultra.png"),
@@ -455,10 +497,12 @@ def _transport_types(server, rows):
         server = 5037
     ids = {}
     for row in rows:
+        if row[1] != "device" or not possible_usb(row[0]):
+            continue
         fields = [field.split(":")[1] for field in row if re.fullmatch(r"transport_id:[1-9][0-9]*", field)]
         if len(fields) > 1 or (fields and fields[0] in ids.values()):
             raise RuntimeError(USB_SELECTION_UNCERTAIN)
-        if fields and row[1] == "device" and possible_usb(row[0]):
+        if fields:
             ids[row[0]] = fields[0]
     if not ids:
         return {}
@@ -476,10 +520,14 @@ def _transport_types(server, rows):
         if not re.fullmatch(r'"[^"\\]+"', serial):
             continue
         serial = serial[1:-1]
+        # ADB may retain a previous generation after a replug. Match only
+        # active candidates; a duplicate live serial remains ambiguous.
+        if serial not in ids or fields.get("state") == "OFFLINE":
+            continue
         if serial in seen:
             raise RuntimeError(USB_SELECTION_UNCERTAIN)
         seen.add(serial)
-        if (serial in ids and ids[serial] == fields.get("transport_id") and fields.get("state") == "DEVICE"
+        if (ids[serial] == fields.get("transport_id") and fields.get("state") == "DEVICE"
                 and fields.get("connection_type") in ("USB", "SOCKET")):
             result[serial] = fields["connection_type"]
     return result
@@ -3068,7 +3116,7 @@ def usb_diagnostic(hint):
     if hint == MULTIPLE_USB_HEADSETS:
         return "MULTIPLE_USB_HEADSETS", "检测到多台 USB 头显。", "请点击「选择头显」，核对序列号后选择目标设备。"
     if "无法确认是否只有一台" in hint:
-        return "USB_SELECTION_UNCERTAIN", "无法唯一确认目标 USB 头显。", "请仅保留目标设备后重试。"
+        return "USB_SELECTION_UNCERTAIN", "无法唯一确认目标 USB 头显。", USB_SELECTION_HELP
     if "尚未授权" in hint:
         return "USB_UNAUTHORIZED", "USB 调试尚未授权。", "请在头显内允许这台电脑调试。"
     if "当前离线" in hint:

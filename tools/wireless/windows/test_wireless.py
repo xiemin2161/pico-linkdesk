@@ -1466,6 +1466,47 @@ class WirelessTests(unittest.TestCase):
         self.run_mode("disconnect")
         self.assertIn(("-P", "16227", "disconnect", ENDPOINT), self.routed)
 
+    def test_windows_refresh_keeps_headset_with_serial_redacted_phone(self):
+        self.usb = True
+        self.usb_count = 2
+        adb = self.adb
+
+        def with_phone(*args):
+            if args[-4:] == ("-s", "usb-device1", "shell", wireless.IDENTITY_COMMAND):
+                return "Pixel 8\nGoogle\ngoogle\nunknown\nEND"
+            return adb(*args)
+
+        with patch.object(self, "adb", side_effect=with_phone):
+            for self.mixed_markers in (False, True):
+                with self.subTest(mixed=self.mixed_markers):
+                    state = self.run_mode("status", windows=True)
+                    self.assertTrue(state["usb"])
+                    self.assertEqual(state["token"], TOKEN)
+                    self.assertEqual(state["connectionLog"][0]["code"], "USB_CONNECTED")
+
+    def test_windows_single_headset_with_phone_and_same_brand_accessory(self):
+        self.usb = True
+        self.usb_count = 3
+        self.model = "B3110"
+        adb = self.adb
+
+        def mixed_adb(*args):
+            if args[-4:] == ("-s", "usb-device1", "shell", wireless.IDENTITY_COMMAND):
+                return "Pixel 8\nGoogle\ngoogle\nphone\nEND"
+            if args[-4:] == ("-s", "usb-device2", "shell", wireless.IDENTITY_COMMAND):
+                return "Accessory\nPico\nPico\naccessory\nEND"
+            if args[-4:] == ("-s", "usb-device2", "shell", wireless.VR_FEATURE_COMMAND):
+                return "feature:android.hardware.bluetooth"
+            return adb(*args)
+
+        with patch.object(self, "adb", side_effect=mixed_adb), \
+             patch.object(wireless, "paired_peer", return_value=None):
+            state = self.run_mode("status", windows=True)
+            self.assertTrue(state["usb"])
+            self.assertEqual(state["token"], TOKEN)
+            self.assertEqual(state["deviceIdentity"]["model"], "B3110")
+            self.assertFalse(state.get("usbChoices"))
+
     def test_windows_rejects_mixed_marked_and_unmarked_usb(self):
         self.usb = True
         self.usb_count = 2
